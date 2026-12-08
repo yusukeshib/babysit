@@ -258,6 +258,7 @@ impl Babysit {
         let info: Option<ExitInfo>;
         let mut terminal_status_written = false;
         let mut termination_requested = false;
+        let mut output_drained = false;
         // Optional auto-kill deadline. Fires once; after that the branch is
         // disabled so we don't busy-loop re-killing.
         let timeout_at = timeout.map(|d| tokio::time::Instant::now() + d);
@@ -314,6 +315,7 @@ impl Babysit {
                     LoopMessage::Kill { reply, response_flushed } => {
                         match terminate_pane(&current_pane).await {
                             Ok(termination) => {
+                                drain_output(&current_pane, &mut output_drained).await;
                                 let state = if termination.signal_sent || termination.info.signaled {
                                     State::Killed
                                 } else {
@@ -364,6 +366,9 @@ impl Babysit {
             }
         }
 
+        // A terminal state is a promise that the log is complete: readers that
+        // observe it (`wait`, `events`, remote clients) read the log next.
+        drain_output(&current_pane, &mut output_drained).await;
         if !terminal_status_written {
             let signaled = info.map(|i| i.signaled).unwrap_or(true);
             let state = if termination_requested || signaled {
@@ -384,14 +389,8 @@ impl Babysit {
             .await?;
         }
 
-        // Let the reader thread drain the final PTY output to the log and to any
-        // attached clients' queues (bounded so lingering PTY holders can't wedge
-        // shutdown), then tell attached clients the exit code.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            current_pane.reader_done.notified(),
-        )
-        .await;
+        // The final output already reached the log and attached clients' queues;
+        // now tell attached clients the exit code.
         let _ = exit_tx.send(Some(info.unwrap_or(ExitInfo {
             code: None,
             signaled: true,
@@ -577,6 +576,17 @@ async fn terminate_pane(pane: &Arc<Pane>) -> Result<Termination> {
 /// Wait for exit without losing a notification that races the initial status
 /// check. The wait thread also leaves a Notify permit armed, but checking both
 /// sides makes this safe if that implementation detail changes.
+/// Wait for the reader threads to write the final PTY output to the log,
+/// bounded so a lingering PTY holder (a background grandchild) cannot wedge
+/// shutdown. The reader's completion permit can be consumed only once.
+async fn drain_output(pane: &Pane, drained: &mut bool) {
+    if *drained {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(500), pane.reader_done.notified()).await;
+    *drained = true;
+}
+
 async fn wait_for_pane_exit(pane: &Arc<Pane>, timeout: Duration) -> Option<ExitInfo> {
     if let Some(info) = pane.exit_info() {
         return Some(info);
