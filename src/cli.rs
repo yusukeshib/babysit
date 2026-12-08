@@ -14,6 +14,10 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "local", value_name = "HOST")]
     pub host: String,
 
+    /// State root on the selected host (absolute path or ~/…)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub dir: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -146,6 +150,12 @@ pub enum Command {
         /// banner — the machine-readable way for an agent to capture the id.
         #[arg(long)]
         json: bool,
+        /// Working directory on the execution host
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<std::path::PathBuf>,
+        /// Environment variable for the wrapped command (repeatable; not for secrets)
+        #[arg(long, value_name = "NAME=VALUE", value_parser = parse_env)]
+        env: Vec<(String, String)>,
         /// The command to wrap, plus its arguments
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
         cmd: Vec<String>,
@@ -161,6 +171,12 @@ pub enum Command {
         watch: bool,
         /// Refresh interval for --watch (e.g. 500ms, 2s).
         #[arg(long, value_name = "DUR", default_value = "1s")]
+        interval: String,
+    },
+    /// Stream a session snapshot and subsequent changes as newline-delimited JSON
+    Events {
+        /// Registry scan interval (e.g. 200ms, 2s)
+        #[arg(long, default_value = "200ms", value_name = "DUR")]
         interval: String,
     },
     /// Show status of a session
@@ -412,6 +428,14 @@ pub enum Command {
         #[arg(value_enum)]
         shell: Shell,
     },
+}
+
+fn parse_env(raw: &str) -> Result<(String, String), String> {
+    let (name, value) = raw.split_once('=').ok_or("expected NAME=VALUE")?;
+    if name.is_empty() || name.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
+        return Err("invalid environment assignment".into());
+    }
+    Ok((name.into(), value.into()))
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]

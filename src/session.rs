@@ -70,7 +70,7 @@ impl Status {
 /// A single session, flattened to plain data (no printing, no exit codes). The
 /// in-process equivalent of one row of `babysit ls --json`, returned by
 /// [`Babysit::list_sessions`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
     pub cmd: Vec<String>,
@@ -102,9 +102,10 @@ impl Babysit {
             let Ok(meta) = read_meta(self, id).await else {
                 continue;
             };
-            let status = read_status(self, id)
-                .await
-                .unwrap_or_else(|_| Status::starting());
+            let status = read_status(self, id).await.unwrap_or(Status {
+                last_change: meta.started_at,
+                ..Status::starting()
+            });
             let note = read_note(self, id).await;
             entries.push((meta, status, note));
         }
@@ -165,6 +166,15 @@ pub async fn make_id(bs: &Babysit, requested: Option<String>) -> Result<String> 
         }
         None => Ok(new_unique_id(bs).await),
     }
+}
+
+/// Only the detached worker that atomically claims the directory may start a child.
+pub(crate) async fn claim_worker_id(bs: &Babysit, id: &str) -> Result<()> {
+    validate_id(id)?;
+    tokio::fs::create_dir_all(bs.sessions_dir()).await?;
+    tokio::fs::create_dir(bs.session_dir(id))
+        .await
+        .with_context(|| format!("claiming session `{id}`"))
 }
 
 /// Reject ids that aren't safe as a directory name. Keeps a user-supplied
@@ -297,10 +307,13 @@ pub async fn read_note(bs: &Babysit, id: &str) -> Option<String> {
 /// Enumerate all session ids by listing `<root>/sessions/`.
 pub async fn list_ids(bs: &Babysit) -> Result<Vec<String>> {
     let dir = bs.sessions_dir();
-    if !tokio::fs::try_exists(&dir).await.unwrap_or(false) {
-        return Ok(Vec::new());
-    }
-    let mut rd = tokio::fs::read_dir(&dir).await?;
+    let mut rd = match tokio::fs::read_dir(&dir).await {
+        Ok(rd) => rd,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading registry {}", dir.display()));
+        }
+    };
     let mut ids = Vec::new();
     while let Some(entry) = rd.next_entry().await? {
         if entry.file_type().await?.is_dir()
