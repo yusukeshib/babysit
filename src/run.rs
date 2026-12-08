@@ -34,6 +34,39 @@ impl Babysit {
         view_cmd: Option<String>,
         json: bool,
     ) -> Result<i32> {
+        self.run_with_environment(
+            cmd,
+            id,
+            detach,
+            detached_id,
+            no_tty,
+            timeout,
+            idle_timeout,
+            size,
+            view_cmd,
+            json,
+            None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_environment(
+        &self,
+        cmd: Vec<String>,
+        id: Option<String>,
+        detach: bool,
+        detached_id: Option<String>,
+        no_tty: bool,
+        timeout: Option<String>,
+        idle_timeout: Option<String>,
+        size: Option<String>,
+        view_cmd: Option<String>,
+        json: bool,
+        cwd: Option<PathBuf>,
+        env: Vec<(String, String)>,
+    ) -> Result<i32> {
         // Parse the inputs up front so a bad value errors before we spawn.
         // Use parse_timeout (not parse_duration) so `0`/`none`/`off`/`never`
         // mean "no timeout" here too, consistent with wait/expect/wait-idle —
@@ -49,6 +82,7 @@ impl Babysit {
         // We are the detached worker (re-exec'd with --detached-id): run the
         // headless server loop and never come back until the command exits.
         if let Some(worker_id) = detached_id {
+            session::claim_worker_id(self, &worker_id).await?;
             self.serve_worker(
                 cmd,
                 worker_id,
@@ -57,22 +91,15 @@ impl Babysit {
                 idle_timeout,
                 size,
                 view_cmd,
+                env,
             )
             .await?;
             return Ok(0);
         }
 
-        // Parent: choose the id, announce it, spawn the worker.
+        // A successful launch response must identify a registered worker.
         let session_id = session::make_id(self, id).await?;
-        if json {
-            // Machine-readable: an agent captures `.id` without scraping prose.
-            println!("{}", serde_json::json!({ "id": session_id }));
-            let _ = std::io::stdout().flush();
-        } else if self.is_cli() {
-            print_banner(&session_id, &cmd.join(" "));
-        }
-        // (library embedder, non-json: stay silent — the host owns its own UX)
-        self.spawn_worker_process(
+        let mut worker = self.spawn_worker_process(
             &cmd,
             &session_id,
             no_tty,
@@ -80,15 +107,43 @@ impl Babysit {
             idle_timeout,
             size,
             view_cmd.as_deref(),
+            cwd.as_deref(),
+            &env,
         )?;
-
+        self.await_registration(&session_id, &mut worker).await?;
+        if json {
+            // Machine-readable: an agent captures `.id` without scraping prose.
+            println!("{}", serde_json::json!({ "id": session_id }));
+            let _ = std::io::stdout().flush();
+        } else if self.is_cli() {
+            print_banner(&session_id, &cmd.join(" "));
+        }
         if detach {
             return Ok(0);
         }
-        // Attached run: stream the session until it exits or we detach. Use the
-        // id directly (skip resolution) since the worker may not have written
-        // the session dir yet — connect_retry waits for its socket.
         attach::attach_to(self, session_id).await
+    }
+
+    async fn await_registration(&self, id: &str, worker: &mut std::process::Child) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let exit = worker.try_wait()?;
+            if let Ok(meta) = session::read_meta(self, id).await
+                && meta.babysit_pid == worker.id()
+                && session::read_status(self, id).await.is_ok()
+            {
+                return Ok(());
+            }
+            if let Some(exit) = exit {
+                anyhow::bail!("worker for session `{id}` exited before registering ({exit})");
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "timed out waiting for session `{id}` to register; launch outcome is unknown"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// The headless worker: owns the PTY + control socket, fans output out to
@@ -103,6 +158,7 @@ impl Babysit {
         idle_timeout: Option<Duration>,
         size: Option<(u16, u16)>,
         view_cmd: Option<String>,
+        mut env: Vec<(String, String)>,
     ) -> Result<()> {
         let meta = Meta {
             id: id.clone(),
@@ -123,11 +179,9 @@ impl Babysit {
         // `babysit` calls can omit -s). As a library, stay invisible: an
         // embedder's wrapped program (e.g. an LLM agent) must not see — and then
         // parrot — babysit's identity (`babysit attach -s …`).
-        let env = if self.is_cli() {
-            vec![("BABYSIT_SESSION_ID".into(), id.clone())]
-        } else {
-            vec![]
-        };
+        if self.is_cli() {
+            env.push(("BABYSIT_SESSION_ID".into(), id.clone()));
+        }
         let hub = OutputHub::new();
         let pane = match Pane::spawn(&cmd, rows, cols, &env, Some(&log_path), hub.clone(), tty) {
             Ok(p) => Arc::new(p),
@@ -371,7 +425,9 @@ impl Babysit {
         idle_timeout: Option<Duration>,
         size: Option<(u16, u16)>,
         view_cmd: Option<&str>,
-    ) -> Result<()> {
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+    ) -> Result<std::process::Child> {
         use std::process::{Command, Stdio};
 
         let exe = self.supervisor_exe()?;
@@ -401,7 +457,13 @@ impl Babysit {
         if let Some(v) = view_cmd {
             command.arg("--view-cmd").arg(v);
         }
+        for (name, value) in env {
+            command.arg("--env").arg(format!("{name}={value}"));
+        }
         command.arg("--").args(cmd);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -422,10 +484,7 @@ impl Babysit {
             }
         }
 
-        command
-            .spawn()
-            .context("spawning detached babysit worker")?;
-        Ok(())
+        command.spawn().context("spawning detached babysit worker")
     }
 
     /// Resolve the executable to re-exec as the detached worker supervisor.

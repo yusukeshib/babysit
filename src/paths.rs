@@ -105,6 +105,21 @@ impl Babysit {
         Ok(Self::new(base.home_dir().join(".babysit")).cli_mode())
     }
 
+    /// Resolve an explicit CLI root on the host that owns the sessions.
+    pub fn from_cli_dir(dir: &str) -> Result<Self> {
+        let path = if let Some(relative) = dir.strip_prefix("~/") {
+            let base = BaseDirs::new().context("could not determine home directory")?;
+            base.home_dir().join(relative.trim_start_matches('/'))
+        } else {
+            PathBuf::from(dir)
+        };
+        anyhow::ensure!(
+            path.is_absolute(),
+            "--dir must be an absolute path or begin with ~/ (got `{dir}`)"
+        );
+        Ok(Self::new(path).cli_mode())
+    }
+
     /// The state root (`<root>/sessions/<id>/...` live under it).
     pub fn root(&self) -> &Path {
         &self.root

@@ -68,6 +68,8 @@ async fn main() -> Result<()> {
                 size,
                 view_cmd,
                 json,
+                cwd,
+                env,
                 cmd,
             } => {
                 if detached_id.is_some() || root.is_some() {
@@ -86,6 +88,9 @@ async fn main() -> Result<()> {
                     "--detach".into(),
                     "--json".into(),
                 ];
+                if let Some(dir) = &cli.dir {
+                    args.extend(["--dir".into(), dir.clone()]);
+                }
                 if no_tty {
                     args.push("--no-tty".into());
                 }
@@ -101,13 +106,24 @@ async fn main() -> Result<()> {
                 if let Some(value) = view_cmd {
                     args.extend(["--view-cmd".into(), value]);
                 }
+                if let Some(cwd) = cwd {
+                    args.extend([
+                        "--cwd".into(),
+                        cwd.into_os_string()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("remote --cwd must be valid UTF-8"))?,
+                    ]);
+                }
+                for (name, value) in env {
+                    args.extend(["--env".into(), format!("{name}={value}")]);
+                }
                 args.push("--".into());
                 args.extend(cmd.clone());
                 let output = remote::capture(&host, &args).await?;
                 let created = if output.status.success() {
                     true
                 } else if generated && output.status.code() == Some(255) {
-                    remote::confirm_session(&host, &id).await?
+                    remote::confirm_session(&host, &id, cli.dir.as_deref()).await?
                 } else {
                     false
                 };
@@ -130,7 +146,7 @@ async fn main() -> Result<()> {
                 if detach {
                     std::process::exit(0);
                 }
-                let code = remote::attach(&host, id, true).await?;
+                let code = remote::attach_in(&host, id, true, cli.dir.as_deref()).await?;
                 std::process::exit(code);
             }
             cli::Command::Attach { sel, no_reconnect } => {
@@ -138,7 +154,7 @@ async fn main() -> Result<()> {
                     .session
                     .or_else(|| std::env::var("BABYSIT_SESSION_ID").ok())
                     .context("remote attach requires --session <ID>")?;
-                let code = remote::attach(&host, id, !no_reconnect).await?;
+                let code = remote::attach_in(&host, id, !no_reconnect, cli.dir.as_deref()).await?;
                 std::process::exit(code);
             }
             cli::Command::Config { .. }
@@ -167,7 +183,10 @@ async fn main() -> Result<()> {
     // Library embedders construct Babysit::new directly and stay invisible.
     let bs = match root_override {
         Some(r) => Babysit::new(r).cli_mode(),
-        None => Babysit::from_env()?,
+        None => match cli.dir.as_deref() {
+            Some(dir) => Babysit::from_cli_dir(dir)?,
+            None => Babysit::from_env()?,
+        },
     };
 
     match cli.command {
@@ -182,10 +201,12 @@ async fn main() -> Result<()> {
             view_cmd,
             json,
             root: _,
+            cwd,
+            env,
             cmd,
         } => {
             let code = bs
-                .run(
+                .run_with_environment(
                     cmd,
                     id,
                     detach,
@@ -196,6 +217,8 @@ async fn main() -> Result<()> {
                     size,
                     view_cmd,
                     json,
+                    cwd,
+                    env,
                 )
                 .await?;
             std::process::exit(code);
@@ -205,6 +228,7 @@ async fn main() -> Result<()> {
             watch,
             interval,
         } => bs.list(json, watch, interval).await,
+        cli::Command::Events { interval } => bs.events(&interval).await,
         cli::Command::Status { sel, json } => bs.status(sel.session, json).await,
         cli::Command::Log {
             sel,

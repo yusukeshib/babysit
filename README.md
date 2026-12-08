@@ -46,6 +46,12 @@ unchanged.
 `-s <id>` selects a session; there is no "most recent" fallback. Inside the
 wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
 
+## Automation across hosts
+
+Use `--dir /absolute/path` or `--dir '~/relative-to-home'` to select a state root on the execution host. It overrides `BABYSIT_DIR`. `run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.
+
+`babysit [--host HOST] [--dir PATH] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a scan and returns `{"type":"synced","sync":1}` after any resulting changes. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit.
+
 ## Remote hosts over SSH
 
 Pass an OpenSSH destination directly to global `--host`:
