@@ -82,6 +82,21 @@ pub struct SessionInfo {
     pub last_change: String,
 }
 
+impl SessionInfo {
+    pub(crate) fn from_parts(meta: Meta, status: Status, note: Option<String>) -> Self {
+        Self {
+            alive: is_owner_alive(&meta, &status),
+            state: state_str(status.state).to_string(),
+            id: meta.id,
+            cmd: meta.cmd,
+            exit_code: status.exit_code,
+            note,
+            started_at: meta.started_at.to_rfc3339(),
+            last_change: status.last_change.to_rfc3339(),
+        }
+    }
+}
+
 fn state_str(s: State) -> &'static str {
     match s {
         State::Starting => "starting",
@@ -113,16 +128,7 @@ impl Babysit {
 
         Ok(entries
             .into_iter()
-            .map(|(m, s, note)| SessionInfo {
-                alive: is_owner_alive(&m, &s),
-                state: state_str(s.state).to_string(),
-                id: m.id,
-                cmd: m.cmd,
-                exit_code: s.exit_code,
-                note,
-                started_at: m.started_at.to_rfc3339(),
-                last_change: s.last_change.to_rfc3339(),
-            })
+            .map(|(m, s, note)| SessionInfo::from_parts(m, s, note))
             .collect())
     }
 }
