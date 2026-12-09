@@ -181,6 +181,14 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+async fn emit(output: &mut (impl AsyncWrite + Unpin), event: serde_json::Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&event)?;
+    bytes.push(b'\n');
+    output.write_all(&bytes).await?;
+    output.flush().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,12 +254,4 @@ mod tests {
         fs::remove_dir_all(root)?;
         Ok(())
     }
-}
-
-async fn emit(output: &mut (impl AsyncWrite + Unpin), event: serde_json::Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(&event)?;
-    bytes.push(b'\n');
-    output.write_all(&bytes).await?;
-    output.flush().await?;
-    Ok(())
 }
