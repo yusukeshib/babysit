@@ -1,10 +1,15 @@
 //! Machine-readable registry observation over a single local or SSH connection.
 
+use crate::session::{self, Meta, Status};
 use crate::{Babysit, SessionInfo, run};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const EVENTS_PROTOCOL: u32 = 1;
@@ -22,13 +27,12 @@ impl Babysit {
         let mut output = tokio::io::stdout();
         emit(&mut output, json!({"type": "hello", "protocol": EVENTS_PROTOCOL, "version": env!("CARGO_PKG_VERSION")})).await?;
 
-        let sessions = self.list_sessions().await?;
+        let (mut registry, sessions, _) = Registry::default().scan(self).await?;
         emit(
             &mut output,
             json!({"type": "snapshot", "sessions": sessions}),
         )
         .await?;
-        let mut previous = index(sessions);
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -45,16 +49,14 @@ impl Babysit {
                     }
                 }
             };
-            let sessions = self.list_sessions().await?;
-            for session in &sessions {
-                if previous.remove(&session.id).as_ref() != Some(session) {
-                    emit(&mut output, json!({"type": "changed", "session": session})).await?;
-                }
+            let (next, changed, removed) = registry.scan(self).await?;
+            registry = next;
+            for session in changed {
+                emit(&mut output, json!({"type": "changed", "session": session})).await?;
             }
-            for id in previous.keys() {
+            for id in removed {
                 emit(&mut output, json!({"type": "removed", "id": id})).await?;
             }
-            previous = index(sessions);
             if let Some(sync) = sync {
                 emit(&mut output, json!({"type": "synced", "sync": sync})).await?;
             }
@@ -62,11 +64,188 @@ impl Babysit {
     }
 }
 
-fn index(sessions: Vec<SessionInfo>) -> HashMap<String, SessionInfo> {
-    sessions
-        .into_iter()
-        .map(|session| (session.id.clone(), session))
-        .collect()
+#[derive(Default)]
+struct Registry(HashMap<String, CachedSession>);
+
+struct CachedSession {
+    files: [Option<FileStamp>; 3],
+    info: SessionInfo,
+    last_change: DateTime<Utc>,
+    owner: Option<u32>,
+    cacheable: bool,
+}
+
+// ctime catches in-place edits even when mtime is preserved; device and inode
+// distinguish replacements (including prune followed by reusing an ID).
+#[derive(PartialEq, Eq)]
+struct FileStamp(u64, u64, i64, i64);
+
+fn stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp(
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
+impl Registry {
+    async fn scan(self, bs: &Babysit) -> Result<(Self, Vec<SessionInfo>, Vec<String>)> {
+        // Batch filesystem work instead of dispatching each operation to the
+        // blocking pool separately, and only read files when a stamp changes.
+        let bs = bs.clone();
+        tokio::task::spawn_blocking(move || self.scan_disk(&bs)).await?
+    }
+
+    fn scan_disk(mut self, bs: &Babysit) -> Result<(Self, Vec<SessionInfo>, Vec<String>)> {
+        let dir = bs.sessions_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading registry {}", dir.display()));
+            }
+        };
+        let mut next = HashMap::with_capacity(self.0.len());
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        for entry in entries.into_iter().flatten() {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            let paths = [bs.meta_path(&id), bs.status_path(&id), bs.note_path(&id)];
+            let files = paths.each_ref().map(|path| stamp(path));
+            let previous = self.0.remove(&id);
+            let cached = match previous {
+                Some(mut old) if old.files == files && old.cacheable => {
+                    // The worker can die without updating status.json.
+                    let alive = old.owner.is_some_and(session::is_pid_alive);
+                    if old.info.alive != alive {
+                        old.info.alive = alive;
+                        changed.push((old.last_change, old.info.clone()));
+                    }
+                    next.insert(id, old);
+                    continue;
+                }
+                previous => {
+                    let Some(meta) = read_json::<Meta>(&paths[0]) else {
+                        if let Some(old) = previous {
+                            removed.push(old.info.id);
+                        }
+                        continue;
+                    };
+                    let status = read_json::<Status>(&paths[1]);
+                    let note = fs::read(&paths[2])
+                        .ok()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string());
+                    // Retry failed reads of files that exist (e.g. a concurrent write).
+                    let cacheable = (status.is_some() || files[1].is_none())
+                        && (note.is_some() || files[2].is_none());
+                    let status = status.unwrap_or(Status {
+                        last_change: meta.started_at,
+                        ..Status::starting()
+                    });
+                    let owner = (!status.state.is_terminal()).then_some(meta.babysit_pid);
+                    let last_change = status.last_change;
+                    let info = SessionInfo::from_parts(meta, status, note);
+                    if previous.as_ref().is_none_or(|old| old.info != info) {
+                        changed.push((last_change, info.clone()));
+                    }
+                    CachedSession {
+                        files,
+                        info,
+                        last_change,
+                        owner,
+                        cacheable,
+                    }
+                }
+            };
+            next.insert(id, cached);
+        }
+        removed.extend(self.0.into_values().map(|old| old.info.id));
+        changed.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        Ok((
+            Self(next),
+            changed.into_iter().map(|(_, info)| info).collect(),
+            removed,
+        ))
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn registry_observes_changes_to_cached_sessions() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-registry-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap(),
+        ));
+        let bs = Babysit::new(&root);
+        let id = "sample";
+        let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
+        let meta = Meta {
+            id: id.into(),
+            cmd: vec!["first".into()],
+            babysit_pid: owner.id(),
+            started_at: Utc::now(),
+        };
+        session::write_meta(&bs, &meta).await?;
+        let mut status = Status::starting();
+        status.state = session::State::Running;
+        session::write_status(&bs, id, &status).await?;
+        let (registry, snapshot, _) = Registry::default().scan(&bs).await?;
+        owner.kill()?;
+        owner.wait()?;
+        assert!(snapshot[0].alive);
+        let (registry, changed, _) = registry.scan(&bs).await?;
+        assert_eq!(changed.len(), 1);
+        assert!(!changed[0].alive);
+
+        status.state = session::State::Exited;
+        status.exit_code = Some(0);
+        session::write_status(&bs, id, &status).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
+        assert_eq!(changed[0].state, "exited");
+        let (registry, changed, removed) = registry.scan(&bs).await?;
+        assert!(changed.is_empty() && removed.is_empty());
+
+        let mut registry = registry;
+        for note in [Some("first"), Some("other"), None] {
+            if let Some(note) = note {
+                session::write_note(&bs, id, note).await?;
+            } else {
+                session::clear_note(&bs, id).await?;
+            }
+            let (next, changed, _) = registry.scan(&bs).await?;
+            assert_eq!(changed[0].note.as_deref(), note);
+            registry = next;
+        }
+
+        fs::remove_dir_all(bs.session_dir(id))?;
+        let replacement = Meta {
+            cmd: vec!["replacement".into()],
+            ..meta
+        };
+        session::write_meta(&bs, &replacement).await?;
+        let (_, changed, removed) = registry.scan(&bs).await?;
+        assert_eq!(changed[0].cmd, replacement.cmd);
+        assert_eq!(changed[0].state, "starting");
+        assert!(removed.is_empty());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }
 
 async fn emit(output: &mut (impl AsyncWrite + Unpin), event: serde_json::Value) -> Result<()> {
