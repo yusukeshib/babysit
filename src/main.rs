@@ -7,8 +7,24 @@ use anyhow::{Context, Result, bail};
 use babysit::{Babysit, attach, cli, remote, session};
 use clap::Parser;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // A caller can start us with signals blocked (posix_spawn keeps the
+    // spawning thread's mask; GUI executor threads block most signals).
+    // Inherited by every runtime thread, a blocked SIGCHLD means tokio never
+    // reaps a child (a remote call waits forever on its `__tailnet-exec`
+    // helper), and a blocked SIGTERM/SIGHUP makes us unkillable. Clear the
+    // mask before the runtime starts its threads; children inherit the
+    // cleared mask too.
+    #[cfg(unix)]
+    let _ = nix::sys::signal::SigSet::empty().thread_set_mask();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the tokio runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     // Rust sets SIGPIPE to SIG_IGN at startup, which turns a closed pipe into
     // a panic on the next write (`babysit log | head`) and is also inherited
     // by the wrapped command. Restore the default so we exit quietly on a
