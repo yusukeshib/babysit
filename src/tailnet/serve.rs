@@ -36,10 +36,26 @@ fn identity(node: &NodeInfo) -> Identity {
 }
 
 struct Shared {
-    device: Device,
+    /// The current tailnet node, `None` while (re)starting it.
+    device: std::sync::RwLock<Option<Arc<Device>>>,
     status: Mutex<Status>,
     exe: PathBuf,
 }
+
+impl Shared {
+    fn device(&self) -> Option<Arc<Device>> {
+        self.device.read().unwrap().clone()
+    }
+
+    fn set_device(&self, device: Option<Arc<Device>>) {
+        *self.device.write().unwrap() = device;
+    }
+}
+
+/// How often a listening node is probed; tailscale-rs stops its runtime for
+/// good when the control connection fails, and serve then starts a new one.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+const RESTART_DELAY: Duration = Duration::from_secs(3);
 
 /// Run the gateway in the foreground until SIGINT/SIGTERM.
 pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
@@ -73,12 +89,8 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     // Both aws-lc-rs and ring are compiled in (see Cargo.toml), so rustls
     // needs an explicit process-wide choice before control connects.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    log(format!("starting node {node}"));
-    let device = Device::new(&config, auth_key)
-        .await
-        .context("starting the tailnet node")?;
     let shared = Arc::new(Shared {
-        device,
+        device: std::sync::RwLock::new(None),
         status: Mutex::new(Status {
             node: node.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -92,20 +104,47 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
 
     let listener = bind_local(&socket)?;
     let local = tokio::spawn(local_loop(listener, shared.clone()));
-    let auth = tokio::spawn(track_auth(shared.clone()));
-    let tailnet = tokio::spawn(tailnet_loop(shared.clone()));
+    let supervisor = tokio::spawn(supervise(shared.clone(), config, auth_key));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let result = tokio::select! {
-        _ = tokio::signal::ctrl_c() => Ok(()),
-        _ = term.recv() => Ok(()),
-        result = tailnet => result.context("tailnet listener task")?,
-    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    supervisor.abort();
     local.abort();
-    auth.abort();
     let _ = std::fs::remove_file(&socket);
     log("stopped");
-    result
+    Ok(())
+}
+
+/// Start the node, serve until it dies, and start it again, forever. The key
+/// state is reused, so a logged-in node stays logged in across restarts.
+async fn supervise(shared: Arc<Shared>, config: tailscale::Config, auth_key: Option<String>) {
+    let node = shared.status.lock().unwrap().node.clone();
+    loop {
+        {
+            let mut status = shared.status.lock().unwrap();
+            status.auth = "connecting".into();
+            status.login_url = None;
+            status.ipv4 = None;
+            status.listening = false;
+        }
+        log(format!("starting node {node}"));
+        match Device::new(&config, auth_key.clone()).await {
+            Ok(device) => {
+                let device = Arc::new(device);
+                shared.set_device(Some(device.clone()));
+                let auth = tokio::spawn(track_auth(shared.clone(), device.clone()));
+                let error = serve_node(&shared, &device).await;
+                auth.abort();
+                shared.set_device(None);
+                log(format!("node stopped: {error:#}"));
+            }
+            Err(error) => log(format!("starting the tailnet node: {error}")),
+        }
+        tokio::time::sleep(RESTART_DELAY).await;
+    }
 }
 
 fn bind_local(socket: &Path) -> Result<UnixListener> {
@@ -121,20 +160,15 @@ fn bind_local(socket: &Path) -> Result<UnixListener> {
 
 /// Keep `status.auth` current until the node is authorized, logging the
 /// login URL once per URL.
-async fn track_auth(shared: Arc<Shared>) {
+async fn track_auth(shared: Arc<Shared>, device: Arc<Device>) {
     let mut announced: Option<String> = None;
     loop {
-        let state =
-            tokio::time::timeout(Duration::from_secs(10), shared.device.is_authorized()).await;
+        let state = tokio::time::timeout(Duration::from_secs(10), device.is_authorized()).await;
         let (auth, url) = match state {
             Ok(Ok(AuthState::Authorized)) => ("authorized", None),
             Ok(Ok(AuthState::NotAuthorized(url))) => ("needs_login", Some(url.to_string())),
             Ok(Err(tailscale::Error::AuthKeyRejected)) => ("key_rejected", None),
-            Ok(Err(error)) => {
-                log(format!("checking authorization: {error}"));
-                ("connecting", None)
-            }
-            Err(_) => ("connecting", None),
+            Ok(Err(_)) | Err(_) => ("connecting", None),
         };
         if let Some(url) = &url
             && announced.as_ref() != Some(url)
@@ -146,6 +180,9 @@ async fn track_auth(shared: Arc<Shared>) {
         }
         {
             let mut status = shared.status.lock().unwrap();
+            if status.listening {
+                return;
+            }
             status.auth = auth.into();
             status.login_url = url;
         }
@@ -156,18 +193,17 @@ async fn track_auth(shared: Arc<Shared>) {
     }
 }
 
-/// Wait for a tailnet address, then accept owner-only exec connections.
-async fn tailnet_loop(shared: Arc<Shared>) -> Result<()> {
-    let ipv4 = shared
-        .device
-        .ipv4_addr()
-        .await
-        .context("waiting for a tailnet address")?;
-    let listener = shared
-        .device
-        .tcp_listen((ipv4, PORT).into())
-        .await
-        .context("listening on the tailnet")?;
+/// Wait for a tailnet address, then accept owner-only exec connections until
+/// the node dies. Returns why it stopped.
+async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error {
+    let ipv4 = match device.ipv4_addr().await {
+        Ok(ipv4) => ipv4,
+        Err(error) => return anyhow::Error::new(error).context("waiting for a tailnet address"),
+    };
+    let listener = match device.tcp_listen((ipv4, PORT).into()).await {
+        Ok(listener) => listener,
+        Err(error) => return anyhow::Error::new(error).context("listening on the tailnet"),
+    };
     {
         let mut status = shared.status.lock().unwrap();
         status.ipv4 = Some(ipv4.to_string());
@@ -176,19 +212,29 @@ async fn tailnet_loop(shared: Arc<Shared>) -> Result<()> {
         status.login_url = None;
     }
     log(format!("listening on {ipv4}:{PORT}"));
+    let mut health = tokio::time::interval(HEALTH_INTERVAL);
     loop {
-        let stream = match listener.accept().await {
-            Ok(stream) => stream,
-            Err(error) => {
-                log(format!("accept failed: {error}"));
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log(format!("accept failed: {error}"));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            },
+            _ = health.tick() => {
+                if let Err(error) = device.self_node().await {
+                    return anyhow::Error::new(error).context("tailnet runtime stopped");
+                }
                 continue;
             }
         };
         let shared = shared.clone();
+        let device = device.clone();
         tokio::spawn(async move {
             let remote = stream.remote_addr();
-            let verdict = check_peer(&shared.device, remote.ip()).await;
+            let verdict = check_peer(&device, remote.ip()).await;
             let peer_name = verdict
                 .as_ref()
                 .map(|(name, _)| name.clone())
@@ -289,7 +335,10 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
     if !listening {
         bail!("this node is not on the tailnet yet (auth: {auth}); run `babysit tailnet login`");
     }
-    let node = tokio::time::timeout(Duration::from_secs(10), shared.device.peer_by_name(peer))
+    let device = shared
+        .device()
+        .context("the tailnet node is restarting; try again")?;
+    let node = tokio::time::timeout(Duration::from_secs(10), device.peer_by_name(peer))
         .await
         .context("timed out looking up the peer")??
         .with_context(|| {
@@ -298,7 +347,7 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
     let ip = node.tailnet_address.ipv4.addr();
     tokio::time::timeout(
         Duration::from_secs(15),
-        shared.device.tcp_connect((ip, PORT).into()),
+        device.tcp_connect((ip, PORT).into()),
     )
     .await
     .with_context(|| format!("timed out connecting to {peer} ({ip}:{PORT})"))?
