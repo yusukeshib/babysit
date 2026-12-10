@@ -190,7 +190,9 @@ _babysit() {
                 attach|a)
                     _arguments \
                         '--session[Session id]:session:__babysit_sessions' \
-                        '--no-reconnect[Return instead of reconnecting after SSH loss]'
+                        '--no-reconnect[Return instead of reconnecting after SSH loss]' \
+                        '--since=[Start at this raw-log byte offset]:bytes:' \
+                        '--from-now[Only output produced after attaching]'
                     ;;
                 expect)
                     _arguments \

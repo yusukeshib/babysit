@@ -88,7 +88,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --namespace --namespace-prefix --json" -- "$cur"))
 		;;
 	attach | a)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-reconnect" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-reconnect --since --from-now" -- "$cur"))
 		;;
 	prune)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --older-than --dry-run --json" -- "$cur"))

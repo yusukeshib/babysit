@@ -144,8 +144,34 @@ pub async fn detach(bs: &Babysit, session: Option<String>, json: bool) -> Result
 /// Resolve a user-supplied selector (id or $BABYSIT_SESSION_ID) and attach to
 /// it. Errors if no such session exists — used by `babysit attach`.
 pub async fn attach(bs: &Babysit, session: Option<String>) -> Result<i32> {
+    attach_from(bs, session, Start::Backlog).await
+}
+
+/// Where an attach starts streaming output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Replay the bounded raw backlog first (rebuilds a terminal display).
+    Backlog,
+    /// Only output from this raw-log byte offset on (no replay).
+    Offset(u64),
+    /// Only output produced after attaching.
+    Now,
+}
+
+/// [`attach`] with an explicit start position (`attach --since/--from-now`).
+pub async fn attach_from(bs: &Babysit, session: Option<String>, start: Start) -> Result<i32> {
     let id = session::resolve(bs, session).await?;
-    attach_to(bs, id).await
+    let since = match start {
+        Start::Backlog => None,
+        Start::Offset(offset) => Some(offset),
+        Start::Now => Some(
+            tokio::fs::metadata(bs.output_log_path(&id))
+                .await
+                .map(|meta| meta.len())
+                .unwrap_or(0),
+        ),
+    };
+    attach_since(bs, id, since).await
 }
 
 /// Attach the current terminal to the session with the exact id `id` and
@@ -157,16 +183,26 @@ pub async fn attach(bs: &Babysit, session: Option<String>) -> Result<i32> {
 /// worker to bind its socket, so this is safe to call right after spawning a
 /// worker (the `babysit run` path) before the session dir is written.
 pub async fn attach_to(bs: &Babysit, id: String) -> Result<i32> {
+    attach_since(bs, id, None).await
+}
+
+/// `since`: stream only output from this raw-log offset on, without the
+/// backlog replay.
+async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i32> {
     let stream = match connect_retry(bs, &id).await? {
         Some(s) => s,
         // Session already finished before we could attach: print whatever the
         // log captured and report the recorded exit code.
-        None => return fallback_finished(bs, &id).await,
+        None => return fallback_finished(bs, &id, since).await,
     };
 
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let mut stream = stream;
-    let hello = format!("{{\"op\":\"attach\",\"cols\":{cols},\"rows\":{rows},\"protocol\":1}}\n");
+    let mut hello = serde_json::json!({"op": "attach", "cols": cols, "rows": rows, "protocol": 1});
+    if let Some(since) = since {
+        hello["since"] = since.into();
+    }
+    let hello = format!("{hello}\n");
     stream.write_all(hello.as_bytes()).await?;
     stream.flush().await?;
 
@@ -339,11 +375,15 @@ fn exit_code_from_status(status: Option<Status>) -> i32 {
 
 /// The session finished before we attached: dump the captured log and return
 /// the recorded exit code, so `babysit run -- <quick cmd>` still behaves.
-async fn fallback_finished(bs: &Babysit, id: &str) -> Result<i32> {
+async fn fallback_finished(bs: &Babysit, id: &str, since: Option<u64>) -> Result<i32> {
     if let Ok(bytes) = tokio::fs::read(bs.output_log_path(id)).await {
         use std::io::Write;
+        let start = since
+            .and_then(|offset| usize::try_from(offset).ok())
+            .unwrap_or(0)
+            .min(bytes.len());
         let mut out = std::io::stdout();
-        let _ = out.write_all(&bytes);
+        let _ = out.write_all(&bytes[start..]);
         let _ = out.flush();
     }
     Ok(recorded_exit_code(bs, id).await)

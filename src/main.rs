@@ -162,15 +162,24 @@ async fn main() -> Result<()> {
                 if detach {
                     std::process::exit(0);
                 }
-                let code = remote::attach_in(&host, id, true).await?;
+                let code = remote::attach_in(&host, id, true, None).await?;
                 std::process::exit(code);
             }
-            cli::Command::Attach { sel, no_reconnect } => {
+            cli::Command::Attach {
+                sel,
+                no_reconnect,
+                since,
+                from_now,
+            } => {
                 let id = sel
                     .session
                     .or_else(|| std::env::var("BABYSIT_SESSION_ID").ok())
                     .context("remote attach requires --session <ID>")?;
-                let code = remote::attach_in(&host, id, !no_reconnect).await?;
+                let since = match (since, from_now) {
+                    (_, true) => Some(remote::output_end(&host, &id).await?),
+                    (since, false) => since,
+                };
+                let code = remote::attach_in(&host, id, !no_reconnect, since).await?;
                 std::process::exit(code);
             }
             cli::Command::Config { .. }
@@ -364,8 +373,15 @@ async fn main() -> Result<()> {
         cli::Command::Attach {
             sel,
             no_reconnect: _,
+            since,
+            from_now,
         } => {
-            let code = attach::attach(&bs, sel.session).await?;
+            let start = match (since, from_now) {
+                (_, true) => attach::Start::Now,
+                (Some(offset), false) => attach::Start::Offset(offset),
+                (None, false) => attach::Start::Backlog,
+            };
+            let code = attach::attach_from(&bs, sel.session, start).await?;
             std::process::exit(code);
         }
         cli::Command::Detach { sel, json } => attach::detach(&bs, sel.session, json).await,
