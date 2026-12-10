@@ -39,8 +39,20 @@ async fn main() -> Result<()> {
         }
         let bs = Babysit::from_env()?;
         let code = bs
-            .run(
-                cmd, None, detach, None, false, None, None, None, None, false,
+            .run_with_environment(
+                cmd,
+                None,
+                detach,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                Vec::new(),
+                env_namespace(),
             )
             .await?;
         std::process::exit(code);
@@ -59,6 +71,7 @@ async fn main() -> Result<()> {
         match cli.command {
             cli::Command::Run {
                 id,
+                namespace,
                 detach,
                 detached_id,
                 root,
@@ -90,6 +103,12 @@ async fn main() -> Result<()> {
                 ];
                 if let Some(dir) = &cli.dir {
                     args.extend(["--dir".into(), dir.clone()]);
+                }
+                // The remote side cannot see this environment, so forward the
+                // inherited namespace explicitly.
+                if let Some(namespace) = namespace.or_else(env_namespace) {
+                    babysit::session::validate_namespace(&namespace)?;
+                    args.extend(["--namespace".into(), namespace]);
                 }
                 if no_tty {
                     args.push("--no-tty".into());
@@ -192,6 +211,7 @@ async fn main() -> Result<()> {
     match cli.command {
         cli::Command::Run {
             id,
+            namespace,
             detach,
             detached_id,
             no_tty,
@@ -219,16 +239,18 @@ async fn main() -> Result<()> {
                     json,
                     cwd,
                     env,
+                    namespace.or_else(env_namespace),
                 )
                 .await?;
             std::process::exit(code);
         }
         cli::Command::List {
+            ns,
             json,
             watch,
             interval,
-        } => bs.list(json, watch, interval).await,
-        cli::Command::Events { interval } => bs.events(&interval).await,
+        } => bs.list(&ns.filter()?, json, watch, interval).await,
+        cli::Command::Events { ns, interval } => bs.events(&ns.filter()?, &interval).await,
         cli::Command::Status { sel, json } => bs.status(sel.session, json).await,
         cli::Command::Log {
             sel,
@@ -256,7 +278,7 @@ async fn main() -> Result<()> {
             bs.screenshot(sel.session, format, trim).await
         }
         cli::Command::Restart { sel, json } => bs.restart(sel.session, json).await,
-        cli::Command::Kill { sel, json } => bs.kill(sel.session, json).await,
+        cli::Command::Kill { sel, ns, json } => bs.kill(sel.session, &ns.filter()?, json).await,
         cli::Command::Send {
             sel,
             text,
@@ -311,7 +333,12 @@ async fn main() -> Result<()> {
             std::process::exit(code);
         }
         cli::Command::Detach { sel, json } => attach::detach(&bs, sel.session, json).await,
-        cli::Command::Prune { dry_run, json } => bs.prune(dry_run, json).await,
+        cli::Command::Prune {
+            ns,
+            older_than,
+            dry_run,
+            json,
+        } => bs.prune(&ns.filter()?, older_than, dry_run, json).await,
         cli::Command::Upgrade => {
             #[cfg(feature = "upgrade")]
             {
@@ -334,4 +361,13 @@ async fn main() -> Result<()> {
         cli::Command::RemoteBridge { sel } => remote::bridge(&bs, sel.session).await,
         cli::Command::RemoteInfo => unreachable!(),
     }
+}
+
+/// The inherited `$BABYSIT_NAMESPACE`, if set and non-empty. `run` uses it
+/// when `--namespace` is absent, so sessions started inside a namespaced
+/// session join the same namespace.
+fn env_namespace() -> Option<String> {
+    std::env::var("BABYSIT_NAMESPACE")
+        .ok()
+        .filter(|namespace| !namespace.is_empty())
 }

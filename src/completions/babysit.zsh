@@ -126,6 +126,7 @@ _babysit() {
                 run)
                     _arguments \
                         '--id=[Session id to assign]:id:' \
+                        '--namespace=[Group the session under this namespace]:namespace:' \
                         '--detach[Run detached in the background]' \
                         '--no-tty[Use pipes instead of a PTY (clean line output)]' \
                         '--timeout=[Auto-terminate after e.g. 30s, 10m, 2h]:duration:' \
@@ -136,7 +137,12 @@ _babysit() {
                         '*::arguments:_normal'
                     ;;
                 list|ls)
-                    _arguments '--json[Output as JSON]'
+                    _arguments \
+                        '--json[Output as JSON]' \
+                        '--watch[Refresh the list in place]' \
+                        '--interval=[Refresh interval for --watch]:duration:' \
+                        '--namespace=[Only sessions in this namespace]:namespace:' \
+                        '--namespace-prefix=[Only namespaces with this prefix]:prefix:'
                     ;;
                 status|st|info)
                     _arguments \
@@ -165,7 +171,14 @@ _babysit() {
                         '--no-newline[Do not append a trailing newline]' \
                         '--json[Emit JSON {sent, offset}]'
                     ;;
-                restart|r|kill|stop|detach|key|resize|flag|unflag)
+                kill|stop)
+                    _arguments \
+                        '--session[Session id]:session:__babysit_sessions' \
+                        '--namespace=[Kill every live session in this namespace]:namespace:' \
+                        '--namespace-prefix=[Kill every live session under this prefix]:prefix:' \
+                        '--json[Emit a JSON result]'
+                    ;;
+                restart|r|detach|key|resize|flag|unflag)
                     _arguments \
                         '--session[Session id]:session:__babysit_sessions' \
                         '--json[Emit a JSON result]'
@@ -198,6 +211,9 @@ _babysit() {
                     ;;
                 prune)
                     _arguments \
+                        '--namespace=[Only sessions in this namespace]:namespace:' \
+                        '--namespace-prefix=[Only namespaces with this prefix]:prefix:' \
+                        '--older-than=[Only sessions unchanged for this long]:duration:' \
                         '--dry-run[Print what would be deleted, but do not delete]' \
                         '--json[Emit the deleted/would-delete sessions as JSON]'
                     ;;

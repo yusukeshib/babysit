@@ -8,7 +8,7 @@
 use crate::cli::ShotFormat;
 use crate::control::{Request, Response, last_n_lines};
 use crate::paths::Babysit;
-use crate::session::{self, Meta, State, Status};
+use crate::session::{self, Meta, NamespaceFilter, State, Status};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
@@ -16,20 +16,27 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 impl Babysit {
-    pub async fn list(&self, json: bool, watch: bool, interval: String) -> Result<()> {
+    pub async fn list(
+        &self,
+        filter: &NamespaceFilter,
+        json: bool,
+        watch: bool,
+        interval: String,
+    ) -> Result<()> {
         use std::io::IsTerminal as _;
         // Screen-clearing only makes sense on a terminal; when stdout is piped
         // or redirected, fall through to a single plain render instead of
         // emitting cursor/clear escapes in a loop forever.
         let is_tty = std::io::stdout().is_terminal();
         if json || !watch || !is_tty {
-            let entries = gather_list_entries(self).await?;
+            let entries = gather_list_entries(self, filter).await?;
             if json {
                 let arr: Vec<serde_json::Value> = entries
                     .iter()
                     .map(|(m, s, note)| {
                         serde_json::json!({
                             "id": m.id,
+                            "namespace": m.namespace,
                             "cmd": m.cmd,
                             "state": s.state,
                             "alive": is_owner_alive(m, s),
@@ -62,7 +69,7 @@ impl Babysit {
                     return Ok(());
                 }
                 _ = ticker.tick() => {
-                    let entries = gather_list_entries(self).await?;
+                    let entries = gather_list_entries(self, filter).await?;
                     // Read each session's latest output line (cheap: tail of
                     // the log only) so the watch view shows current activity.
                     let mut last_lines = Vec::with_capacity(entries.len());
@@ -266,10 +273,63 @@ impl Babysit {
         emit_result(json, data, || format!("restart queued for session {id}"))
     }
 
-    pub async fn kill(&self, session: Option<String>, json: bool) -> Result<()> {
+    pub async fn kill(
+        &self,
+        session: Option<String>,
+        filter: &NamespaceFilter,
+        json: bool,
+    ) -> Result<()> {
+        if !filter.is_all() {
+            anyhow::ensure!(
+                session.is_none(),
+                "-s cannot be combined with --namespace/--namespace-prefix"
+            );
+            return self.kill_namespace(filter, json).await;
+        }
         let id = session::resolve(self, session).await?;
         let data = operate(self, &id, &Request::Kill, "kill").await?;
         emit_result(json, data, || format!("killed session {id}"))
+    }
+
+    /// Kill every live session matching `filter`. A session that finishes on
+    /// its own between the scan and the kill counts as skipped, not failed.
+    /// Fails (after reporting every session) if any kill failed.
+    async fn kill_namespace(&self, filter: &NamespaceFilter, json: bool) -> Result<()> {
+        let entries = gather_list_entries(self, filter).await?;
+        let mut results = Vec::new();
+        let mut failed = 0usize;
+        for (meta, _, _) in entries.iter().filter(|(m, s, _)| is_owner_alive(m, s)) {
+            let id = &meta.id;
+            match operate(self, id, &Request::Kill, "kill").await {
+                Ok(data) => {
+                    if !json {
+                        println!("killed session {id}");
+                    }
+                    results.push(serde_json::json!({ "id": id, "result": data }));
+                }
+                Err(error) => {
+                    let finished = session::read_status(self, id)
+                        .await
+                        .is_ok_and(|s| s.state.is_terminal());
+                    if finished {
+                        results.push(serde_json::json!({ "id": id, "skipped": "finished" }));
+                        continue;
+                    }
+                    failed += 1;
+                    if !json {
+                        eprintln!("babysit: {error:#}");
+                    }
+                    results.push(serde_json::json!({ "id": id, "error": format!("{error:#}") }));
+                }
+            }
+        }
+        if json {
+            println!("{}", serde_json::to_string(&results)?);
+        } else if results.is_empty() {
+            println!("(no live sessions)");
+        }
+        anyhow::ensure!(failed == 0, "failed to kill {failed} session(s)");
+        Ok(())
     }
 
     pub async fn send(
@@ -520,7 +580,20 @@ impl Babysit {
     /// Delete session directories for sessions that are in a terminal state
     /// (exited / killed) or whose owning babysit process has died. Live
     /// sessions (running, with a live owner) are never touched.
-    pub async fn prune(&self, dry_run: bool, json: bool) -> Result<()> {
+    pub async fn prune(
+        &self,
+        filter: &NamespaceFilter,
+        older_than: Option<String>,
+        dry_run: bool,
+        json: bool,
+    ) -> Result<()> {
+        let older_than = older_than
+            .as_deref()
+            .map(crate::run::parse_duration)
+            .transpose()?
+            .map(chrono::Duration::from_std)
+            .transpose()?;
+        let cutoff = older_than.map(|age| Utc::now() - age);
         let ids = session::list_ids(self).await?;
         let mut targets: Vec<(String, Meta)> = Vec::new();
         for id in &ids {
@@ -529,7 +602,18 @@ impl Babysit {
                 // Unparseable meta — leave it alone rather than silently nuke it.
                 Err(_) => continue,
             };
+            if !filter.matches(meta.namespace.as_deref()) {
+                continue;
+            }
             let status = session::read_status(self, id).await.ok();
+            if let Some(cutoff) = cutoff {
+                let last_change = status
+                    .as_ref()
+                    .map_or(meta.started_at, |status| status.last_change);
+                if last_change > cutoff {
+                    continue;
+                }
+            }
             let alive = session::is_pid_alive(meta.babysit_pid);
             let should_delete = match status.as_ref().map(|s| s.state) {
                 Some(State::Exited | State::Killed) => true,
@@ -635,7 +719,10 @@ fn truncate_cols(s: &str, max: usize) -> String {
     out
 }
 
-async fn gather_list_entries(bs: &Babysit) -> Result<Vec<(Meta, Status, Option<String>)>> {
+async fn gather_list_entries(
+    bs: &Babysit,
+    filter: &NamespaceFilter,
+) -> Result<Vec<(Meta, Status, Option<String>)>> {
     let ids = session::list_ids(bs).await?;
     let mut entries = Vec::new();
     for id in &ids {
@@ -643,6 +730,9 @@ async fn gather_list_entries(bs: &Babysit) -> Result<Vec<(Meta, Status, Option<S
             Ok(m) => m,
             Err(_) => continue,
         };
+        if !filter.matches(meta.namespace.as_deref()) {
+            continue;
+        }
         let status = session::read_status(bs, id)
             .await
             .unwrap_or(Status::starting());

@@ -47,6 +47,7 @@ impl Babysit {
             json,
             None,
             Vec::new(),
+            None,
         )
         .await
     }
@@ -66,7 +67,11 @@ impl Babysit {
         json: bool,
         cwd: Option<PathBuf>,
         env: Vec<(String, String)>,
+        namespace: Option<String>,
     ) -> Result<i32> {
+        if let Some(namespace) = &namespace {
+            session::validate_namespace(namespace)?;
+        }
         // Parse the inputs up front so a bad value errors before we spawn.
         // Use parse_timeout (not parse_duration) so `0`/`none`/`off`/`never`
         // mean "no timeout" here too, consistent with wait/expect/wait-idle —
@@ -92,6 +97,7 @@ impl Babysit {
                 size,
                 view_cmd,
                 env,
+                namespace,
             )
             .await?;
             return Ok(0);
@@ -109,6 +115,7 @@ impl Babysit {
             view_cmd.as_deref(),
             cwd.as_deref(),
             &env,
+            namespace.as_deref(),
         )?;
         self.await_registration(&session_id, &mut worker).await?;
         if json {
@@ -159,12 +166,14 @@ impl Babysit {
         size: Option<(u16, u16)>,
         view_cmd: Option<String>,
         mut env: Vec<(String, String)>,
+        namespace: Option<String>,
     ) -> Result<()> {
         let meta = Meta {
             id: id.clone(),
             cmd: cmd.clone(),
             babysit_pid: std::process::id(),
             started_at: Utc::now(),
+            namespace: namespace.clone(),
         };
         session::write_meta_with_tty(self, &meta, tty).await?;
         session::write_status(self, &id, &Status::starting()).await?;
@@ -181,6 +190,12 @@ impl Babysit {
         // parrot — babysit's identity (`babysit attach -s …`).
         if self.is_cli() {
             env.push(("BABYSIT_SESSION_ID".into(), id.clone()));
+            // Sessions started from inside this one join its namespace. Set it
+            // explicitly: the worker's own environment may come from a client
+            // that passed --namespace instead of the variable.
+            if let Some(namespace) = namespace {
+                env.push(("BABYSIT_NAMESPACE".into(), namespace));
+            }
         }
         let hub = OutputHub::new();
         let pane = match Pane::spawn(&cmd, rows, cols, &env, Some(&log_path), hub.clone(), tty) {
@@ -426,6 +441,7 @@ impl Babysit {
         view_cmd: Option<&str>,
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
+        namespace: Option<&str>,
     ) -> Result<std::process::Child> {
         use std::process::{Command, Stdio};
 
@@ -437,6 +453,9 @@ impl Babysit {
             .arg(id)
             .arg("--root")
             .arg(self.root());
+        if let Some(namespace) = namespace {
+            command.arg("--namespace").arg(namespace);
+        }
         if no_tty {
             command.arg("--no-tty");
         }
