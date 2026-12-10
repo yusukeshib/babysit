@@ -10,6 +10,80 @@ pub struct Meta {
     pub cmd: Vec<String>,
     pub babysit_pid: u32,
     pub started_at: DateTime<Utc>,
+    /// Optional grouping label (`run --namespace`, `$BABYSIT_NAMESPACE`).
+    /// Fixed for the session's lifetime; absent in pre-namespace metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// Maximum namespace length in bytes.
+const MAX_NAMESPACE_LEN: usize = 128;
+
+/// Reject namespaces that are empty, overlong, or contain characters outside
+/// ASCII letters, digits, `-`, `_`, `.`, `/`, `:`. Keeps them safe to show in
+/// tables and to pass through shells and SSH unquoted.
+pub fn validate_namespace(namespace: &str) -> Result<()> {
+    if namespace.is_empty() {
+        return Err(anyhow!("namespace must not be empty"));
+    }
+    if namespace.len() > MAX_NAMESPACE_LEN {
+        return Err(anyhow!(
+            "namespace too long (max {MAX_NAMESPACE_LEN} characters)"
+        ));
+    }
+    if !namespace
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+    {
+        return Err(anyhow!(
+            "namespace may only contain ASCII letters, digits, `-`, `_`, `.`, `/`, `:`"
+        ));
+    }
+    Ok(())
+}
+
+/// Selects sessions by namespace. The default matches every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum NamespaceFilter {
+    /// Every session, with or without a namespace.
+    #[default]
+    All,
+    /// Sessions whose namespace equals this value.
+    Exact(String),
+    /// Sessions whose namespace starts with this value.
+    Prefix(String),
+}
+
+impl NamespaceFilter {
+    /// Build a filter from the CLI's mutually exclusive flags.
+    pub fn from_flags(exact: Option<String>, prefix: Option<String>) -> Result<Self> {
+        match (exact, prefix) {
+            (Some(_), Some(_)) => Err(anyhow!(
+                "--namespace and --namespace-prefix are mutually exclusive"
+            )),
+            (Some(namespace), None) => {
+                validate_namespace(&namespace)?;
+                Ok(Self::Exact(namespace))
+            }
+            (None, Some(prefix)) => {
+                validate_namespace(&prefix)?;
+                Ok(Self::Prefix(prefix))
+            }
+            (None, None) => Ok(Self::All),
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub fn matches(&self, namespace: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Exact(want) => namespace == Some(want.as_str()),
+            Self::Prefix(prefix) => namespace.is_some_and(|ns| ns.starts_with(prefix.as_str())),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -73,6 +147,7 @@ impl Status {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
+    pub namespace: Option<String>,
     pub cmd: Vec<String>,
     pub state: String,
     pub alive: bool,
@@ -88,6 +163,7 @@ impl SessionInfo {
             alive: is_owner_alive(&meta, &status),
             state: state_str(status.state).to_string(),
             id: meta.id,
+            namespace: meta.namespace,
             cmd: meta.cmd,
             exit_code: status.exit_code,
             note,
@@ -111,12 +187,20 @@ impl Babysit {
     /// data-first surface for embedding. Sessions whose metadata can't be read
     /// (mid-write, corrupt) are skipped, exactly like the CLI.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        self.list_sessions_in(&NamespaceFilter::All).await
+    }
+
+    /// [`list_sessions`](Self::list_sessions) restricted to `filter`.
+    pub async fn list_sessions_in(&self, filter: &NamespaceFilter) -> Result<Vec<SessionInfo>> {
         let ids = list_ids(self).await?;
         let mut entries: Vec<(Meta, Status, Option<String>)> = Vec::new();
         for id in &ids {
             let Ok(meta) = read_meta(self, id).await else {
                 continue;
             };
+            if !filter.matches(meta.namespace.as_deref()) {
+                continue;
+            }
             let status = read_status(self, id).await.unwrap_or(Status {
                 last_change: meta.started_at,
                 ..Status::starting()
@@ -375,7 +459,35 @@ mod tests {
             cmd: vec!["pi".to_string()],
             babysit_pid: 123,
             started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
+            namespace: None,
         }
+    }
+
+    #[test]
+    fn namespace_filter_matches_exact_prefix_and_all() {
+        let exact = NamespaceFilter::from_flags(Some("pi/a".into()), None).unwrap();
+        let prefix = NamespaceFilter::from_flags(None, Some("pi/".into())).unwrap();
+        let all = NamespaceFilter::from_flags(None, None).unwrap();
+        assert!(exact.matches(Some("pi/a")));
+        assert!(!exact.matches(Some("pi/ab")));
+        assert!(!exact.matches(None));
+        assert!(prefix.matches(Some("pi/ab")));
+        assert!(!prefix.matches(Some("other")));
+        assert!(!prefix.matches(None));
+        assert!(all.matches(None) && all.matches(Some("x")));
+        assert!(NamespaceFilter::from_flags(Some("a".into()), Some("b".into())).is_err());
+        assert!(validate_namespace("").is_err());
+        assert!(validate_namespace("a b").is_err());
+        assert!(validate_namespace(&"a".repeat(129)).is_err());
+        assert!(validate_namespace("pi/0193-ab:x_y.z").is_ok());
+    }
+
+    #[test]
+    fn meta_without_namespace_still_parses() {
+        let json = r#"{"id":"a","cmd":["x"],"babysit_pid":1,"started_at":"2025-01-01T00:00:00Z"}"#;
+        let meta: Meta = serde_json::from_str(json).unwrap();
+        assert_eq!(meta.namespace, None);
+        assert!(!serde_json::to_string(&meta).unwrap().contains("namespace"));
     }
 
     #[tokio::test]

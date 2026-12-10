@@ -44,7 +44,7 @@ _babysit() {
 	case "$subcmd" in
 	run)
 		case "$cur" in
-		-*) COMPREPLY=($(compgen -W "--id --detach --no-tty --timeout --idle-timeout --size --json" -- "$cur")) ;;
+		-*) COMPREPLY=($(compgen -W "--id --namespace --detach --no-tty --timeout --idle-timeout --size --json" -- "$cur")) ;;
 		*) COMPREPLY=($(compgen -c -- "$cur")) ;;
 		esac
 		;;
@@ -61,7 +61,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
 		;;
 	list | ls)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --watch --interval --namespace --namespace-prefix" -- "$cur"))
 		;;
 	status | st | info)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
@@ -81,14 +81,17 @@ _babysit() {
 	send | type)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-newline --json" -- "$cur"))
 		;;
-	restart | r | kill | stop | detach)
+	restart | r | detach)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
+		;;
+	kill | stop)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --namespace --namespace-prefix --json" -- "$cur"))
 		;;
 	attach | a)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-reconnect" -- "$cur"))
 		;;
 	prune)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--dry-run --json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --older-than --dry-run --json" -- "$cur"))
 		;;
 	config)
 		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "zsh bash" -- "$cur"))

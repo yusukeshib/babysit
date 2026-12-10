@@ -46,6 +46,21 @@ unchanged.
 `-s <id>` selects a session; there is no "most recent" fallback. Inside the
 wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
 
+## Namespaces
+
+`run --namespace NS` groups a session (letters, digits, `-`, `_`, `.`, `/`,
+`:`; up to 128 characters). Without the flag, `run` uses `$BABYSIT_NAMESPACE`,
+and a namespaced session exports `$BABYSIT_NAMESPACE` to its wrapped command,
+so sessions started from inside it join the same namespace. Remote `run`
+forwards the namespace explicitly.
+
+`list`, `events`, `kill`, and `prune` accept `--namespace NS` (exact) or
+`--namespace-prefix PREFIX`; without either they cover every session.
+`kill --namespace NS` terminates every live session in the namespace.
+`prune --older-than DUR` only deletes sessions whose last state change is at
+least that old. `list --json` and `events` include a `namespace` field (`null`
+when unset).
+
 ## Automation across hosts
 
 Use `--dir /absolute/path` or `--dir '~/relative-to-home'` to select a state root on the execution host. It overrides `BABYSIT_DIR`. `run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.

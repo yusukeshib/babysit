@@ -91,6 +91,23 @@ pub struct SessionSel {
     pub session: Option<String>,
 }
 
+/// Namespace filter flags, shared by list/events/kill/prune.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct NamespaceSel {
+    /// Only sessions in this namespace
+    #[arg(long, value_name = "NS", conflicts_with = "namespace_prefix")]
+    pub namespace: Option<String>,
+    /// Only sessions whose namespace starts with this prefix
+    #[arg(long = "namespace-prefix", value_name = "PREFIX")]
+    pub namespace_prefix: Option<String>,
+}
+
+impl NamespaceSel {
+    pub fn filter(self) -> anyhow::Result<crate::session::NamespaceFilter> {
+        crate::session::NamespaceFilter::from_flags(self.namespace, self.namespace_prefix)
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Internal: report remote transport compatibility
@@ -108,6 +125,11 @@ pub enum Command {
         /// allowed characters: ASCII letters, digits, `-`, `_`, `.`.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        /// Group the session under this namespace (default:
+        /// $BABYSIT_NAMESPACE). Wrapped commands inherit it through
+        /// $BABYSIT_NAMESPACE, so sessions they start join the same namespace.
+        #[arg(long, value_name = "NS")]
+        namespace: Option<String>,
         /// Run detached: start the command in the background and return
         /// immediately. babysit keeps supervising it; query later with
         /// `babysit log`/`status`.
@@ -163,6 +185,8 @@ pub enum Command {
     /// List all babysit sessions
     #[command(alias = "ls")]
     List {
+        #[command(flatten)]
+        ns: NamespaceSel,
         #[arg(long)]
         json: bool,
         /// Continuously refresh the list in place (like `watch`), until
@@ -175,6 +199,8 @@ pub enum Command {
     },
     /// Stream a session snapshot and subsequent changes as newline-delimited JSON
     Events {
+        #[command(flatten)]
+        ns: NamespaceSel,
         /// Registry scan interval (e.g. 200ms, 2s)
         #[arg(long, default_value = "200ms", value_name = "DUR")]
         interval: String,
@@ -265,10 +291,15 @@ pub enum Command {
         json: bool,
     },
     /// Terminate the wrapped command
+    ///
+    /// With --namespace or --namespace-prefix (and no -s), terminates every
+    /// live session in the namespace instead of one session.
     #[command(alias = "stop")]
     Kill {
         #[command(flatten)]
         sel: SessionSel,
+        #[command(flatten)]
+        ns: NamespaceSel,
         /// Emit a JSON result instead of a human message
         #[arg(long)]
         json: bool,
@@ -412,6 +443,12 @@ pub enum Command {
     },
     /// Delete sessions whose wrapped command has finished or whose owner died
     Prune {
+        #[command(flatten)]
+        ns: NamespaceSel,
+        /// Only sessions whose last state change is at least this old
+        /// (e.g. 3d, 12h). Applies to finished and dead sessions alike.
+        #[arg(long = "older-than", value_name = "DUR")]
+        older_than: Option<String>,
         /// Print what would be deleted, but don't delete
         #[arg(long)]
         dry_run: bool,

@@ -1,6 +1,6 @@
 //! Machine-readable registry observation over a single local or SSH connection.
 
-use crate::session::{self, Meta, Status};
+use crate::session::{self, Meta, NamespaceFilter, Status};
 use crate::{Babysit, SessionInfo, run};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -20,14 +20,14 @@ struct SyncRequest {
 }
 
 impl Babysit {
-    pub async fn events(&self, interval: &str) -> Result<()> {
+    pub async fn events(&self, filter: &NamespaceFilter, interval: &str) -> Result<()> {
         let period = run::parse_duration(interval)?;
         ensure!(!period.is_zero(), "events interval must be positive");
         let mut input = BufReader::new(tokio::io::stdin()).lines();
         let mut output = tokio::io::stdout();
         emit(&mut output, json!({"type": "hello", "protocol": EVENTS_PROTOCOL, "version": env!("CARGO_PKG_VERSION")})).await?;
 
-        let (mut registry, sessions, _) = Registry::default().scan(self).await?;
+        let (mut registry, sessions, _) = Registry::new(filter.clone()).scan(self).await?;
         emit(
             &mut output,
             json!({"type": "snapshot", "sessions": sessions}),
@@ -64,8 +64,16 @@ impl Babysit {
     }
 }
 
+/// Cached sessions matching `filter`. A session's namespace is fixed in its
+/// metadata, so a cache hit (unchanged stamps) never needs re-filtering.
 #[derive(Default)]
-struct Registry(HashMap<String, CachedSession>);
+struct Registry {
+    sessions: HashMap<String, CachedSession>,
+    /// Sessions outside `filter`, keyed by id with their meta.json stamp, so
+    /// a shared root does not re-read other namespaces' metadata every scan.
+    excluded: HashMap<String, FileStamp>,
+    filter: NamespaceFilter,
+}
 
 struct CachedSession {
     files: [Option<FileStamp>; 3],
@@ -77,7 +85,7 @@ struct CachedSession {
 
 // ctime catches in-place edits even when mtime is preserved; device and inode
 // distinguish replacements (including prune followed by reusing an ID).
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp(u64, u64, i64, i64);
 
 fn stamp(path: &Path) -> Option<FileStamp> {
@@ -91,6 +99,14 @@ fn stamp(path: &Path) -> Option<FileStamp> {
 }
 
 impl Registry {
+    fn new(filter: NamespaceFilter) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            excluded: HashMap::new(),
+            filter,
+        }
+    }
+
     async fn scan(self, bs: &Babysit) -> Result<(Self, Vec<SessionInfo>, Vec<String>)> {
         // Batch filesystem work instead of dispatching each operation to the
         // blocking pool separately, and only read files when a stamp changes.
@@ -107,7 +123,8 @@ impl Registry {
                 return Err(error).with_context(|| format!("reading registry {}", dir.display()));
             }
         };
-        let mut next = HashMap::with_capacity(self.0.len());
+        let mut next = HashMap::with_capacity(self.sessions.len());
+        let mut excluded = HashMap::new();
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         for entry in entries.into_iter().flatten() {
@@ -120,7 +137,13 @@ impl Registry {
             };
             let paths = [bs.meta_path(&id), bs.status_path(&id), bs.note_path(&id)];
             let files = paths.each_ref().map(|path| stamp(path));
-            let previous = self.0.remove(&id);
+            if let Some(old) = self.excluded.remove(&id)
+                && files[0].as_ref() == Some(&old)
+            {
+                excluded.insert(id, old);
+                continue;
+            }
+            let previous = self.sessions.remove(&id);
             let cached = match previous {
                 Some(mut old) if old.files == files && old.cacheable => {
                     // The worker can die without updating status.json.
@@ -139,6 +162,19 @@ impl Registry {
                         }
                         continue;
                     };
+                    if !self.filter.matches(meta.namespace.as_deref()) {
+                        // Out of scope (possibly a replacement that reused an
+                        // id from a matching session).
+                        if let Some(old) = previous {
+                            removed.push(old.info.id);
+                        }
+                        // Stamp taken before the read: a concurrent rewrite
+                        // only causes one extra read next scan.
+                        if let Some(meta_stamp) = files[0] {
+                            excluded.insert(id, meta_stamp);
+                        }
+                        continue;
+                    }
                     let status = read_json::<Status>(&paths[1]);
                     let note = fs::read(&paths[2])
                         .ok()
@@ -167,10 +203,14 @@ impl Registry {
             };
             next.insert(id, cached);
         }
-        removed.extend(self.0.into_values().map(|old| old.info.id));
+        removed.extend(self.sessions.into_values().map(|old| old.info.id));
         changed.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
         Ok((
-            Self(next),
+            Self {
+                sessions: next,
+                excluded,
+                filter: self.filter,
+            },
             changed.into_iter().map(|(_, info)| info).collect(),
             removed,
         ))
@@ -208,6 +248,7 @@ mod tests {
             cmd: vec!["first".into()],
             babysit_pid: owner.id(),
             started_at: Utc::now(),
+            namespace: None,
         };
         session::write_meta(&bs, &meta).await?;
         let mut status = Status::starting();
@@ -251,6 +292,55 @@ mod tests {
         assert_eq!(changed[0].cmd, replacement.cmd);
         assert_eq!(changed[0].state, "starting");
         assert!(removed.is_empty());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registry_filters_by_namespace_and_reports_out_of_scope_replacements() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-registry-ns-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap(),
+        ));
+        let bs = Babysit::new(&root);
+        let write = |id: &str, namespace: Option<&str>| {
+            let meta = Meta {
+                id: id.into(),
+                cmd: vec!["true".into()],
+                babysit_pid: 1,
+                started_at: Utc::now(),
+                namespace: namespace.map(Into::into),
+            };
+            let bs = bs.clone();
+            async move { session::write_meta(&bs, &meta).await }
+        };
+        write("mine", Some("pi/a")).await?;
+        write("other", Some("pi/b")).await?;
+        write("plain", None).await?;
+
+        let filter = NamespaceFilter::Exact("pi/a".into());
+        let (registry, snapshot, _) = Registry::new(filter).scan(&bs).await?;
+        let ids: Vec<_> = snapshot.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["mine"]);
+        assert_eq!(snapshot[0].namespace.as_deref(), Some("pi/a"));
+        assert_eq!(registry.excluded.len(), 2);
+
+        // Unchanged out-of-scope sessions stay cached and silent.
+        let (registry, changed, removed) = registry.scan(&bs).await?;
+        assert!(changed.is_empty() && removed.is_empty());
+
+        // An id reused by another namespace leaves the stream as `removed`.
+        fs::remove_dir_all(bs.session_dir("mine"))?;
+        write("mine", Some("pi/b")).await?;
+        let (_, changed, removed) = registry.scan(&bs).await?;
+        assert!(changed.is_empty());
+        assert_eq!(removed, ["mine"]);
+
+        let (_, prefixed, _) = Registry::new(NamespaceFilter::Prefix("pi/".into()))
+            .scan(&bs)
+            .await?;
+        assert_eq!(prefixed.len(), 2);
         fs::remove_dir_all(root)?;
         Ok(())
     }
