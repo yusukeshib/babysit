@@ -71,6 +71,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         );
     }
 
+    raise_open_file_limit();
     let dir = state_dir(bs);
     crate::control::ensure_private_dir(&dir)?;
     let key_file = dir.join("keys.json");
@@ -523,11 +524,33 @@ async fn handle_local(mut stream: UnixStream, shared: &Shared) -> Result<()> {
                 },
             )
             .await?;
-            let mut remote = remote;
-            // Errors here are just one side going away.
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+            relay(stream, remote).await;
             Ok(())
         }
+    }
+}
+
+/// Relays an exec connection between the local helper and the peer until
+/// either side ends, then drops both.
+///
+/// The exec protocol carries its own end (the exit frame), and each side
+/// shuts its write half only when it is done with the connection, so there
+/// is nothing left to wait for once one direction ends. Waiting for both
+/// (`copy_bidirectional`) leaked every connection whose peer never delivered
+/// EOF over the tailnet: the helper had exited, but the task, the Unix
+/// socket and the tailnet stream stayed until the file descriptor limit
+/// was reached and serve refused all local requests.
+async fn relay<L, R>(local: L, remote: R)
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut local_read, mut local_write) = tokio::io::split(local);
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+    // Errors are just one side going away.
+    tokio::select! {
+        _ = tokio::io::copy(&mut local_read, &mut remote_write) => {}
+        _ = tokio::io::copy(&mut remote_read, &mut local_write) => {}
     }
 }
 
@@ -670,5 +693,74 @@ pub async fn login_command(bs: &Babysit) -> Result<()> {
             _ => {}
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A gateway holds a few descriptors per relayed connection; launchd starts
+/// services with a soft limit of 256 open files. Raise the soft limit to the
+/// hard limit (capped, as macOS rejects `RLIM_INFINITY` here).
+fn raise_open_file_limit() {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    if let Ok((soft, hard)) = getrlimit(Resource::RLIMIT_NOFILE) {
+        let target = hard.min(65_536);
+        if target > soft {
+            let _ = setrlimit(Resource::RLIMIT_NOFILE, target, hard);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The local helper exits while the peer never sends EOF (as a tailnet
+    /// stream can): the relay must end and drop both sides anyway.
+    #[tokio::test]
+    async fn relay_ends_when_the_local_side_closes() {
+        let (local, mut helper) = tokio::io::duplex(1024);
+        let (remote, mut peer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(relay(local, remote));
+        helper.write_all(b"request").await.unwrap();
+        let mut buf = [0u8; 7];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"request");
+        peer.write_all(b"reply").await.unwrap();
+        let mut buf = [0u8; 5];
+        helper.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"reply");
+        drop(helper); // the helper exits; `peer` stays open
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("relay kept a finished connection open")
+            .unwrap();
+        // The relay dropped its end of the peer connection.
+        let mut rest = Vec::new();
+        assert_eq!(peer.read_to_end(&mut rest).await.unwrap(), 0);
+    }
+
+    /// The peer finishes first: everything it sent reaches the helper.
+    #[tokio::test]
+    async fn relay_delivers_the_peer_output_before_ending() {
+        let (local, mut helper) = tokio::io::duplex(64);
+        let (remote, mut peer) = tokio::io::duplex(64);
+        let task = tokio::spawn(relay(local, remote));
+        let payload = vec![7u8; 10_000];
+        let writer = {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                peer.write_all(&payload).await.unwrap();
+                peer.shutdown().await.unwrap();
+                peer
+            })
+        };
+        let mut got = Vec::new();
+        helper.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        let _peer = writer.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
