@@ -4,6 +4,9 @@ version = "0.17.0"
 edition = "2024"
 description = "Wrap a shell command in a PTY and expose it to external AI agents (Claude / Codex) via subcommands"
 license = "MIT"
+# Not published to crates.io: the tailnet feature needs patched dependencies
+# via [patch], which `cargo package` drops.
+publish = false
 repository = "https://github.com/yusukeshib/babysit"
 readme = "README.md"
 keywords = ["pty", "ai", "agent", "wrapper", "claude"]

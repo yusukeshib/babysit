@@ -43,27 +43,6 @@ jobs:
             echo "should_release=true" >> $GITHUB_OUTPUT
           fi
 
-  publish:
-    name: Publish to crates.io
-    needs: check-version
-    if: needs.check-version.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # Skip when this version is already on crates.io (e.g. a re-run after a
-      # later job failed), so the rest of the release can still proceed.
-      - run: |
-          version='${{ needs.check-version.outputs.version }}'
-          if curl -sfA 'babysit-release (github.com/yusukeshib/babysit)' "https://crates.io/api/v1/crates/babysit/$version" >/dev/null; then
-            echo "babysit $version is already published"
-          else
-            cargo publish
-          fi
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
   build:
     name: Build ${{ matrix.target }}
     needs: check-version
