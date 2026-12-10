@@ -94,6 +94,26 @@ pub enum LocalRequest {
     Exec { peer: String },
     /// Report this node's state.
     Status,
+    /// List the babysit nodes this node would accept (same user, untagged).
+    Hosts,
+}
+
+/// A babysit node on the tailnet, as reported by [`LocalRequest::Hosts`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Host {
+    /// The `ts://<name>` name.
+    pub name: String,
+    /// The tailnet node name (`babysit-<name>`).
+    pub node: String,
+    pub ipv4: String,
+    /// Whether control reports the node online (`None`: not known yet).
+    pub online: Option<bool>,
+}
+
+/// `babysit-<name>` -> `<name>` for babysit node hostnames.
+pub fn host_from_node(node: &str) -> Option<&str> {
+    node.strip_prefix(NODE_PREFIX)
+        .filter(|name| !name.is_empty())
 }
 
 /// Reply to [`LocalRequest::Exec`].
