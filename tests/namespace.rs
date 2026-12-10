@@ -22,7 +22,7 @@ fn temp_root(label: &str) -> PathBuf {
 fn cli_env(root: &Path, namespace: Option<&str>, args: &[&str]) -> Output {
     let mut command = Command::new(bin());
     command
-        .env("BABYSIT_DIR", root)
+        .env("HOME", root)
         .env_remove("BABYSIT_NAMESPACE")
         .env_remove("BABYSIT_SESSION_ID")
         .args(args);

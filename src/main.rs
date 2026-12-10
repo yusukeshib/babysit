@@ -1,7 +1,7 @@
 //! The babysit CLI — a thin dispatcher over the `babysit` library (see lib.rs).
 //! All logic lives in the library; this binary only parses args, builds the
 //! [`Babysit`] context (the ONE place the environment is consulted, via
-//! `from_env`), and routes each subcommand to a method on it.
+//! `from_home`), and routes each subcommand to a method on it.
 
 use anyhow::{Context, Result, bail};
 use babysit::{Babysit, attach, cli, remote, session};
@@ -37,7 +37,7 @@ async fn main() -> Result<()> {
             eprintln!("babysit: empty command after `--`");
             std::process::exit(2);
         }
-        let bs = Babysit::from_env()?;
+        let bs = Babysit::from_home()?;
         let code = bs
             .run_with_environment(
                 cmd,
@@ -101,9 +101,6 @@ async fn main() -> Result<()> {
                     "--detach".into(),
                     "--json".into(),
                 ];
-                if let Some(dir) = &cli.dir {
-                    args.extend(["--dir".into(), dir.clone()]);
-                }
                 // The remote side cannot see this environment, so forward the
                 // inherited namespace explicitly.
                 if let Some(namespace) = namespace.or_else(env_namespace) {
@@ -142,7 +139,7 @@ async fn main() -> Result<()> {
                 let created = if output.status.success() {
                     true
                 } else if generated && output.status.code() == Some(255) {
-                    remote::confirm_session(&host, &id, cli.dir.as_deref()).await?
+                    remote::confirm_session(&host, &id).await?
                 } else {
                     false
                 };
@@ -165,7 +162,7 @@ async fn main() -> Result<()> {
                 if detach {
                     std::process::exit(0);
                 }
-                let code = remote::attach_in(&host, id, true, cli.dir.as_deref()).await?;
+                let code = remote::attach_in(&host, id, true).await?;
                 std::process::exit(code);
             }
             cli::Command::Attach { sel, no_reconnect } => {
@@ -173,7 +170,7 @@ async fn main() -> Result<()> {
                     .session
                     .or_else(|| std::env::var("BABYSIT_SESSION_ID").ok())
                     .context("remote attach requires --session <ID>")?;
-                let code = remote::attach_in(&host, id, !no_reconnect, cli.dir.as_deref()).await?;
+                let code = remote::attach_in(&host, id, !no_reconnect).await?;
                 std::process::exit(code);
             }
             cli::Command::Config { .. }
@@ -191,7 +188,7 @@ async fn main() -> Result<()> {
 
     // Build the context once. The detached worker re-exec carries its root
     // explicitly via `--root` so it never depends on inherited env; every other
-    // invocation derives the root from `$BABYSIT_DIR` (or `~/.babysit`).
+    // invocation uses `~/.babysit`.
     let root_override = match &cli.command {
         cli::Command::Run { root: Some(r), .. } => Some(r.clone()),
         _ => None,
@@ -202,10 +199,7 @@ async fn main() -> Result<()> {
     // Library embedders construct Babysit::new directly and stay invisible.
     let bs = match root_override {
         Some(r) => Babysit::new(r).cli_mode(),
-        None => match cli.dir.as_deref() {
-            Some(dir) => Babysit::from_cli_dir(dir)?,
-            None => Babysit::from_env()?,
-        },
+        None => Babysit::from_home()?,
     };
 
     match cli.command {

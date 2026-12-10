@@ -5,11 +5,10 @@
 //! `<root>/sessions/<id>/{meta.json,status.json,output.log,note}` and short,
 //! hashed control-socket paths live under the user's private
 //! `~/.babysit-sockets/` directory (falling back to `/tmp/babysit-<uid>` when a
-//! home directory is unavailable). The library NEVER reads the environment to
-//! discover its state root: the embedder passes it in via [`Babysit::new`].
-//! [`BaseDirs`] is used only to locate per-user storage; [`Babysit::from_env`]
-//! is the only place `$BABYSIT_DIR` is read. Embedders (e.g. `looop`) compute
-//! their own state root and call `new`.
+//! home directory is unavailable or too long for a socket path). The library
+//! NEVER reads the environment to discover its state root: the embedder passes
+//! it in via [`Babysit::new`]. The CLI always uses `~/.babysit`
+//! ([`Babysit::from_home`]); tests isolate it with a temporary `$HOME`.
 
 use anyhow::{Context, Result};
 use directories::BaseDirs;
@@ -45,6 +44,7 @@ impl Babysit {
         let uid = nix::unistd::Uid::effective().as_raw();
         let sockets = BaseDirs::new()
             .map(|base| base.home_dir().join(".babysit-sockets"))
+            .filter(|dir| fits_socket_path(dir))
             .unwrap_or_else(|| PathBuf::from(format!("/tmp/babysit-{uid}")));
         Self {
             root: root.into(),
@@ -84,40 +84,11 @@ impl Babysit {
         self.cli
     }
 
-    /// Binary-boundary convenience: derive the root from `$BABYSIT_DIR` (which
-    /// must be absolute), falling back to `~/.babysit`. This is the ONE place
-    /// the environment is read, and only the `babysit` CLI calls it; library
-    /// embedders use [`Babysit::new`] with a path they computed themselves.
-    pub fn from_env() -> Result<Self> {
-        if let Some(dir) = std::env::var_os("BABYSIT_DIR")
-            && !dir.is_empty()
-        {
-            let path = PathBuf::from(dir);
-            if !path.is_absolute() {
-                anyhow::bail!(
-                    "$BABYSIT_DIR must be an absolute path (got `{}`)",
-                    path.display()
-                );
-            }
-            return Ok(Self::new(path).cli_mode());
-        }
+    /// The `babysit` CLI context: the state root is always `~/.babysit`.
+    /// Library embedders use [`Babysit::new`] with a path they computed.
+    pub fn from_home() -> Result<Self> {
         let base = BaseDirs::new().context("could not determine home directory")?;
         Ok(Self::new(base.home_dir().join(".babysit")).cli_mode())
-    }
-
-    /// Resolve an explicit CLI root on the host that owns the sessions.
-    pub fn from_cli_dir(dir: &str) -> Result<Self> {
-        let path = if let Some(relative) = dir.strip_prefix("~/") {
-            let base = BaseDirs::new().context("could not determine home directory")?;
-            base.home_dir().join(relative.trim_start_matches('/'))
-        } else {
-            PathBuf::from(dir)
-        };
-        anyhow::ensure!(
-            path.is_absolute(),
-            "--dir must be an absolute path or begin with ~/ (got `{dir}`)"
-        );
-        Ok(Self::new(path).cli_mode())
     }
 
     /// The state root (`<root>/sessions/<id>/...` live under it).
@@ -180,6 +151,15 @@ impl Babysit {
     }
 }
 
+/// Unix socket paths are limited to 104 bytes including the NUL on macOS (108
+/// on Linux). A control socket is `<dir>/<16 hex>/<16 hex>`, 34 bytes past
+/// `dir`.
+const SOCKET_PATH_MAX: usize = 103;
+
+fn fits_socket_path(dir: &Path) -> bool {
+    dir.as_os_str().as_encoded_bytes().len() + 34 <= SOCKET_PATH_MAX
+}
+
 /// Stable, dependency-free FNV-1a hash for compact socket names. This is not a
 /// security primitive; it only needs deterministic, negligible-collision names
 /// within one babysit root.
@@ -223,6 +203,14 @@ mod tests {
             Some(Path::new("/usr/local/bin/looop")),
             "an embedder can pin a stable supervisor path"
         );
+    }
+
+    #[test]
+    fn long_socket_dirs_do_not_fit() {
+        assert!(fits_socket_path(Path::new(
+            "/Users/someone/.babysit-sockets"
+        )));
+        assert!(!fits_socket_path(&Path::new("/").join("h".repeat(80))));
     }
 
     #[test]

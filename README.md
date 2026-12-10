@@ -29,8 +29,8 @@ The command runs under a background worker that owns the PTY, logs all output,
 and serves a Unix control socket. Your terminal is just attached to it, so you
 can detach, re-attach, and query from other terminals.
 
-State lives in `~/.babysit/sessions/<id>/`. Set `$BABYSIT_DIR` (absolute path) to
-change the root. `status`, `log`, and `screenshot` work after the worker exits;
+State lives in `~/.babysit/sessions/<id>/`; group sessions with `run --namespace`.
+`status`, `log`, and `screenshot` work after the worker exits;
 `send`, `key`, `restart`, and `kill` need it alive.
 
 `output.log` preserves the raw captured bytes. Its optional sibling
@@ -63,9 +63,9 @@ when unset).
 
 ## Automation across hosts
 
-Use `--dir /absolute/path` or `--dir '~/relative-to-home'` to select a state root on the execution host. It overrides `BABYSIT_DIR`. `run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.
+`run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.
 
-`babysit [--host HOST] [--dir PATH] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a scan and returns `{"type":"synced","sync":1}` after any resulting changes. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit.
+`babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a scan and returns `{"type":"synced","sync":1}` after any resulting changes. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit.
 
 ## Remote hosts over SSH
 
@@ -103,8 +103,8 @@ passed to `ssh` as its destination. The embedding API remains local-only.
 
 babysit is also a library. Everything is reached through a `Babysit` context — an
 explicit handle to a state root. The library never reads the environment to find
-its root; you pass it in. (`$BABYSIT_DIR` is consulted only by the `babysit`
-binary, via `Babysit::from_env`.)
+its root; you pass it in. (The `babysit` binary uses
+`~/.babysit`, via `Babysit::from_home`.)
 
 ```rust
 use babysit::Babysit;
@@ -120,8 +120,8 @@ bs.kill(Some(id), false).await?;
 ```
 
 Embedders (e.g. [`looop`](https://github.com/yusukeshib/looop)) compute their own
-root and call `Babysit::new`, so a babysit-backed tool never has to touch
-`$BABYSIT_DIR` or share the global `~/.babysit`.
+root and call `Babysit::new`, so a babysit-backed tool never has to share the
+global `~/.babysit`.
 
 ## Install
 

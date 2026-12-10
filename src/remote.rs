@@ -131,16 +131,13 @@ pub async fn capture(host: &str, args: &[String]) -> Result<std::process::Output
 
 /// After an ambiguous create transport failure, query the caller-chosen ID for
 /// a bounded period. This never retries `run`, so it cannot duplicate work.
-pub async fn confirm_session(host: &str, id: &str, dir: Option<&str>) -> Result<bool> {
-    let mut args = vec![
+pub async fn confirm_session(host: &str, id: &str) -> Result<bool> {
+    let args = vec![
         "status".into(),
         "--session".into(),
         id.into(),
         "--json".into(),
     ];
-    if let Some(dir) = dir {
-        args.extend(["--dir".into(), dir.into()]);
-    }
     for attempt in 0..10 {
         let output = capture(host, &args).await?;
         if output.status.success() {
@@ -281,11 +278,8 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
     }
 }
 
-fn spawn_bridge(host: &str, id: &str, dir: Option<&str>) -> Result<Child> {
-    let mut args = vec!["__remote-bridge".into(), "--session".into(), id.into()];
-    if let Some(dir) = dir {
-        args.extend(["--dir".into(), dir.into()]);
-    }
+fn spawn_bridge(host: &str, id: &str) -> Result<Child> {
+    let args = vec!["__remote-bridge".into(), "--session".into(), id.into()];
     ssh_command(host, &args)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -418,11 +412,7 @@ async fn reconnect_after_loss(
     Ok(false)
 }
 
-pub async fn attach(host: &str, id: String, reconnect: bool) -> Result<i32> {
-    attach_in(host, id, reconnect, None).await
-}
-
-pub async fn attach_in(host: &str, id: String, reconnect: bool, dir: Option<&str>) -> Result<i32> {
+pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
     struct TerminalCleanup(bool);
     impl Drop for TerminalCleanup {
         fn drop(&mut self) {
@@ -463,7 +453,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, dir: Option<&str
     let mut cleanup = TerminalCleanup(false);
 
     'reconnect: loop {
-        let mut child = spawn_bridge(host, &id, dir)?;
+        let mut child = spawn_bridge(host, &id)?;
         let mut child_in = child.stdin.take().context("ssh stdin unavailable")?;
         let child_out = child.stdout.take().context("ssh stdout unavailable")?;
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));

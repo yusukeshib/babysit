@@ -14,10 +14,7 @@ fn terminal_status_is_written_after_the_final_output() {
     for (index, tty) in [true, false, true, false].into_iter().enumerate() {
         let id = format!("drain-{index}");
         let mut command = Command::new(env!("CARGO_BIN_EXE_babysit"));
-        command
-            .arg("--dir")
-            .arg(&root)
-            .args(["run", "-d", "--id", &id]);
+        command.env("HOME", &root).args(["run", "-d", "--id", &id]);
         if !tty {
             command.arg("--no-tty");
         }
@@ -26,7 +23,7 @@ fn terminal_status_is_written_after_the_final_output() {
             .output()
             .unwrap();
         assert!(launch.status.success(), "{launch:?}");
-        let session = root.join("sessions").join(&id);
+        let session = root.join(".babysit/sessions").join(&id);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let status: Value =
@@ -60,7 +57,7 @@ fn events_sync_observes_registered_launch_and_removal() {
     ));
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_babysit"));
-        command.arg("--dir").arg(&root);
+        command.env("HOME", &root);
         command
     };
     let mut stream = command()
