@@ -15,6 +15,44 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Vendored tailscale-rs matches the pinned release plus patches
+        run: |
+          scripts/vendor-tailscale.sh
+          git status --porcelain -- vendor
+          test -z "$(git status --porcelain -- vendor)"
       - run: cargo fmt -- --check
       - run: cargo clippy -- -D warnings
+      - run: cargo clippy --no-default-features -- -D warnings
       - run: cargo test
+
+  # The release targets that are easiest to break (musl, cross aarch64), so a
+  # dependency change fails here instead of during a release.
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+            use_cross: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-tools
+        if: ${{ !matrix.use_cross }}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install cross
+        if: matrix.use_cross
+        run: cargo install cross --git https://github.com/cross-rs/cross
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build (native)
+        if: ${{ !matrix.use_cross }}
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build (cross)
+        if: matrix.use_cross
+        run: cross build --release --target ${{ matrix.target }}
