@@ -1,6 +1,5 @@
 # babysit
 
-[![crates.io](https://img.shields.io/badge/crates.io-v0.8.2-orange)](https://crates.io/crates/babysit)
 [![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/yusukeshib/babysit/blob/main/LICENSE)
 
 Wrap a command in a PTY and control it from another terminal. The command runs
@@ -127,10 +126,11 @@ global `~/.babysit`.
 
 Pick one.
 
-From crates.io:
+From source (babysit is no longer published to crates.io; a git install
+builds this repository, including any patched dependencies):
 
 ```sh
-cargo install babysit
+cargo install --locked --git https://github.com/yusukeshib/babysit
 ```
 
 With Nix flakes:
