@@ -236,6 +236,122 @@ async fn hosts_are_probed_and_list_all_hosts_merges_them() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+async fn cli_stdin(home: &Path, args: &[&str], stdin: &'static [u8]) -> Output {
+    use tokio::io::AsyncWriteExt;
+    let mut child = Command::new(bin())
+        .env("HOME", home)
+        .env_remove("BABYSIT_NAMESPACE")
+        .env_remove("BABYSIT_SESSION_ID")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(stdin).await.unwrap();
+    // Keep stdin open (attach ignores EOF anyway); the session's exit ends it.
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("attach did not finish")
+        .unwrap();
+    drop(input);
+    output
+}
+
+/// `attach --from-now` and `--since` skip the backlog, locally and over ts://,
+/// so a line protocol can be driven through attach.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_since_skips_output_before_the_offset() {
+    let home = short_home("tssince");
+    fake_serve(&home);
+    for (n, host) in [None, Some("ts://box")].into_iter().enumerate() {
+        let id = format!("since{n}");
+        let run = cli(
+            &home,
+            &[
+                "run",
+                "--id",
+                &id,
+                "--detach",
+                "--no-tty",
+                "--",
+                "sh",
+                "-c",
+                "echo before; read l; echo got:$l; read m; echo second:$m",
+            ],
+        )
+        .await;
+        assert!(run.status.success());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // The first reply comes via `send`; the --since attach starts right
+        // after it, so only the second reply may appear.
+        let status = cli(&home, &["status", "-s", &id, "--json"]).await;
+        let before: Value = serde_json::from_slice(&status.stdout).unwrap();
+        let before = before["status"]["output_bytes"].as_u64().unwrap();
+        assert_eq!(before, "before\n".len() as u64);
+
+        let send = cli(&home, &["send", "-s", &id, "one"]).await;
+        assert!(send.status.success());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let since = (before + "got:one\n".len() as u64).to_string();
+        let mut since_args = Vec::new();
+        if let Some(host) = host {
+            since_args.extend(["--host", host]);
+        }
+        since_args.extend(["attach", "-s", &id, "--since", &since]);
+        let attach = cli_stdin(&home, &since_args, b"two\n").await;
+        assert_eq!(
+            String::from_utf8_lossy(&attach.stdout),
+            "second:two\n",
+            "{host:?}: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        assert!(attach.status.success());
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn from_now_attach_streams_only_new_output() {
+    let home = short_home("tsnow");
+    fake_serve(&home);
+    for (n, host) in [None, Some("ts://box")].into_iter().enumerate() {
+        let id = format!("now{n}");
+        let run = cli(
+            &home,
+            &[
+                "run",
+                "--id",
+                &id,
+                "--detach",
+                "--no-tty",
+                "--",
+                "sh",
+                "-c",
+                "echo before; read l; echo got:$l",
+            ],
+        )
+        .await;
+        assert!(run.status.success());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut args = Vec::new();
+        if let Some(host) = host {
+            args.extend(["--host", host]);
+        }
+        args.extend(["attach", "-s", &id, "--from-now"]);
+        let attach = cli_stdin(&home, &args, b"hi\n").await;
+        assert_eq!(
+            String::from_utf8_lossy(&attach.stdout),
+            "got:hi\n",
+            "{host:?}: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        assert!(attach.status.success());
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_peer_and_missing_serve_are_transport_failures() {
     let home = short_home("tsfail");

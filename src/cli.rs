@@ -445,6 +445,14 @@ pub enum Command {
         /// Return if the SSH transport drops instead of reconnecting
         #[arg(long)]
         no_reconnect: bool,
+        /// Stream output from this raw-log byte offset on instead of replaying
+        /// the backlog (offsets: `status --json` `output_bytes`, `send --json`
+        /// `offset`). Suits programs speaking a line protocol over stdio
+        #[arg(long, value_name = "BYTES", conflicts_with = "from_now")]
+        since: Option<u64>,
+        /// Stream only output produced after attaching (no backlog replay)
+        #[arg(long)]
+        from_now: bool,
     },
     /// Detach any terminal currently attached to a session
     Detach {

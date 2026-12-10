@@ -64,6 +64,23 @@ when unset).
 
 `run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.
 
+### Line protocols over attach
+
+`attach` also works as a byte pipe to a session started with `run --no-tty`,
+e.g. a JSONL RPC server such as `pi --mode rpc`:
+
+```sh
+$ babysit --host ts://devbox run -d --no-tty --id rpc -- pi --mode rpc
+$ my-client | babysit --host ts://devbox attach -s rpc --from-now | my-client
+```
+
+`--from-now` skips the backlog replay; `--since BYTES` starts at a raw-log
+offset (from `status --json` `output_bytes`), so a client can resume exactly
+where it stopped. Piped stdin is never dropped: input written before the
+connection is ready, or while reconnecting, is delivered once connected. The
+child's stderr shares the stream with stdout, and closing stdin does not close
+the child's stdin.
+
 `babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a scan and returns `{"type":"synced","sync":1}` after any resulting changes. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit.
 
 ## Remote hosts over SSH
@@ -210,7 +227,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `flag` / `unflag` | Flag a session for attention / clear it |
 | `restart` | Restart the command |
 | `kill` | Terminate the command's process group (graceful signal, then forced escalation) and return only after exit is confirmed |
-| `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`) / detach others |
+| `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`; `--from-now`/`--since` skip the replay) / detach others |
 | `prune` | Delete finished or dead sessions |
 | `upgrade` | Self-update |
 | `hosts` | Babysit hosts on the tailnet and whether they answer (`--json`) |

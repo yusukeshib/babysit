@@ -147,6 +147,29 @@ pub async fn proxy(host: &str, args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(255))
 }
 
+/// The remote session's current raw-log size (`status --json` `output_bytes`),
+/// for `attach --from-now`.
+pub async fn output_end(host: &str, id: &str) -> Result<u64> {
+    let args = vec![
+        "status".into(),
+        "--session".into(),
+        id.into(),
+        "--json".into(),
+    ];
+    let output = capture(host, &args).await?;
+    if !output.status.success() {
+        bail!(
+            "remote status failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("invalid remote status output")?;
+    value["status"]["output_bytes"]
+        .as_u64()
+        .context("remote status has no output_bytes")
+}
+
 pub async fn capture(host: &str, args: &[String]) -> Result<std::process::Output> {
     let mut command = host_command(host, args)?;
     command.stdin(Stdio::null()).kill_on_drop(true);
@@ -321,6 +344,8 @@ struct ReconnectTarget<'a> {
     host: &'a str,
     id: &'a str,
     visual: bool,
+    /// Whether stdin is a terminal (see `attach_in`).
+    interactive: bool,
 }
 
 struct ReconnectStatus {
@@ -429,7 +454,9 @@ async fn reconnect_after_loss(
     }
     let status = status.as_mut().expect("reconnect status was initialized");
     status.show_waiting(target.host, target.id, delay, target.visual);
-    if wait_reconnect(delay, stdin_rx, filter).await? {
+    if !target.interactive {
+        tokio::time::sleep(delay).await;
+    } else if wait_reconnect(delay, stdin_rx, filter).await? {
         if target.visual {
             clear_reconnect_display();
         }
@@ -439,7 +466,10 @@ async fn reconnect_after_loss(
     Ok(false)
 }
 
-pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
+/// Attach to a remote session. `since`: start at this raw-log offset instead
+/// of replaying the backlog (later reconnects resume from the last offset
+/// either way).
+pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u64>) -> Result<i32> {
     struct TerminalCleanup(bool);
     impl Drop for TerminalCleanup {
         fn drop(&mut self) {
@@ -463,14 +493,19 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
         }
     });
 
-    let _raw = if std::io::stdin().is_terminal() {
+    // A human at a terminal must not have keystrokes typed while offline
+    // replayed into the program, so those are dropped. Piped input (a line
+    // protocol driven through attach) is data instead: keep it queued and
+    // deliver it once connected.
+    let interactive = std::io::stdin().is_terminal();
+    let _raw = if interactive {
         RawGuard::enter().ok()
     } else {
         None
     };
     let mut winch = signal(SignalKind::window_change())?;
     let mut filter = DetachFilter::default();
-    let mut cursor: Option<u64> = None;
+    let mut cursor: Option<u64> = since;
     let mut resumable = true;
     let mut established_once = false;
     let mut delay = Duration::from_millis(250);
@@ -511,7 +546,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                         Some(_) => continue,
                         None => return Ok((0, true)),
                     },
-                    chunk = stdin_rx.recv() => {
+                    chunk = stdin_rx.recv(), if interactive => {
                         if let Some(bytes) = chunk {
                             let (_, detach) = filter.push(&bytes);
                             if detach { return Ok((2, true)); }
@@ -534,13 +569,15 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                 // The ready frame can win select while stdin chunks are already
                 // queued. Drain them too: nothing typed before readiness may
                 // leak into the resumed program, but detach must still work.
-                if discard_queued_input(&mut stdin_rx, &mut filter) {
+                if interactive && discard_queued_input(&mut stdin_rx, &mut filter) {
                     let _ = child.kill().await;
                     attach::restore_terminal_modes();
                     cleanup.0 = false;
                     return Ok(0);
                 }
-                filter.discard_pending();
+                if interactive {
+                    filter.discard_pending();
+                }
             }
             Ok(Ok((2, _))) => {
                 let _ = child.kill().await;
@@ -565,6 +602,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                         host,
                         id: &id,
                         visual: visual_reconnect,
+                        interactive,
                     },
                     "SSH bridge closed before the attach handshake completed".into(),
                     cursor,
@@ -595,6 +633,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                         host,
                         id: &id,
                         visual: visual_reconnect,
+                        interactive,
                     },
                     format!("attach handshake failed: {error}"),
                     cursor,
@@ -628,6 +667,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                         host,
                         id: &id,
                         visual: visual_reconnect,
+                        interactive,
                     },
                     "timed out waiting for the attach handshake".into(),
                     cursor,
@@ -670,6 +710,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                                         host,
                                         id: &id,
                                         visual: visual_reconnect,
+                                        interactive,
                                     },
                                     format!(
                                         "remote output gap: expected offset {expected}, received {received}"
@@ -735,6 +776,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                                 host,
                                 id: &id,
                                 visual: visual_reconnect,
+                                interactive,
                             },
                             reason,
                             cursor,
@@ -771,6 +813,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                                 host,
                                 id: &id,
                                 visual: visual_reconnect,
+                                interactive,
                             },
                             format!("failed to send remote input: {error}"),
                             cursor,
@@ -818,6 +861,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                                 host,
                                 id: &id,
                                 visual: visual_reconnect,
+                                interactive,
                             },
                             format!("failed to flush remote input: {error}"),
                             cursor,
@@ -857,6 +901,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool) -> Result<i32> {
                             host,
                             id: &id,
                             visual: visual_reconnect,
+                            interactive,
                         },
                         format!("failed to resize the remote terminal: {error}"),
                         cursor,
