@@ -14,10 +14,6 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "local", value_name = "HOST")]
     pub host: String,
 
-    /// State root on the selected host (absolute path or ~/…)
-    #[arg(long, global = true, value_name = "PATH")]
-    pub dir: Option<String>,
-
     #[command(subcommand)]
     pub command: Command,
 }
@@ -34,7 +30,7 @@ MODEL
   all output to a log, and serves a per-session control socket. Your terminal (or
   an agent's `babysit` calls) are just clients of that worker, so you can detach,
   re-attach, and query state from anywhere. State lives in ~/.babysit/sessions/<id>/
-  (override the ~/.babysit root with $BABYSIT_DIR, e.g. for tests or demos).
+  (group sessions with `run --namespace`).
 
 SELECTING A SESSION
   `run --json` prints the session id as JSON. Other commands take `-s <id>`;

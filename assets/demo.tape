@@ -17,7 +17,7 @@ Set Theme "Dracula"
 # --- setup (hidden) ---
 Hide
 Type "export PATH=$PWD/target/release:$HOME/.local/state/nixy/env/bin:$PATH" Enter
-Type "export BABYSIT_DIR=$(mktemp -d)/babysit" Enter
+Type "export HOME=$(mktemp -d /tmp/demo.XXXX)" Enter
 Type "clear" Enter
 Show
 

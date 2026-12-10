@@ -8,8 +8,8 @@
 //!
 //! Everything is reached through a [`Babysit`] context — an explicit handle to a
 //! state root. The library never reads the environment to find its root; the
-//! embedder passes it to [`Babysit::new`]. This keeps the library a pure
-//! function of its inputs: no `$BABYSIT_DIR` action-at-a-distance.
+//! embedder passes it to [`Babysit::new`]. The `babysit` CLI always
+//! uses `~/.babysit`.
 
 pub mod attach;
 pub mod cli;

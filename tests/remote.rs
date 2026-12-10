@@ -132,7 +132,7 @@ fn cli_command(root: &Path, ssh: &Path) -> Command {
     let mut command = Command::new(bin());
     command
         .env("PATH", std::env::join_paths(paths).unwrap())
-        .env("BABYSIT_DIR", root.join("remote-state"))
+        .env("HOME", root.join("remote-home"))
         .env("BABYSIT_SSH", ssh)
         .env("FAKE_ONCE", root.join("first-bridge"))
         .env("FAKE_PROXY", root.join("drop-first-bridge.py"));
@@ -199,7 +199,7 @@ fn incompatible_remote_is_rejected_before_foreground_run_creation() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("protocol 0 is incompatible"));
-    assert!(!root.join("remote-state/sessions").exists());
+    assert!(!root.join("remote-home/.babysit/sessions").exists());
     let _ = fs::remove_dir_all(root);
 }
 

@@ -22,7 +22,7 @@ fn temp_root(label: &str) -> PathBuf {
 
 fn cli(root: &Path, args: &[&str]) -> Output {
     Command::new(bin())
-        .env("BABYSIT_DIR", root)
+        .env("HOME", root)
         .args(args)
         .output()
         .unwrap()
