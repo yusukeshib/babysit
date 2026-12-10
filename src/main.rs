@@ -178,7 +178,11 @@ async fn main() -> Result<()> {
             | cli::Command::RemoteBridge { .. }
             | cli::Command::TailnetExec { .. }
             | cli::Command::Serve { .. }
-            | cli::Command::Tailnet { .. } => {
+            | cli::Command::Tailnet { .. }
+            | cli::Command::Hosts { .. }
+            | cli::Command::List {
+                all_hosts: true, ..
+            } => {
                 bail!("this command cannot be routed with --host");
             }
             _ => {
@@ -244,9 +248,44 @@ async fn main() -> Result<()> {
         cli::Command::List {
             ns,
             json,
+            all_hosts: true,
+            ..
+        } => {
+            #[cfg(feature = "tailnet")]
+            {
+                let mut args = Vec::new();
+                if let Some(namespace) = ns.namespace {
+                    args.extend(["--namespace".to_string(), namespace]);
+                }
+                if let Some(prefix) = ns.namespace_prefix {
+                    args.extend(["--namespace-prefix".to_string(), prefix]);
+                }
+                babysit::tailnet::serve::list_all_hosts(&bs, args, json).await
+            }
+            #[cfg(not(feature = "tailnet"))]
+            {
+                let _ = (ns, json);
+                bail!("built without the tailnet feature");
+            }
+        }
+        cli::Command::List {
+            ns,
+            json,
             watch,
             interval,
+            all_hosts: false,
         } => bs.list(&ns.filter()?, json, watch, interval).await,
+        cli::Command::Hosts { json } => {
+            #[cfg(feature = "tailnet")]
+            {
+                babysit::tailnet::serve::hosts_command(&bs, json).await
+            }
+            #[cfg(not(feature = "tailnet"))]
+            {
+                let _ = json;
+                bail!("built without the tailnet feature");
+            }
+        }
         cli::Command::Events { ns, interval } => bs.events(&ns.filter()?, &interval).await,
         cli::Command::Status { sel, json } => bs.status(sel.session, json).await,
         cli::Command::Log {

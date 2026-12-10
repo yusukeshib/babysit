@@ -4,7 +4,7 @@
 //! `serve.sock` that relays straight into the exec server.
 
 use babysit::tailnet::exec::{self, Keepalive};
-use babysit::tailnet::{ExecReply, LocalRequest, frame};
+use babysit::tailnet::{ExecReply, Host, LocalRequest, frame};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -40,8 +40,27 @@ fn fake_serve(home: &Path) -> Arc<Mutex<Vec<String>>> {
             let home = home.clone();
             tokio::spawn(async move {
                 let line = frame::read_line(&mut stream).await.unwrap().unwrap();
-                let LocalRequest::Exec { peer } = serde_json::from_str(&line).unwrap() else {
-                    panic!("unexpected request {line}");
+                let peer = match serde_json::from_str(&line).unwrap() {
+                    LocalRequest::Exec { peer } => peer,
+                    LocalRequest::Hosts => {
+                        let hosts: Result<Vec<Host>, String> = Ok(vec![
+                            Host {
+                                name: "box".into(),
+                                node: "babysit-box".into(),
+                                ipv4: "100.64.0.2".into(),
+                                online: Some(true),
+                            },
+                            Host {
+                                name: "gone".into(),
+                                node: "babysit-gone".into(),
+                                ipv4: "100.64.0.3".into(),
+                                online: Some(false),
+                            },
+                        ]);
+                        frame::write_line(&mut stream, &hosts).await.unwrap();
+                        return;
+                    }
+                    other => panic!("unexpected request {other:?}"),
                 };
                 seen.lock().unwrap().push(peer.clone());
                 if peer != "babysit-box" {
@@ -170,6 +189,50 @@ async fn foreground_ts_run_attaches_and_returns_the_exit_code() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(String::from_utf8_lossy(&run.stdout).contains("from-remote"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_are_probed_and_list_all_hosts_merges_them() {
+    let home = short_home("tshosts");
+    fake_serve(&home);
+    let hosts = cli(&home, &["hosts", "--json"]).await;
+    assert!(
+        hosts.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hosts.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&hosts.stdout).unwrap();
+    assert_eq!(rows[0]["host"], "ts://box");
+    assert_eq!(rows[0]["reachable"], true);
+    assert_eq!(rows[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(rows[1]["name"], "gone");
+    assert_eq!(rows[1]["reachable"], false);
+
+    // "box" is served from the same HOME, so its session shows up twice:
+    // once locally and once through ts://box.
+    let run = cli(
+        &home,
+        &["run", "--id", "alljob", "--detach", "--", "sleep", "30"],
+    )
+    .await;
+    assert!(run.status.success());
+    let list = cli(&home, &["list", "--all-hosts", "--json"]).await;
+    assert!(
+        !list.status.success(),
+        "the offline host makes the listing incomplete"
+    );
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let hosts: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["id"] == "alljob")
+        .map(|row| row["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(hosts, ["local", "ts://box"]);
+    assert!(String::from_utf8_lossy(&list.stderr).contains("ts://gone"));
+    let _ = cli(&home, &["kill", "-s", "alljob"]).await;
     let _ = std::fs::remove_dir_all(&home);
 }
 

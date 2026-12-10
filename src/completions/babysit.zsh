@@ -110,6 +110,7 @@ _babysit() {
                 'detach:Detach any terminal attached to a session'
                 'prune:Delete finished or dead sessions'
                 'upgrade:Self-update to the latest version'
+                'hosts:List babysit hosts on the tailnet'
                 'serve:Tailnet gateway for --host ts://NAME (install/uninstall/status)'
                 'tailnet:Tailnet node status/login of the local serve'
                 'config:Output shell integration (eval "$(babysit config zsh)")'
@@ -143,6 +144,7 @@ _babysit() {
                         '--json[Output as JSON]' \
                         '--watch[Refresh the list in place]' \
                         '--interval=[Refresh interval for --watch]:duration:' \
+                        '--all-hosts[Also list every tailnet host]' \
                         '--namespace=[Only sessions in this namespace]:namespace:' \
                         '--namespace-prefix=[Only namespaces with this prefix]:prefix:'
                     ;;
@@ -251,7 +253,7 @@ _babysit() {
                         helpcmds=(
                             run list status log screenshot send key expect
                             wait-idle wait resize flag unflag restart kill
-                            attach detach prune upgrade serve tailnet config
+                            attach detach prune upgrade hosts serve tailnet config
                         )
                         _describe 'subcommand' helpcmds
                     fi

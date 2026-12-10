@@ -134,8 +134,10 @@ dials the peer, so it must run on the client too.
   After a peer's serve restarts, connections to it can fail for about a
   minute before they recover on their own.
 
-`babysit serve status` and `babysit tailnet status` show the service and the
-node's state.
+`babysit hosts` lists the babysit nodes you can reach (same owner, untagged)
+and probes each one; `babysit list --all-hosts` runs `list` locally and on all
+of them (`--json` rows gain a `host` field). `babysit serve status` and
+`babysit tailnet status` show the service and the node's state.
 
 ## Library use (embedding)
 
@@ -195,7 +197,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | Command | Description |
 | --- | --- |
 | `run` | Wrap a command in a PTY (`babysit -- <cmd>` shorthand; `-d` detached; `--json` prints the id) |
-| `list` (`ls`) | List sessions |
+| `list` (`ls`) | List sessions; `--all-hosts` adds every tailnet host |
 | `status` | Session state and exit code |
 | `log` | Show output; `--tail`, `--grep`, `--follow`, `--since` |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
@@ -211,6 +213,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`) / detach others |
 | `prune` | Delete finished or dead sessions |
 | `upgrade` | Self-update |
+| `hosts` | Babysit hosts on the tailnet and whether they answer (`--json`) |
 | `serve` | Tailnet gateway for `--host ts://…`; `serve install\|uninstall\|status` |
 | `tailnet` | `tailnet status` / `tailnet login` for the local serve |
 | `config` | Shell completions: `eval "$(babysit config zsh\|bash)"` |

@@ -200,6 +200,15 @@ pub enum Command {
         /// Refresh interval for --watch (e.g. 500ms, 2s).
         #[arg(long, value_name = "DUR", default_value = "1s")]
         interval: String,
+        /// Also list every babysit host on the tailnet (see `babysit hosts`);
+        /// JSON rows gain a `host` field
+        #[arg(long = "all-hosts", conflicts_with = "watch")]
+        all_hosts: bool,
+    },
+    /// List babysit hosts on the tailnet reachable with `--host ts://<name>`
+    Hosts {
+        #[arg(long)]
+        json: bool,
     },
     /// Stream a session snapshot and subsequent changes as newline-delimited JSON
     Events {

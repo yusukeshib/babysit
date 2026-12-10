@@ -6,7 +6,7 @@
 
 use super::exec::{self, Keepalive, TRANSPORT_FAILURE};
 use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
-use super::{ExecReply, Identity, LocalRequest, PORT, Status};
+use super::{ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::PermissionsExt;
@@ -269,6 +269,189 @@ async fn probe(device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// Babysit peers this node would accept connections from, sorted by name.
+async fn list_hosts(device: &Device) -> Result<Vec<Host>> {
+    let limit = Duration::from_secs(10);
+    let this = tokio::time::timeout(limit, device.self_node())
+        .await
+        .context("self node lookup hung")??;
+    let peers = tokio::time::timeout(limit, device.peers())
+        .await
+        .context("peer list hung")??;
+    let this = identity(&this);
+    let mut hosts: Vec<Host> = peers
+        .iter()
+        .filter(|peer| super::authorize(&this, Some(&identity(peer))).is_ok())
+        .filter_map(|peer| {
+            let name = super::host_from_node(&peer.hostname)?;
+            Some(Host {
+                name: name.to_string(),
+                node: peer.hostname.clone(),
+                ipv4: peer.tailnet_address.ipv4.addr().to_string(),
+                // `NodeStatus` is not re-exported; its Display is stable
+                // ("online", "offline, …", "unknown").
+                online: match peer.status.to_string() {
+                    status if status == "online" => Some(true),
+                    status if status.starts_with("offline") => Some(false),
+                    _ => None,
+                },
+            })
+        })
+        .collect();
+    hosts.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(hosts)
+}
+
+/// Ask the local serve for the babysit hosts on the tailnet.
+pub async fn hosts(bs: &Babysit) -> Result<Vec<Host>> {
+    let mut stream = connect_local(bs).await?;
+    frame::write_line(&mut stream, &LocalRequest::Hosts).await?;
+    let line = frame::read_line(&mut stream)
+        .await?
+        .context("babysit serve closed the connection")?;
+    serde_json::from_str::<std::result::Result<Vec<Host>, String>>(&line)?
+        .map_err(|error| anyhow::anyhow!(error))
+}
+
+/// `babysit hosts`: list babysit hosts and probe each with `__remote-info`.
+pub async fn hosts_command(bs: &Babysit, json: bool) -> Result<()> {
+    let hosts = hosts(bs).await?;
+    let probes = futures_join(hosts.iter().map(|host| {
+        let target = format!("{}{}", super::HOST_SCHEME, host.name);
+        async move { crate::remote::verify(&target).await }
+    }))
+    .await;
+    if json {
+        let rows: Vec<serde_json::Value> = hosts
+            .iter()
+            .zip(&probes)
+            .map(|(host, probe)| {
+                serde_json::json!({
+                    "name": host.name,
+                    "host": format!("{}{}", super::HOST_SCHEME, host.name),
+                    "node": host.node,
+                    "ipv4": host.ipv4,
+                    "online": host.online,
+                    "reachable": probe.is_ok(),
+                    "version": probe.as_ref().ok().map(|info| info.version.clone()),
+                    "error": probe.as_ref().err().map(|e| format!("{e:#}")),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    let width = hosts
+        .iter()
+        .map(|h| h.name.len() + 5)
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!("{:<width$}  {:<15}  STATUS", "HOST", "ADDRESS");
+    for (host, probe) in hosts.iter().zip(&probes) {
+        let status = match probe {
+            Ok(info) => format!("ok (babysit {})", info.version),
+            Err(_) if host.online == Some(false) => "offline".into(),
+            Err(error) => format!("unreachable: {}", one_line(&format!("{error:#}"))),
+        };
+        println!(
+            "{:<width$}  {:<15}  {status}",
+            format!("{}{}", super::HOST_SCHEME, host.name),
+            host.ipv4
+        );
+    }
+    Ok(())
+}
+
+fn one_line(text: &str) -> String {
+    text.lines().last().unwrap_or_default().trim().to_string()
+}
+
+/// Run futures concurrently and collect their outputs in order.
+async fn futures_join<F>(futures: impl Iterator<Item = F>) -> Vec<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handles: Vec<_> = futures.map(tokio::spawn).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        out.push(handle.await.expect("probe task panicked"));
+    }
+    out
+}
+
+/// `babysit list --all-hosts`: `list` on this host and every babysit host.
+pub async fn list_all_hosts(bs: &Babysit, args: Vec<String>, json: bool) -> Result<()> {
+    let hosts = hosts(bs).await?;
+    let exe = super::stable_exe();
+    let mut targets: Vec<Option<String>> = vec![None];
+    targets.extend(
+        hosts
+            .iter()
+            .map(|host| Some(format!("{}{}", super::HOST_SCHEME, host.name))),
+    );
+    let outputs = futures_join(targets.clone().into_iter().map(|target| {
+        let mut list_args = vec!["list".to_string()];
+        list_args.extend(args.clone());
+        if json {
+            list_args.push("--json".into());
+        }
+        let exe = exe.clone();
+        async move {
+            match target {
+                Some(host) => crate::remote::capture(&host, &list_args).await,
+                None => tokio::process::Command::new(exe)
+                    .args(&list_args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .await
+                    .map_err(Into::into),
+            }
+        }
+    }))
+    .await;
+    let mut all = Vec::new();
+    let mut failed = false;
+    for (target, output) in targets.iter().zip(outputs) {
+        let label = target.clone().unwrap_or_else(|| "local".into());
+        let output = match output {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                failed = true;
+                eprintln!(
+                    "babysit: {label}: {}",
+                    one_line(&String::from_utf8_lossy(&output.stderr))
+                );
+                continue;
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("babysit: {label}: {error:#}");
+                continue;
+            }
+        };
+        if json {
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+                .with_context(|| format!("{label}: invalid list output"))?;
+            for mut row in rows {
+                row["host"] = serde_json::Value::String(label.clone());
+                all.push(row);
+            }
+        } else {
+            println!("== {label}");
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&all)?);
+    }
+    if failed {
+        bail!("some hosts could not be listed");
+    }
+    Ok(())
+}
+
 type PeerVerdict = Result<(String, Result<(), String>), String>;
 
 async fn check_peer(device: &Device, ip: std::net::IpAddr) -> PeerVerdict {
@@ -313,6 +496,13 @@ async fn handle_local(mut stream: UnixStream, shared: &Shared) -> Result<()> {
         LocalRequest::Status => {
             let status = shared.status.lock().unwrap().clone();
             frame::write_line(&mut stream, &status).await
+        }
+        LocalRequest::Hosts => {
+            let hosts = match shared.device() {
+                Some(device) => list_hosts(&device).await.map_err(|e| format!("{e:#}")),
+                None => Err("the tailnet node is restarting; try again".into()),
+            };
+            frame::write_line(&mut stream, &hosts).await
         }
         LocalRequest::Exec { peer } => {
             let remote = match dial(shared, &peer).await {
