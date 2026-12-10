@@ -110,6 +110,8 @@ _babysit() {
                 'detach:Detach any terminal attached to a session'
                 'prune:Delete finished or dead sessions'
                 'upgrade:Self-update to the latest version'
+                'serve:Tailnet gateway for --host ts://NAME (install/uninstall/status)'
+                'tailnet:Tailnet node status/login of the local serve'
                 'config:Output shell integration (eval "$(babysit config zsh)")'
                 'help:Show help for a subcommand'
             )
@@ -217,6 +219,22 @@ _babysit() {
                         '--dry-run[Print what would be deleted, but do not delete]' \
                         '--json[Emit the deleted/would-delete sessions as JSON]'
                     ;;
+                serve)
+                    if (( CURRENT == 2 )); then
+                        local -a actions
+                        # shellcheck disable=SC2034  # used by _describe below
+                        actions=('install:Install the user service' 'uninstall:Remove the user service' 'status:Show service and node state')
+                        _describe 'action' actions
+                    fi
+                    ;;
+                tailnet)
+                    if (( CURRENT == 2 )); then
+                        local -a actions
+                        # shellcheck disable=SC2034  # used by _describe below
+                        actions=('status:Show node state' 'login:Log the node in')
+                        _describe 'action' actions
+                    fi
+                    ;;
                 config)
                     if (( CURRENT == 2 )); then
                         local -a shells
@@ -233,7 +251,7 @@ _babysit() {
                         helpcmds=(
                             run list status log screenshot send key expect
                             wait-idle wait resize flag unflag restart kill
-                            attach detach prune upgrade config
+                            attach detach prune upgrade serve tailnet config
                         )
                         _describe 'subcommand' helpcmds
                     fi
