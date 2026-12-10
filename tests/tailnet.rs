@@ -109,6 +109,37 @@ async fn cli(home: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// A caller with every signal blocked (as GUI executor threads have) must
+/// not make a ts:// call hang waiting for its `__tailnet-exec` helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_call_finishes_when_started_with_signals_blocked() {
+    let home = short_home("mask");
+    let _seen = fake_serve(&home);
+    let mut cmd = Command::new(bin());
+    cmd.env("HOME", &home)
+        .env_remove("BABYSIT_NAMESPACE")
+        .env_remove("BABYSIT_SESSION_ID")
+        .args(["--host", "ts://box", "list", "--json"])
+        .kill_on_drop(true);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::sys::signal::SigSet::all()
+                .thread_set_mask()
+                .map_err(std::io::Error::from)
+        });
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .expect("babysit hung with an inherited blocked signal mask")
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ts_host_runs_status_and_kills_through_the_gateway() {
     let home = short_home("ts");
