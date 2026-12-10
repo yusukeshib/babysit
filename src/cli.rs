@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
     arg_required_else_help = true,
 )]
 pub struct Cli {
-    /// Run on an SSH destination (user@host or SSH config alias; default: local)
+    /// Run on another host: an SSH destination (user@host or SSH config alias),
+    /// or `ts://<name>` for a tailnet host running `babysit serve` (default: local)
     #[arg(long, global = true, default_value = "local", value_name = "HOST")]
     pub host: String,
 
@@ -114,6 +115,13 @@ pub enum Command {
     RemoteBridge {
         #[command(flatten)]
         sel: SessionSel,
+    },
+    /// Internal: ssh stand-in for `--host ts://<name>`
+    #[command(name = "__tailnet-exec", hide = true)]
+    TailnetExec {
+        name: String,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Wrap a shell command in a PTY and expose it via the other subcommands
     Run {
@@ -454,6 +462,21 @@ pub enum Command {
     },
     /// Self-update to the latest version
     Upgrade,
+    /// Run the tailnet gateway so other hosts can use `--host ts://<this host>`
+    /// (foreground; `serve install` runs it as a user service)
+    Serve {
+        /// Tailnet node name suffix (default: the short hostname); the node is
+        /// named `babysit-<name>`
+        #[arg(long, value_name = "NAME")]
+        hostname: Option<String>,
+        #[command(subcommand)]
+        action: Option<ServeAction>,
+    },
+    /// Tailnet node state of the local `babysit serve`
+    Tailnet {
+        #[command(subcommand)]
+        action: TailnetAction,
+    },
     /// Print shell integration (completions) to eval from your shell rc,
     /// e.g. `eval "$(babysit config zsh)"`.
     Config {
@@ -461,6 +484,27 @@ pub enum Command {
         #[arg(value_enum)]
         shell: Shell,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ServeAction {
+    /// Install and start `babysit serve` as a user service (systemd/launchd)
+    Install,
+    /// Stop and remove the user service
+    Uninstall,
+    /// Show whether the service is installed and the node's state
+    Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TailnetAction {
+    /// Show the node name, login state, and tailnet address
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the login URL and wait until the node joins the tailnet
+    Login,
 }
 
 fn parse_env(raw: &str) -> Result<(String, String), String> {

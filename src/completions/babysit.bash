@@ -17,7 +17,7 @@ _babysit() {
 	local cur prev words cword
 	_init_completion || return
 
-	local subcommands="run list status log screenshot send key expect wait-idle wait resize flag unflag restart kill attach detach prune upgrade config help"
+	local subcommands="run list status log screenshot send key expect wait-idle wait resize flag unflag restart kill attach detach prune upgrade serve tailnet config help"
 	local subcmd_index=1
 	if [[ "${words[1]}" == "--host" ]]; then
 		subcmd_index=3
@@ -93,12 +93,18 @@ _babysit() {
 	prune)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --older-than --dry-run --json" -- "$cur"))
 		;;
+	serve)
+		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "install uninstall status --hostname" -- "$cur"))
+		;;
+	tailnet)
+		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "status login" -- "$cur"))
+		;;
 	config)
 		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "zsh bash" -- "$cur"))
 		;;
 	help)
 		# help takes a subcommand name as its argument.
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot send key expect wait-idle wait resize flag unflag restart kill attach detach prune upgrade config" -- "$cur"))
+		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot send key expect wait-idle wait resize flag unflag restart kill attach detach prune upgrade serve tailnet config" -- "$cur"))
 		;;
 	esac
 }

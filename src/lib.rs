@@ -22,6 +22,8 @@ pub mod render;
 pub mod run;
 pub mod session;
 pub mod sub;
+#[cfg(feature = "tailnet")]
+pub mod tailnet;
 #[cfg(feature = "upgrade")]
 pub mod upgrade;
 

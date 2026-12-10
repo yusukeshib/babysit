@@ -95,8 +95,47 @@ byte offsets, so their remote attach returns an error after transport loss
 instead of replaying duplicate output. `run -d` starts the remote worker without
 attaching.
 
-`--host local` is the default and runs directly without SSH. Any other value is
-passed to `ssh` as its destination. The embedding API remains local-only.
+`--host local` is the default and runs directly without SSH. `ts://<name>`
+selects the tailnet transport below; any other value is passed to `ssh` as its
+destination. The embedding API remains local-only.
+
+## Remote hosts over your tailnet
+
+babysit can join your Tailscale tailnet itself (embedded
+[tailscale-rs](https://github.com/tailscale/tailscale-rs), no OS-level
+Tailscale, SSH, or public IP needed). On each host:
+
+```sh
+$ babysit serve install     # systemd user unit (Linux) / LaunchAgent (macOS)
+$ babysit tailnet login     # open the printed URL once
+```
+
+The node is named `babysit-<short hostname>` (override with
+`babysit serve --hostname NAME`); its keys live in `~/.babysit/tailnet/`. Then
+from any other babysit host on the tailnet:
+
+```sh
+$ babysit --host ts://devbox run -- pi
+$ babysit --host ts://devbox list
+```
+
+`ts://<name>` reaches the node `babysit-<name>`. Every `--host` feature works
+the same as over SSH, including attach reconnects. The local `babysit serve`
+dials the peer, so it must run on the client too.
+
+- **Authorization:** serve only accepts connections from nodes owned by the
+  same Tailscale user, and neither node may be tagged. Tailnet ACLs still
+  apply.
+- **Environment:** remote commands inherit serve's environment, not a login
+  shell. `serve install` records the current `PATH` in the service.
+- **Gateway only:** sessions belong to their workers, so restarting or
+  upgrading serve never stops them.
+- **Current limits of tailscale-rs:** all traffic goes through DERP relays.
+  After a peer's serve restarts, connections to it can fail for about a
+  minute before they recover on their own.
+
+`babysit serve status` and `babysit tailnet status` show the service and the
+node's state.
 
 ## Library use (embedding)
 
@@ -172,6 +211,8 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`) / detach others |
 | `prune` | Delete finished or dead sessions |
 | `upgrade` | Self-update |
+| `serve` | Tailnet gateway for `--host ts://…`; `serve install\|uninstall\|status` |
+| `tailnet` | `tailnet status` / `tailnet login` for the local serve |
 | `config` | Shell completions: `eval "$(babysit config zsh\|bash)"` |
 
 Each command documents its own flags and gotchas: `babysit help <command>`.

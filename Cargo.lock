@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "babysit"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -154,6 +154,7 @@ dependencies = [
  "nix 0.29.0",
  "portable-pty",
  "regex",
+ "rustls",
  "self_update",
  "serde",
  "serde_json",
