@@ -1,0 +1,207 @@
+//! `babysit serve install|uninstall|status`: run `babysit serve` as a user
+//! service (systemd user unit on Linux, LaunchAgent on macOS).
+//!
+//! The unit records the current `PATH`, because remote `babysit run` commands
+//! inherit serve's environment and a service manager's default `PATH` is
+//! minimal.
+
+use crate::paths::Babysit;
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SYSTEMD_UNIT: &str = "babysit-serve.service";
+const LAUNCHD_LABEL: &str = "com.yusukeshib.babysit.serve";
+
+fn home() -> Result<PathBuf> {
+    directories::BaseDirs::new()
+        .map(|base| base.home_dir().to_path_buf())
+        .context("could not determine home directory")
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("running {command:?}"))?;
+    if !status.success() {
+        bail!("{command:?} failed ({status})");
+    }
+    Ok(())
+}
+
+fn current_path() -> String {
+    std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
+pub fn systemd_unit(exe: &Path, path: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=babysit tailnet gateway\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         ExecStart=\"{exe}\" serve\n\
+         Environment=\"PATH={path}\"\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe = exe.display(),
+    )
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn launchd_plist(exe: &Path, path: &str, log: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{exe}</string><string>serve</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>{path}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#,
+        exe = xml_escape(&exe.display().to_string()),
+        path = xml_escape(path),
+        log = xml_escape(&log.display().to_string()),
+    )
+}
+
+fn systemd_path() -> Result<PathBuf> {
+    Ok(home()?.join(".config/systemd/user").join(SYSTEMD_UNIT))
+}
+
+fn launchd_path() -> Result<PathBuf> {
+    Ok(home()?
+        .join("Library/LaunchAgents")
+        .join(format!("{LAUNCHD_LABEL}.plist")))
+}
+
+fn launchd_domain() -> String {
+    format!("gui/{}", nix::unistd::Uid::effective().as_raw())
+}
+
+pub fn install(bs: &Babysit) -> Result<()> {
+    let exe = super::stable_exe();
+    let path = current_path();
+    if cfg!(target_os = "macos") {
+        let plist = launchd_path()?;
+        std::fs::create_dir_all(plist.parent().unwrap())?;
+        std::fs::create_dir_all(bs.root())?;
+        let log = bs.root().join("serve.log");
+        std::fs::write(&plist, launchd_plist(&exe, &path, &log))?;
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("{}/{LAUNCHD_LABEL}", launchd_domain())])
+            .stderr(std::process::Stdio::null())
+            .status();
+        run(Command::new("launchctl")
+            .arg("bootstrap")
+            .arg(launchd_domain())
+            .arg(&plist))?;
+        println!("installed {} (logs: {})", plist.display(), log.display());
+    } else {
+        let unit = systemd_path()?;
+        std::fs::create_dir_all(unit.parent().unwrap())?;
+        std::fs::write(&unit, systemd_unit(&exe, &path))?;
+        run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+        run(Command::new("systemctl").args(["--user", "enable", SYSTEMD_UNIT]))?;
+        run(Command::new("systemctl").args(["--user", "restart", SYSTEMD_UNIT]))?;
+        let user = std::env::var("USER").unwrap_or_default();
+        let linger = Command::new("loginctl")
+            .args(["enable-linger", &user])
+            .status();
+        if !linger.is_ok_and(|status| status.success()) {
+            eprintln!(
+                "babysit: warning: `loginctl enable-linger {user}` failed; serve stops when you log out"
+            );
+        }
+        println!(
+            "installed {} (logs: journalctl --user -u {SYSTEMD_UNIT})",
+            unit.display()
+        );
+    }
+    println!("next: `babysit tailnet login` if this node is not on the tailnet yet");
+    Ok(())
+}
+
+pub fn uninstall() -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let plist = launchd_path()?;
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("{}/{LAUNCHD_LABEL}", launchd_domain())])
+            .status();
+        if plist.exists() {
+            std::fs::remove_file(&plist)?;
+        }
+        println!("removed {}", plist.display());
+    } else {
+        let unit = systemd_path()?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", SYSTEMD_UNIT])
+            .status();
+        if unit.exists() {
+            std::fs::remove_file(&unit)?;
+        }
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        println!("removed {}", unit.display());
+    }
+    Ok(())
+}
+
+pub async fn status(bs: &Babysit) -> Result<()> {
+    let installed = if cfg!(target_os = "macos") {
+        launchd_path()?
+    } else {
+        systemd_path()?
+    };
+    if installed.exists() {
+        println!("service:   installed ({})", installed.display());
+    } else {
+        println!("service:   not installed");
+    }
+    match super::serve::status(bs).await {
+        Ok(status) => super::serve::print_status(&status),
+        Err(error) => println!("serve:     not running ({error})"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_files_pin_exe_and_path() {
+        let unit = systemd_unit(Path::new("/home/u/.cargo/bin/babysit"), "/a:/b");
+        assert!(unit.contains("ExecStart=\"/home/u/.cargo/bin/babysit\" serve"));
+        assert!(unit.contains("Environment=\"PATH=/a:/b\""));
+        assert!(unit.contains("Restart=always"));
+        let plist = launchd_plist(
+            Path::new("/opt/homebrew/bin/babysit"),
+            "/x&y",
+            Path::new("/Users/u/.babysit/serve.log"),
+        );
+        assert!(plist.contains("<string>/opt/homebrew/bin/babysit</string><string>serve</string>"));
+        assert!(plist.contains("/x&amp;y"));
+        assert!(plist.contains("<key>KeepAlive</key><true/>"));
+    }
+}

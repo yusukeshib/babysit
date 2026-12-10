@@ -175,7 +175,10 @@ async fn main() -> Result<()> {
             }
             cli::Command::Config { .. }
             | cli::Command::RemoteInfo
-            | cli::Command::RemoteBridge { .. } => {
+            | cli::Command::RemoteBridge { .. }
+            | cli::Command::TailnetExec { .. }
+            | cli::Command::Serve { .. }
+            | cli::Command::Tailnet { .. } => {
                 bail!("this command cannot be routed with --host");
             }
             _ => {
@@ -353,6 +356,51 @@ async fn main() -> Result<()> {
             Ok(())
         }
         cli::Command::RemoteBridge { sel } => remote::bridge(&bs, sel.session).await,
+        cli::Command::TailnetExec { name, args } => {
+            #[cfg(feature = "tailnet")]
+            {
+                let code = babysit::tailnet::serve::exec_helper(&bs, &name, args).await;
+                std::process::exit(code);
+            }
+            #[cfg(not(feature = "tailnet"))]
+            {
+                let _ = (name, args);
+                eprintln!("babysit: built without the tailnet feature");
+                std::process::exit(255);
+            }
+        }
+        cli::Command::Serve { hostname, action } => {
+            #[cfg(feature = "tailnet")]
+            {
+                use babysit::tailnet::{serve, service};
+                match action {
+                    None => serve::run(&bs, hostname).await,
+                    Some(cli::ServeAction::Install) => service::install(&bs),
+                    Some(cli::ServeAction::Uninstall) => service::uninstall(),
+                    Some(cli::ServeAction::Status) => service::status(&bs).await,
+                }
+            }
+            #[cfg(not(feature = "tailnet"))]
+            {
+                let _ = (hostname, action);
+                bail!("built without the tailnet feature");
+            }
+        }
+        cli::Command::Tailnet { action } => {
+            #[cfg(feature = "tailnet")]
+            {
+                use babysit::tailnet::serve;
+                match action {
+                    cli::TailnetAction::Status { json } => serve::status_command(&bs, json).await,
+                    cli::TailnetAction::Login => serve::login_command(&bs).await,
+                }
+            }
+            #[cfg(not(feature = "tailnet"))]
+            {
+                let _ = action;
+                bail!("built without the tailnet feature");
+            }
+        }
         cli::Command::RemoteInfo => unreachable!(),
     }
 }

@@ -231,7 +231,7 @@ pub async fn serve(handle: Handle) -> Result<()> {
     Ok(())
 }
 
-fn ensure_private_dir(path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -264,7 +264,7 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn secure_socket(path: &Path) -> Result<()> {
+pub(crate) fn secure_socket(path: &Path) -> Result<()> {
     let mut permissions = std::fs::metadata(path)
         .with_context(|| {
             format!(

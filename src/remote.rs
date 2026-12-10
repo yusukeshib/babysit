@@ -58,6 +58,33 @@ fn remote_command_with_term(args: &[String], term: Option<&str>) -> String {
     }
 }
 
+/// The transport command for `host`: the `__tailnet-exec` helper for
+/// `ts://<name>`, ssh otherwise. Both relay stdio and exit with the remote
+/// babysit's code, or 255 on a transport failure.
+fn host_command(host: &str, args: &[String]) -> Result<Command> {
+    match host.strip_prefix("ts://") {
+        Some(name) => tailnet_command(name, args),
+        None => ssh_command(host, args),
+    }
+}
+
+fn tailnet_command(name: &str, args: &[String]) -> Result<Command> {
+    if name.is_empty() || name.contains('/') || name.starts_with('-') {
+        bail!("tailnet host must be `ts://<name>`");
+    }
+    #[cfg(feature = "tailnet")]
+    {
+        let mut command = Command::new(crate::tailnet::stable_exe());
+        command.arg("__tailnet-exec").arg(name).arg("--").args(args);
+        Ok(command)
+    }
+    #[cfg(not(feature = "tailnet"))]
+    {
+        let _ = args;
+        bail!("`ts://` hosts need babysit built with the tailnet feature");
+    }
+}
+
 fn ssh_command(host: &str, args: &[String]) -> Result<Command> {
     validate_host(host)?;
     let ssh = std::env::var_os("BABYSIT_SSH").unwrap_or_else(|| "ssh".into());
@@ -84,15 +111,15 @@ fn validate_host(host: &str) -> Result<()> {
 }
 
 pub async fn verify(host: &str) -> Result<RemoteInfo> {
-    let mut command = ssh_command(host, &["__remote-info".into()])?;
+    let mut command = host_command(host, &["__remote-info".into()])?;
     command.stdin(Stdio::null()).kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(20), command.output())
         .await
         .context("timed out checking remote babysit compatibility")?
-        .context("starting ssh")?;
+        .context("starting the remote transport")?;
     if !output.status.success() {
         bail!(
-            "remote compatibility check failed (ssh exit {}): {}",
+            "remote compatibility check failed (exit {}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
@@ -110,23 +137,23 @@ pub async fn verify(host: &str) -> Result<RemoteInfo> {
 }
 
 pub async fn proxy(host: &str, args: &[String]) -> Result<i32> {
-    let status = ssh_command(host, args)?
+    let status = host_command(host, args)?
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
         .await
-        .context("starting ssh")?;
+        .context("starting the remote transport")?;
     Ok(status.code().unwrap_or(255))
 }
 
 pub async fn capture(host: &str, args: &[String]) -> Result<std::process::Output> {
-    let mut command = ssh_command(host, args)?;
+    let mut command = host_command(host, args)?;
     command.stdin(Stdio::null()).kill_on_drop(true);
     tokio::time::timeout(Duration::from_secs(20), command.output())
         .await
         .context("timed out waiting for remote babysit")?
-        .context("starting ssh")
+        .context("starting the remote transport")
 }
 
 /// After an ambiguous create transport failure, query the caller-chosen ID for
@@ -280,7 +307,7 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
 
 fn spawn_bridge(host: &str, id: &str) -> Result<Child> {
     let args = vec!["__remote-bridge".into(), "--session".into(), id.into()];
-    ssh_command(host, &args)?
+    host_command(host, &args)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

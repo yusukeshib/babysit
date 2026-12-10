@@ -143,6 +143,11 @@ impl Babysit {
         self.session_dir(id).join("control.sock")
     }
 
+    /// `~/.babysit-sockets/serve.sock` — the local socket of `babysit serve`.
+    pub fn serve_socket_path(&self) -> PathBuf {
+        self.sockets.join("serve.sock")
+    }
+
     /// `<session_dir>/note` — optional attention note set by `flag`. Its
     /// presence means the session is flagged for a human; its contents are the
     /// message.
