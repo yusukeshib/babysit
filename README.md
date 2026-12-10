@@ -132,7 +132,7 @@ dials the peer, so it must run on the client too.
   upgrading serve never stops them.
 - **Current limits of tailscale-rs:** all traffic goes through DERP relays.
   After a peer's serve restarts, connections to it can fail for about a
-  minute until WireGuard renegotiates.
+  minute before they recover on their own.
 
 `babysit serve status` and `babysit tailnet status` show the service and the
 node's state.
