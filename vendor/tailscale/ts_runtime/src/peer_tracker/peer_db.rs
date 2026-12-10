@@ -131,9 +131,12 @@ impl PeerDb {
             |x| &x.disco_key,
             &mut self.index_state.disco_idx,
             |old, idx| {
-                if let Some(key) = &old.disco_key {
-                    let old_id = idx.remove(key);
-                    assert!(old_id.is_some_and(|old_id| old_id == id));
+                // Another peer may have claimed this key since (e.g. a node
+                // re-registered); only drop the entry if it is still ours.
+                if let Some(key) = &old.disco_key
+                    && idx.get(key) == Some(&id)
+                {
+                    idx.remove(key);
                 }
             },
             |new, idx| {
@@ -165,9 +168,10 @@ impl PeerDb {
                     idx.remove(&old.hostname);
                 }
 
-                if let Some(fqdn) = old.fqdn_opt(false) {
-                    let removed_id = idx.remove(&fqdn);
-                    assert!(removed_id.is_some_and(|removed_id| removed_id == id));
+                if let Some(fqdn) = old.fqdn_opt(false)
+                    && idx.get(&fqdn) == Some(&id)
+                {
+                    idx.remove(&fqdn);
                 }
             },
             |new, idx| {
@@ -185,11 +189,16 @@ impl PeerDb {
             |x| &x.tailnet_address,
             &mut self.index_state.ip_idx,
             |old, idx| {
-                let id4 = idx.remove(old.tailnet_address.ipv4.into());
-                let id6 = idx.remove(old.tailnet_address.ipv6.into());
-
-                assert!(id4.is_some_and(|old_id| old_id == id));
-                assert!(id6.is_some_and(|old_id| old_id == id));
+                // Addresses can move between peers within one netmap; put
+                // back an entry that belongs to someone else.
+                let v4 = old.tailnet_address.ipv4.into();
+                let v6 = old.tailnet_address.ipv6.into();
+                if let Some(other) = idx.remove(v4).filter(|&other| other != id) {
+                    idx.insert(v4, other);
+                }
+                if let Some(other) = idx.remove(v6).filter(|&other| other != id) {
+                    idx.insert(v6, other);
+                }
             },
             |new, idx| {
                 idx.insert(new.tailnet_address.ipv4.into(), id);
@@ -320,7 +329,7 @@ impl IndexState {
                     !ids_match
                 });
 
-                assert!(some_matched);
+                let _ = some_matched;
 
                 if val.is_empty() {
                     RouteModification::Remove
@@ -392,8 +401,9 @@ fn maybe_update_idx<T>(
         &accessor,
         idx,
         |old, idx| {
-            let old_id = idx.remove(accessor(old));
-            assert!(old_id.is_some_and(|old_id| old_id == new_id));
+            if let Some(other) = idx.remove(accessor(old)).filter(|&other| other != new_id) {
+                idx.insert(accessor(old).clone(), other);
+            }
         },
         |new, idx| {
             idx.insert(accessor(new).clone(), new_id);

@@ -224,8 +224,8 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
                 }
             },
             _ = health.tick() => {
-                if let Err(error) = device.self_node().await {
-                    return anyhow::Error::new(error).context("tailnet runtime stopped");
+                if let Err(error) = probe(device).await {
+                    return error.context("tailnet runtime stopped");
                 }
                 continue;
             }
@@ -253,6 +253,20 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
             }
         });
     }
+}
+
+/// Ask the actors serve depends on (control for the self node, the peer
+/// tracker for lookups). tailscale-rs does not restart an actor that panics,
+/// so a failed or hung answer means the node must be rebuilt.
+async fn probe(device: &Device) -> Result<()> {
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, device.self_node())
+        .await
+        .context("self node lookup hung")??;
+    tokio::time::timeout(limit, device.peers())
+        .await
+        .context("peer list hung")??;
+    Ok(())
 }
 
 type PeerVerdict = Result<(String, Result<(), String>), String>;
