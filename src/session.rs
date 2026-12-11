@@ -230,25 +230,27 @@ impl Babysit {
 
     /// [`list_sessions`](Self::list_sessions) restricted to `filter`.
     pub async fn list_sessions_in(&self, filter: &NamespaceFilter) -> Result<Vec<SessionInfo>> {
-        let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> =
-            read_sessions(self, filter)
-                .await?
-                .into_iter()
-                .map(|files| {
-                    let status = files.status.unwrap_or(Status {
-                        last_change: files.meta.started_at,
-                        ..Status::starting()
-                    });
-                    (files.meta, status, files.note, files.title)
-                })
-                .collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
-
-        Ok(entries
-            .into_iter()
-            .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
-            .collect())
+        Ok(session_infos(read_sessions(self, filter).await?))
     }
+}
+
+/// The rows of `sessions`, most-recently-active first.
+fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
+    let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> = sessions
+        .into_iter()
+        .map(|files| {
+            let status = files.status.unwrap_or(Status {
+                last_change: files.meta.started_at,
+                ..Status::starting()
+            });
+            (files.meta, status, files.note, files.title)
+        })
+        .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
+    entries
+        .into_iter()
+        .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
+        .collect()
 }
 
 /// One session as read from disk.
@@ -281,8 +283,10 @@ pub(crate) async fn read_sessions(
 ) -> Result<Vec<SessionFiles>> {
     let bs = bs.clone();
     let filter = filter.clone();
-    let (sessions, _cache_hits) =
-        tokio::task::spawn_blocking(move || read_sessions_blocking(&bs, &filter)).await??;
+    let (sessions, _cache_hits) = tokio::task::spawn_blocking(move || {
+        read_sessions_blocking(&bs, &filter, std::time::SystemTime::now())
+    })
+    .await??;
     Ok(sessions)
 }
 
@@ -296,14 +300,16 @@ struct Observed {
 }
 
 /// The sessions matching `filter`, and how many sessions came from the cache.
+///
+/// `now` must be taken before this call, so that no stat precedes it: a
+/// stamp is only cached if it is at least `RACY_MARGIN` older than `now`.
 fn read_sessions_blocking(
     bs: &Babysit,
     filter: &NamespaceFilter,
+    now: std::time::SystemTime,
 ) -> Result<(Vec<SessionFiles>, usize)> {
     let ids = list_ids_blocking(bs)?;
     let mut cache = ListCache::load(bs);
-    // Before any stat, so a stamp is only trusted if older than this.
-    let now = std::time::SystemTime::now();
     // Every session is read, whatever `filter`, so the cache stays complete.
     let observe = |id: String| -> Observed {
         let stamps = session_stamps(bs, &id);
@@ -951,6 +957,18 @@ mod tests {
             .collect()
     }
 
+    /// `list_sessions_in` as of `now`, and how many sessions came from the
+    /// cache: a stamp is cached only if it is `RACY_MARGIN` older than `now`,
+    /// whatever the time the listing actually takes.
+    fn list_at(
+        bs: &Babysit,
+        filter: &NamespaceFilter,
+        now: std::time::SystemTime,
+    ) -> (Vec<SessionInfo>, usize) {
+        let (sessions, hits) = read_sessions_blocking(bs, filter, now).unwrap();
+        (session_infos(sessions), hits)
+    }
+
     #[tokio::test]
     async fn batched_list_matches_per_file_reads() {
         let root = std::env::temp_dir().join(format!(
@@ -961,6 +979,8 @@ mod tests {
         let bs = Babysit::new(&root);
         let mut dead = std::process::Command::new("true").spawn().unwrap();
         dead.wait().unwrap();
+        // Every file below changes after this, however long writing them takes.
+        let created = std::time::SystemTime::now();
         // Enough sessions for several reader threads, in every state.
         for n in 0..600u32 {
             let id = format!("s{n:03}");
@@ -1011,14 +1031,19 @@ mod tests {
             .await
             .unwrap();
 
-        // Fresh files are not cached yet: their stamps are too recent.
+        // Fresh files are not cached yet: their stamps are too recent. A
+        // listing as of `created` sees them all fresh, even when writing them
+        // took longer than `RACY_MARGIN` on a slow host.
         let expected = list_by_reading_every_file(&bs).await;
         assert_eq!(expected.len(), 600);
         assert_eq!(
             expected.iter().find(|s| s.id == "s013").unwrap().title,
             Some("title 13".into())
         );
-        assert_eq!(bs.list_sessions().await.unwrap(), expected);
+        assert_eq!(
+            list_at(&bs, &NamespaceFilter::All, created),
+            (expected.clone(), 0)
+        );
         assert_eq!(ListCache::load(&bs).len(), 0);
         tokio::time::sleep(crate::cache::RACY_MARGIN + std::time::Duration::from_millis(200)).await;
         assert_eq!(bs.list_sessions().await.unwrap(), expected);
@@ -1030,7 +1055,9 @@ mod tests {
         assert_eq!(ListCache::load(&bs).len(), finished);
         // Served from the cache without opening those sessions' files: same
         // rows, same order, and the filter applies.
-        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All).unwrap();
+        let (_, hits) =
+            read_sessions_blocking(&bs, &NamespaceFilter::All, std::time::SystemTime::now())
+                .unwrap();
         assert_eq!(hits, finished);
         assert_eq!(bs.list_sessions().await.unwrap(), expected);
         let filter = NamespaceFilter::Exact("ns/0".into());
@@ -1044,7 +1071,9 @@ mod tests {
 
         // A cache never hides a change: a status rewrite, notes by rename, an
         // in-place note edit by a writer that does not rename, a title set,
-        // cleared or replaced, a removal.
+        // cleared or replaced, a removal. Listings as of `changed` see these
+        // changes as recent, however long they take.
+        let changed = std::time::SystemTime::now();
         let mut status = read_status(&bs, "s000").await.unwrap();
         status.exit_code = Some(42);
         write_status(&bs, "s000", &status).await.unwrap();
@@ -1059,7 +1088,7 @@ mod tests {
         tokio::fs::remove_dir_all(bs.session_dir("s001"))
             .await
             .unwrap();
-        let listed = bs.list_sessions().await.unwrap();
+        let (listed, _) = list_at(&bs, &NamespaceFilter::All, changed);
         assert_eq!(listed, list_by_reading_every_file(&bs).await);
         let row = |id: &str| listed.iter().find(|s| s.id == id).cloned();
         assert_eq!(row("s000").unwrap().exit_code, Some(42));
@@ -1077,12 +1106,14 @@ mod tests {
         // removed (s001) left the cache. s005 and s013 were re-cached at once:
         // their remaining files are old, and a note or title created later
         // would change their stamps.
-        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All).unwrap();
+        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All, changed).unwrap();
         assert_eq!(hits, finished - 5);
         // The cache serves the new titles once they are cached.
         tokio::time::sleep(crate::cache::RACY_MARGIN + std::time::Duration::from_millis(200)).await;
         assert_eq!(bs.list_sessions().await.unwrap(), listed);
-        let (sessions, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All).unwrap();
+        let (sessions, hits) =
+            read_sessions_blocking(&bs, &NamespaceFilter::All, std::time::SystemTime::now())
+                .unwrap();
         assert_eq!(hits, finished - 1);
         let title = |id: &str| {
             sessions
