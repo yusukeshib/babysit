@@ -362,11 +362,29 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
             socket.flush().await?;
             let (mut socket_rd, mut socket_wr) = socket.into_split();
             let mut stdout = tokio::io::stdout();
-            // The bridge itself defines transport readiness. New workers also
-            // send S_READY (harmlessly ignored after the handshake), while this
-            // lets a new bridge attach once to a pre-protocol worker.
+            // Readiness (which carries the tty flag) comes from the bridge,
+            // but only once the worker has read the hello: the client starts
+            // sending input on S_READY, and supervisors before 0.24.7 dropped
+            // input that arrived in the same read as the hello. The worker's
+            // own S_READY (or, from a pre-protocol worker, its first frame)
+            // marks that point. `read_frame` reads exactly one frame, so the
+            // byte copy below continues at a frame boundary.
             if protocol >= 1 {
+                let first = tokio::time::timeout(
+                    attach::ATTACH_HANDSHAKE_TIMEOUT,
+                    attach::read_frame(&mut socket_rd),
+                )
+                .await
+                .context("the session did not acknowledge the attach")??;
                 attach::write_frame(&mut stdout, S_READY, &ready_payload).await?;
+                match first {
+                    Some((S_READY, _)) => {}
+                    Some((tag, payload)) => attach::write_frame(&mut stdout, tag, &payload).await?,
+                    None => {
+                        stdout.flush().await?;
+                        return Ok(());
+                    }
+                }
             }
             let input =
                 tokio::spawn(async move { tokio::io::copy(&mut stdin, &mut socket_wr).await });

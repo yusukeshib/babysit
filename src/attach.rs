@@ -7,6 +7,10 @@
 //!   server → client:  OUTPUT(bytes) · EXIT(signaled u8, code i32 BE) · DETACHED
 //!   client → server:  INPUT(bytes) · RESIZE(cols u16 BE, rows u16 BE)
 //!
+//! A protocol-v1 server sends READY once it has read the hello. Clients send
+//! no frames before READY (or, from a pre-protocol server, any first frame),
+//! so input never races the server's read of the hello line.
+//!
 //! The detach hotkey (Ctrl-\ pressed twice) is handled entirely client-side:
 //! the client just closes the connection and the worker keeps running.
 //! `babysit detach` is the out-of-band equivalent driven from another
@@ -51,6 +55,9 @@ const DETACH_KEY: u8 = 0x1c;
 // fragments already queued by the terminal are consumed in the same read loop.
 const ESCAPE_SEQUENCE_TIMEOUT: Duration = Duration::from_millis(10);
 const MAX_WITHHELD_INPUT: usize = 1024;
+/// How long a client waits for the session to acknowledge the attach hello
+/// before failing. Input is held back until then (see [`attach_since`]).
+pub(crate) const ATTACH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Write one frame: `[tag][len: u32 BE][payload]`.
 pub async fn write_frame<W: AsyncWriteExt + Unpin>(
@@ -335,17 +342,29 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
     // holding terminal modes (alt-screen, enhanced keyboard, …) that it never
     // tore down for us, so we clean the terminal ourselves afterwards.
     let mut restore_terminal = false;
+    // Nothing is sent until the session has read the hello line. The client
+    // writes the hello and then input as separate frames; a session that is
+    // slow to read can receive both in one read, and supervisors before 0.24.7
+    // dropped whatever the hello read had buffered past the line. S_READY
+    // (protocol v1) or any first frame from a pre-protocol supervisor means
+    // the hello was consumed, so input written afterwards cannot be lost.
+    let mut ready = false;
+    let handshake_deadline = tokio::time::sleep(ATTACH_HANDSHAKE_TIMEOUT);
+    tokio::pin!(handshake_deadline);
 
     loop {
         tokio::select! {
             frame = frames.next() => match frame {
+                Ok(Some((S_READY, _))) => ready = true,
                 Ok(Some((S_OUTPUT, payload))) => {
+                    ready = true;
                     use std::io::Write as _;
                     let mut out = std::io::stdout();
                     let _ = out.write_all(&payload);
                     let _ = out.flush();
                 }
                 Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
+                    ready = true;
                     use std::io::Write as _;
                     let mut out = std::io::stdout();
                     let _ = out.write_all(&payload[8..]);
@@ -356,7 +375,14 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                 }
                 Ok(Some((S_EXIT, payload))) => { exit_code = parse_exit(&payload); break; }
                 Ok(Some((S_DETACHED, _))) => { exit_code = 0; restore_terminal = true; break; }
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => ready = true,
+                Ok(None) | Err(_) if !ready => {
+                    // Closed during the handshake: nothing was sent yet.
+                    if session_finished(bs, &id).await {
+                        return fallback_finished(bs, &id, since).await;
+                    }
+                    return Err(anyhow!("session {id} closed the attach before it was ready"));
+                }
                 Ok(None) | Err(_) => {
                     // Worker closed unexpectedly; fall back to the recorded code.
                     exit_code = recorded_exit_code(bs, &id).await;
@@ -364,7 +390,13 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                     break;
                 }
             },
-            chunk = stdin_rx.recv(), if stdin_open => match chunk {
+            _ = &mut handshake_deadline, if !ready => {
+                return Err(anyhow!(
+                    "session {id} did not acknowledge the attach within {}s; no input was sent",
+                    ATTACH_HANDSHAKE_TIMEOUT.as_secs()
+                ));
+            },
+            chunk = stdin_rx.recv(), if stdin_open && ready => match chunk {
                 Some(bytes) => {
                     let (forward, do_detach) = detach_filter.push(&bytes);
                     if !forward.is_empty() {
@@ -386,7 +418,7 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                     write_frame(&mut wr, C_INPUT, &forward).await?;
                 }
             },
-            _ = winch.recv() => {
+            _ = winch.recv(), if ready => {
                 if let Ok((c, r)) = crossterm::terminal::size() {
                     write_frame(&mut wr, C_RESIZE, &resize_payload(c, r)).await?;
                 }

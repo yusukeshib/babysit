@@ -315,7 +315,10 @@ async fn handle_conn(stream: UnixStream, handle: Handle) -> Result<()> {
     };
 
     // Attach upgrades the connection to the frame protocol; it never sends a
-    // JSON response, so it's handled before the one-shot path.
+    // JSON response, so it's handled before the one-shot path. Keep the
+    // buffered reader: a client may write its first input frames right behind
+    // the hello line, and `read_line` can have pulled them into the buffer
+    // already. `into_inner()` would silently drop that input.
     if let Request::Attach {
         cols,
         rows,
@@ -323,7 +326,7 @@ async fn handle_conn(stream: UnixStream, handle: Handle) -> Result<()> {
         protocol,
     } = req
     {
-        return handle_attach(br.into_inner(), wr, handle, cols, rows, since, protocol).await;
+        return handle_attach(br, wr, handle, cols, rows, since, protocol).await;
     }
 
     let is_kill = matches!(req, Request::Kill);
@@ -500,7 +503,7 @@ impl AttachOutputReceiver {
 }
 
 async fn handle_attach(
-    rd: tokio::net::unix::OwnedReadHalf,
+    rd: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut wr: tokio::net::unix::OwnedWriteHalf,
     handle: Handle,
     cols: u16,
