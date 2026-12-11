@@ -32,10 +32,12 @@ import fs from 'node:fs';
 const file=process.env.FAKE_LOG_STATE;
 const state=JSON.parse(fs.readFileSync(file,'utf8'));
 const args=process.argv.slice(2);
+// Atomic: concurrent fake calls must never read a half-written state.
+const save=()=>{const tmp=file+'.'+process.pid+'.tmp'; fs.writeFileSync(tmp,JSON.stringify(state)); fs.renameSync(tmp,file);};
 state.calls.push({args,root:process.env.BABYSIT_DIR});
-fs.writeFileSync(file,JSON.stringify(state));
+save();
 if(args[0]==='--version') console.log('babysit 0.16.0');
-else if(args.includes('run')) {const id=args[args.indexOf('--id')+1]; state.launched=[...(state.launched??[]),id]; fs.writeFileSync(file,JSON.stringify(state)); console.log(JSON.stringify({id}));}
+else if(args.includes('run')) {const id=args[args.indexOf('--id')+1]; state.launched=[...(state.launched??[]),id]; save(); console.log(JSON.stringify({id}));}
 else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:args.includes('--host')?[{id:"remote-it's",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>{if(!args.includes('--host')) for(const id of JSON.parse(fs.readFileSync(file,'utf8')).launched??[]) emit({type:'changed',session:{id,state:'running'}}); emit({type:'synced',sync:JSON.parse(line).sync});}); await new Promise(r=>rl.on('close',r));}
 else if(args.includes('list')) console.log(JSON.stringify(args.includes('--host')?[{id:"worker'quoted",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]));
 else if(args.includes('log')&&args.includes('--json')) console.log(JSON.stringify({text:'',offset:0,done:false}));
