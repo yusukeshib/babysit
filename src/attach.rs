@@ -87,6 +87,91 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
     Ok(Some((tag, payload)))
 }
 
+/// Reads frames like [`read_frame`], but is cancel-safe: bytes of a frame read
+/// before the future is dropped stay buffered for the next call. Use it as a
+/// `tokio::select!` branch next to other inputs.
+pub struct FrameReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+}
+
+impl<R: AsyncReadExt + Unpin> FrameReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+        }
+    }
+
+    /// The next frame. `Ok(None)` on EOF at a frame boundary or inside a
+    /// header (as [`read_frame`]); an error on EOF inside a payload.
+    pub async fn next(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+        loop {
+            let need = match self.buf.get(..5) {
+                Some(h) => 5 + u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize,
+                None => 5,
+            };
+            if self.buf.len() >= 5 && self.buf.len() >= need {
+                let tag = self.buf[0];
+                let payload = self.buf[5..need].to_vec();
+                self.buf.drain(..need);
+                return Ok(Some((tag, payload)));
+            }
+            self.buf.reserve((need - self.buf.len()).max(8192));
+            // `read_buf` is cancel-safe: data is only appended once read.
+            if self.inner.read_buf(&mut self.buf).await? == 0 {
+                return if self.buf.len() < 5 {
+                    Ok(None)
+                } else {
+                    Err(std::io::ErrorKind::UnexpectedEof.into())
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_reader_tests {
+    use super::*;
+
+    /// A frame split across reads survives a cancelled `next()`.
+    #[tokio::test]
+    async fn frame_reader_is_cancel_safe() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut frames = FrameReader::new(rx);
+        let mut bytes = vec![S_OUTPUT, 0, 0, 0, 3];
+        bytes.extend_from_slice(b"abc");
+        tokio::io::AsyncWriteExt::write_all(&mut tx, &bytes[..4])
+            .await
+            .unwrap();
+        // Cancelled after reading part of the header.
+        let r = tokio::time::timeout(Duration::from_millis(20), frames.next()).await;
+        assert!(r.is_err());
+        tokio::io::AsyncWriteExt::write_all(&mut tx, &bytes[4..])
+            .await
+            .unwrap();
+        write_frame(&mut tx, S_EXIT, b"x").await.unwrap();
+        drop(tx);
+        assert_eq!(
+            frames.next().await.unwrap(),
+            Some((S_OUTPUT, b"abc".to_vec()))
+        );
+        assert_eq!(frames.next().await.unwrap(), Some((S_EXIT, b"x".to_vec())));
+        assert_eq!(frames.next().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_reports_a_cut_payload() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut frames = FrameReader::new(rx);
+        tokio::io::AsyncWriteExt::write_all(&mut tx, &[S_OUTPUT, 0, 0, 0, 9, b'a'])
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(frames.next().await.is_err());
+    }
+}
+
 pub fn exit_payload(info: Option<ExitInfo>) -> Vec<u8> {
     let (signaled, code) = match info {
         Some(i) => (
@@ -213,7 +298,10 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
         None
     };
 
-    let (mut rd, mut wr) = stream.into_split();
+    let (rd, mut wr) = stream.into_split();
+    // Cancel-safe: input and timers win the select below mid-frame.
+    let mut frames = FrameReader::new(rd);
+    let mut stdin_open = true;
 
     // Blocking stdin lives on a std thread; it streams chunks to the async
     // side over a channel.
@@ -250,7 +338,7 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
 
     loop {
         tokio::select! {
-            frame = read_frame(&mut rd) => match frame {
+            frame = frames.next() => match frame {
                 Ok(Some((S_OUTPUT, payload))) => {
                     use std::io::Write as _;
                     let mut out = std::io::stdout();
@@ -276,7 +364,7 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                     break;
                 }
             },
-            chunk = stdin_rx.recv() => match chunk {
+            chunk = stdin_rx.recv(), if stdin_open => match chunk {
                 Some(bytes) => {
                     let (forward, do_detach) = detach_filter.push(&bytes);
                     if !forward.is_empty() {
@@ -289,7 +377,8 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                         );
                     }
                 }
-                None => { /* stdin closed; keep streaming output */ }
+                // stdin closed; keep streaming output.
+                None => stdin_open = false,
             },
             _ = &mut escape_timeout, if detach_filter.has_partial_escape() => {
                 let forward = detach_filter.flush_partial_escape();
