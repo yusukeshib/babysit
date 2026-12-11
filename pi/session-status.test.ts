@@ -34,7 +34,9 @@ save();
 if(args[0]==='--version') console.log('babysit ${version}');
 else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:args.includes('--host')?[{id:"remote-it's",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>emit({type:'synced',sync:JSON.parse(line).sync})); await new Promise(r=>rl.on('close',r));}
 else if(args.includes('log')&&args.includes('--json')) console.log(JSON.stringify({text:'',offset:0,done:false}));
-else if(args.includes('log')&&args.includes('--follow')) await new Promise(()=>{});
+// Like a real follower, block until stopped, but end once the test is over:
+// its parent died (reparented) or its scratch state was removed. Sleep between checks.
+else if(args.includes('log')&&args.includes('--follow')) {const parent=process.ppid; while(process.ppid===parent&&fs.existsSync(file)) await new Promise(r=>setTimeout(r,250)); process.exit(0);}
 else if(args.includes('log')) console.log('selected log');
 else if(args.includes('screenshot')) console.log('selected screen');
 else process.exit(1);
