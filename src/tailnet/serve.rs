@@ -105,7 +105,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
 
     let listener = bind_local(&socket)?;
     let local = tokio::spawn(local_loop(listener, shared.clone()));
-    let supervisor = tokio::spawn(supervise(shared.clone(), config, auth_key));
+    let supervisor = tokio::spawn(supervise(shared.clone(), config, auth_key, socket.clone()));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -119,33 +119,54 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Start the node, serve until it dies, and start it again, forever. The key
-/// state is reused, so a logged-in node stays logged in across restarts.
-async fn supervise(shared: Arc<Shared>, config: tailscale::Config, auth_key: Option<String>) {
+/// Start the node and serve until it dies, then start serve again as a fresh
+/// process. The key state is on disk, so a logged-in node stays logged in.
+///
+/// A dead node is never replaced inside the same process: tailscale-rs does
+/// not stop everything a node started (DERP clients, actors), and what is
+/// left behind keeps reconnecting and panicking at full CPU. Re-executing
+/// serve is the only restart that leaves none of it behind.
+async fn supervise(
+    shared: Arc<Shared>,
+    config: tailscale::Config,
+    auth_key: Option<String>,
+    socket: PathBuf,
+) {
     let node = shared.status.lock().unwrap().node.clone();
-    loop {
-        {
-            let mut status = shared.status.lock().unwrap();
-            status.auth = "connecting".into();
-            status.login_url = None;
-            status.ipv4 = None;
-            status.listening = false;
+    log(format!("starting node {node}"));
+    match Device::new(&config, auth_key).await {
+        Ok(device) => {
+            let device = Arc::new(device);
+            shared.set_device(Some(device.clone()));
+            let auth = tokio::spawn(track_auth(shared.clone(), device.clone()));
+            let error = serve_node(&shared, &device).await;
+            auth.abort();
+            shared.set_device(None);
+            log(format!("node stopped: {error:#}"));
         }
-        log(format!("starting node {node}"));
-        match Device::new(&config, auth_key.clone()).await {
-            Ok(device) => {
-                let device = Arc::new(device);
-                shared.set_device(Some(device.clone()));
-                let auth = tokio::spawn(track_auth(shared.clone(), device.clone()));
-                let error = serve_node(&shared, &device).await;
-                auth.abort();
-                shared.set_device(None);
-                log(format!("node stopped: {error:#}"));
-            }
-            Err(error) => log(format!("starting the tailnet node: {error}")),
-        }
-        tokio::time::sleep(RESTART_DELAY).await;
+        Err(error) => log(format!("starting the tailnet node: {error}")),
     }
+    tokio::time::sleep(RESTART_DELAY).await;
+    restart_process(&socket);
+}
+
+/// Replaces this process with a fresh `babysit serve` (same executable,
+/// arguments and environment; same pid, so a service manager sees no exit).
+/// The local socket file is removed first: the new process must not mistake
+/// it for another running serve. Exits if the exec fails, so a service
+/// manager can restart serve instead.
+fn restart_process(socket: &Path) -> ! {
+    use std::os::unix::process::CommandExt;
+    let _ = std::fs::remove_file(socket);
+    // The path serve was started as (e.g. /opt/homebrew/bin/babysit), so an
+    // upgraded binary is picked up; current_exe may name a removed file.
+    let exe = super::stable_exe();
+    log(format!("restarting serve ({})", exe.display()));
+    let error = std::process::Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    log(format!("restarting serve failed: {error}; exiting"));
+    std::process::exit(1);
 }
 
 fn bind_local(socket: &Path) -> Result<UnixListener> {

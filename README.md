@@ -147,6 +147,9 @@ dials the peer, so it must run on the client too.
   shell. `serve install` records the current `PATH` in the service.
 - **Gateway only:** sessions belong to their workers, so restarting or
   upgrading serve never stops them.
+- **Self-healing:** when the tailnet node stops answering, serve starts
+  itself again as a fresh process (same pid), so nothing from the dead node
+  is left running.
 - **Current limits of tailscale-rs:** all traffic goes through DERP relays.
   After a peer's serve restarts, connections to it can fail for about a
   minute before they recover on their own.
