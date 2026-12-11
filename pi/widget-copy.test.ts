@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Container, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Container, getOsc8LinkAtColumn, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createWidgetComponent } from "./index.ts";
 
 function fixture() {
@@ -67,6 +67,16 @@ test("resize and invalidation discard stale icon targets; narrow rows stay bound
 			expect(mouse({})).toBeUndefined();
 		} else expect(lines.slice(2).every((line) => /[⧉…✓!]$/.test(line))).toBe(true);
 	}
+});
+
+test("a row link covers the row text but not the copy icon", () => {
+	const url = "nursery://open?host=ts%3A%2F%2Fbox&session=job-0";
+	const [line] = createWidgetComponent([], [
+		{ id: "job-0", header: "\x1b[32mjob-0 AGENT RUNNING\x1b[0m", description: "Review changes ".repeat(8), link: url },
+	], () => {}).render(40);
+	expect(visibleWidth(line)).toBe(40);
+	expect(getOsc8LinkAtColumn(line, 2)).toBe(url);
+	expect(getOsc8LinkAtColumn(line, 39)).toBeUndefined();
 });
 
 test("non-interactive rendering omits copy controls and never consumes mouse input", () => {
