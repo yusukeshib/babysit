@@ -701,6 +701,10 @@ impl Babysit {
                 results.push(serde_json::json!({ "id": id, "cmd": cmd, "deleted": true }));
             }
         }
+        // Even a failed removal may have deleted some of a session's files.
+        if !dry_run {
+            session::mark_registry_changed(self).await?;
+        }
         if json {
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
@@ -770,28 +774,16 @@ struct ListEntry {
 }
 
 async fn gather_list_entries(bs: &Babysit, filter: &NamespaceFilter) -> Result<Vec<ListEntry>> {
-    let ids = session::list_ids(bs).await?;
-    let mut entries = Vec::new();
-    for id in &ids {
-        let meta = match session::read_meta(bs, id).await {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !filter.matches(meta.namespace.as_deref()) {
-            continue;
-        }
-        let status = session::read_status(bs, id)
-            .await
-            .unwrap_or(Status::starting());
-        let note = session::read_note(bs, id).await;
-        let title = session::read_title(bs, id).await;
-        entries.push(ListEntry {
-            meta,
-            status,
-            note,
-            title,
-        });
-    }
+    let mut entries: Vec<_> = session::read_sessions(bs, filter)
+        .await?
+        .into_iter()
+        .map(|files| ListEntry {
+            meta: files.meta,
+            status: files.status.unwrap_or_else(Status::starting),
+            note: files.note,
+            title: files.title,
+        })
+        .collect();
     // Most-recently-active first.
     entries.sort_by_key(|e| std::cmp::Reverse(e.status.last_change));
     Ok(entries)

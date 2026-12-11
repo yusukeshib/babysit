@@ -101,6 +101,20 @@ impl Babysit {
         self.root.join("sessions")
     }
 
+    /// `<root>/registry.changed` — rewritten whenever a session changes in a
+    /// way `babysit events` does not otherwise watch for (a finished session's
+    /// note or title, a removal), so streams can skip re-checking finished
+    /// sessions.
+    pub(crate) fn registry_marker_path(&self) -> PathBuf {
+        self.root.join("registry.changed")
+    }
+
+    /// `<root>/list-cache.json` — parsed files of finished sessions, each
+    /// valid while its files' stamps match (see `cache.rs`).
+    pub(crate) fn list_cache_path(&self) -> PathBuf {
+        self.root.join("list-cache.json")
+    }
+
     /// `<root>/sessions/<id>`.
     pub fn session_dir(&self, id: &str) -> PathBuf {
         self.sessions_dir().join(id)
