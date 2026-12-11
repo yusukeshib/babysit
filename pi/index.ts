@@ -3176,9 +3176,9 @@ export function widgetCopyCommand(id: string): string {
 	return sessionCliCommand(id, "log");
 }
 
-/** The link that opens a session in nursery, babysit's macOS GUI. */
-function nurseryLink(host: string, babysitId: string): string {
-	return `nursery://open?host=${encodeURIComponent(host)}&session=${encodeURIComponent(babysitId)}`;
+/** The babysit:// URL that names a session, for apps that handle the scheme. */
+function sessionLink(host: string, babysitId: string): string {
+	return `babysit://open?host=${encodeURIComponent(host)}&session=${encodeURIComponent(babysitId)}`;
 }
 
 function attachCmd(id: string): string {
@@ -4293,9 +4293,9 @@ export default function (pi: ExtensionAPI) {
 					+ (host ? ` · host: ${host}` : "")
 					+ (session.transportError ? " · status unknown" : ""),
 				description: description ? theme.fg("warning", theme.bold(escapeCommandForDisplay(description))) : undefined,
-				// The link opens on the machine running pi; nursery runs only on macOS.
-				link: process.platform === "darwin" && meta && getCapabilities().hyperlinks
-					? nurseryLink(host ?? LOCAL_HOST, babysitIdOf(id, meta))
+				// The link opens on the machine running pi, in whatever app handles babysit:// URLs.
+				link: meta && getCapabilities().hyperlinks
+					? sessionLink(host ?? LOCAL_HOST, babysitIdOf(id, meta))
 					: undefined,
 			};
 		});

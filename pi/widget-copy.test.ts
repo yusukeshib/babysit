@@ -70,7 +70,7 @@ test("resize and invalidation discard stale icon targets; narrow rows stay bound
 });
 
 test("a row link covers the row text but not the copy icon", () => {
-	const url = "nursery://open?host=ts%3A%2F%2Fbox&session=job-0";
+	const url = "babysit://open?host=ts%3A%2F%2Fbox&session=job-0";
 	const [line] = createWidgetComponent([], [
 		{ id: "job-0", header: "\x1b[32mjob-0 AGENT RUNNING\x1b[0m", description: "Review changes ".repeat(8), link: url },
 	], () => {}).render(40);
