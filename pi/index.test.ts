@@ -1759,7 +1759,7 @@ test("only a real Pi quit terminates babysit sessions", () => {
 	}
 });
 
-test("Pi reload preserves workers and Pi quit terminates all workers", async () => {
+test("Pi reload preserves workers and Pi quit terminates untracked workers", async () => {
 	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
 	const sessionId = `shutdown-test-${Date.now()}-${sequence++}`;
 	const lifecycleCtx = {

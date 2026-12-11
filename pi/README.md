@@ -196,9 +196,12 @@ is persisted. Attached foreground interruption stops the transport immediately
 (the CLI runs in its own process group), then explicitly kills the worker and
 claims cleanup only after terminal-state confirmation; unreachable cleanup is
 reported as unverified. Detached waits do not own the worker. Pi quit attempts
-cleanup of tracked workers (and of untracked work in this machine's namespace,
-which commands inherit as `BABYSIT_NAMESPACE`), reporting unverified cleanup to
-stderr. Local GC retains roots with unresolved remote identities.
+cleanup of tracked workers that would never end on their own (all tracked
+workers with `PI_BABYSIT_ON_QUIT=terminate`; see
+[shutdown](#process-ownership-interruption-shutdown-and-reload)) and of
+untracked work in this machine's namespace, which commands inherit as
+`BABYSIT_NAMESPACE`, reporting unverified cleanup to stderr. Local GC retains
+roots with unresolved remote identities.
 
 Sessions recorded by pi-babysit 0.13 or older (per-Pi-session babysit state
 roots) are no longer tracked: they resolve once as `dead` with a note naming
@@ -371,9 +374,26 @@ sent to that subagent; only the steered agent's own waits return. Other
 long-running tool calls, including `babysit_run { foreground: true }`, are not
 interrupted and still deliver steering when they finish.
 
-A real Pi quit terminates every running process and subagent in the current Pi
-session namespace. The workers are killed concurrently, so shutdown time does
-not grow linearly when many sessions are active. Lifecycle transitions that keep
+A real Pi quit terminates only the workers in the current Pi session namespace
+that would otherwise never end, and leaves the rest to finish on their own:
+
+| worker | on Pi quit (default `PI_BABYSIT_ON_QUIT=keep`) |
+| ------ | ---------------------------------------------- |
+| process with an absolute timeout (the 60s default or any explicit duration) | keeps running until it exits or its timeout stops it |
+| subagent | keeps running: it finishes its current task, then self-reaps after its idle grace (`reapAfter`) or stops at its absolute `timeout` |
+| process started with `timeout: "none"` | terminated |
+| subagent with both `timeout: "none"` and `reapAfter: "none"` | terminated |
+| worker without pi-babysit metadata (for example started by a command with the inherited `BABYSIT_NAMESPACE`), or process metadata from a version that did not record its timeout | terminated |
+
+The decision uses the timeout and `reapAfter` recorded in pi-babysit's own
+metadata when the worker was launched. Set `PI_BABYSIT_ON_QUIT=terminate` to
+restore the earlier behavior of terminating every running process and subagent
+in the namespace on quit. Any other value is reported once as a warning and the
+default `keep` is used. Workers left running stay in the namespace; resuming
+the same Pi session reconnects to them and delivers their completions.
+
+Terminated workers are killed concurrently, so shutdown time does not grow
+linearly when many sessions are active. Lifecycle transitions that keep
 Pi running—`/reload`, `/new`, `/resume`, and `/fork`—leave detached workers
 alone. Reloading or resuming the same Pi session reconnects to its namespace.
 
@@ -468,6 +488,7 @@ the remaining time in its prompt instead. `timeout: "none"` adds neither.
 | `PI_BABYSIT_NOTIFY_OUTPUT_MAX_BYTES` | `2000` | per-process output cap for unsolicited completion notifications (`0` omits all output) |
 | `PI_BABYSIT_NOTIFY_COMMAND_MAX_BYTES` | `240` | cap for each command preview in completion notifications |
 | `PI_BABYSIT_NOTIFY_BATCH_MAX_BYTES` | `8000` | hard cap for one aggregated completion notification |
+| `PI_BABYSIT_ON_QUIT` | `keep` | on a real Pi quit, `keep` terminates only workers that would never end (processes with `timeout: "none"`, subagents with neither timeout nor idle reaping, and workers without metadata); `terminate` terminates every worker in the session namespace |
 | `PI_BABYSIT_ALLOW_BASH` | unset | set to `1` to bypass direct-Bash redirection (emergency escape hatch) |
 
 Requires `babysit` 0.16.0 or newer and `pi` on `PATH`. The extension does **not**
