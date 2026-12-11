@@ -240,10 +240,10 @@ the running sessions of this Pi session side by side, newest first, including
 reusable idle agents:
 
 ```text
-⧉ $ Run regression tests · @ Review the authentication…
+Run regression tests · Review the authentication…
 ```
 
-`$` marks a process and `@` a subagent. Each item is the session's name as nursery shows it: its babysit
+The line has no icons or kind marks. Each item is the session's name as nursery shows it: its babysit
 title (the recorded description), or the babysit session id when there is none, on one line, truncated to 24
 columns with `…`; there is no elapsed time, so the text changes only when a session
 starts or ends, and Pi truncates the whole line to the terminal width.

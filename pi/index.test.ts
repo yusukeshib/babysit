@@ -256,32 +256,32 @@ test("session previews prefer trimmed descriptions with legacy payload fallbacks
 	expect(sessionPreview(undefined)).toBe("");
 });
 
-test("status line lists active sessions side by side with kind glyphs", () => {
+test("status line lists active session names side by side without icons", () => {
 	expect(sessionStatusText([
-		{ kind: "process", title: "Run tests" },
-		{ kind: "subagent", title: "Review auth" },
-	])).toBe("⧉ $ Run tests · @ Review auth");
+		{ title: "Run tests" },
+		{ title: "Review auth" },
+	])).toBe("Run tests · Review auth");
 	// Nothing active clears the status.
 	expect(sessionStatusText([])).toBeUndefined();
 	// Titles are one line, with control characters made visible.
-	expect(sessionStatusText([{ kind: "process", title: "  a\n\tb\x1b[31m  " }])).toBe("⧉ $ a b\\x1B[31m");
-	expect(sessionStatusText([{ kind: "process", title: " " }])).toBe("⧉ $ ?");
+	expect(sessionStatusText([{ title: "  a\n\tb\x1b[31m  " }])).toBe("a b\\x1B[31m");
+	expect(sessionStatusText([{ title: " " }])).toBe("?");
 });
 
 test("status line truncates each title to a fixed width", () => {
 	const long = "Review the authentication changes thoroughly";
-	const text = sessionStatusText([{ kind: "subagent", title: long }, { kind: "process", title: "日本語".repeat(20) }])!;
-	const [first, second] = text.slice("⧉ ".length).split(" · ");
-	expect(first).toBe(`@ ${long.slice(0, SESSION_STATUS_TITLE_WIDTH - 1)}…`);
-	expect(visibleWidth(first)).toBe(SESSION_STATUS_TITLE_WIDTH + 2);
-	expect(visibleWidth(second)).toBeLessThanOrEqual(SESSION_STATUS_TITLE_WIDTH + 2);
+	const text = sessionStatusText([{ title: long }, { title: "日本語".repeat(20) }])!;
+	const [first, second] = text.split(" · ");
+	expect(first).toBe(`${long.slice(0, SESSION_STATUS_TITLE_WIDTH - 1)}…`);
+	expect(visibleWidth(first)).toBe(SESSION_STATUS_TITLE_WIDTH);
+	expect(visibleWidth(second)).toBeLessThanOrEqual(SESSION_STATUS_TITLE_WIDTH);
 	// A double-width character that would cross the limit is dropped.
-	expect(second).toBe(`$ ${"日本語".repeat(3)}日本…`);
+	expect(second).toBe(`${"日本語".repeat(3)}日本…`);
 	// No terminal sequences beyond the optional link.
 	expect(text).not.toContain("\x1b");
 	// A title that fits is not padded or marked.
-	expect(sessionStatusText([{ kind: "process", title: "x".repeat(SESSION_STATUS_TITLE_WIDTH) }]))
-		.toBe(`⧉ $ ${"x".repeat(SESSION_STATUS_TITLE_WIDTH)}`);
+	expect(sessionStatusText([{ title: "x".repeat(SESSION_STATUS_TITLE_WIDTH) }]))
+		.toBe("x".repeat(SESSION_STATUS_TITLE_WIDTH));
 });
 
 test("status items link to their session by percent-encoded babysit:// URL", () => {
@@ -289,9 +289,9 @@ test("status items link to their session by percent-encoded babysit:// URL", () 
 	expect(sessionLink("user@server", "a b&c")).toBe("babysit://open?host=user%40server&session=a%20b%26c");
 	expect(sessionLink(LOCAL_HOST, "job")).toBe("babysit://open?host=local&session=job");
 	const link = sessionLink("ts://yusuke-t4", "review-1");
-	const text = sessionStatusText([{ kind: "subagent", title: "Review", link }, { kind: "process", title: "Build" }]);
-	expect(text).toBe(`⧉ @ \x1b]8;;${link}\x1b\\Review\x1b]8;;\x1b\\ · $ Build`);
-	expect(visibleWidth(text!)).toBe("⧉ @ Review · $ Build".length);
+	const text = sessionStatusText([{ title: "Review", link }, { title: "Build" }]);
+	expect(text).toBe(`\x1b]8;;${link}\x1b\\Review\x1b]8;;\x1b\\ · Build`);
+	expect(visibleWidth(text!)).toBe("Review · Build".length);
 });
 
 test("subagent reuse hint reflects caller-specified idle grace", () => {

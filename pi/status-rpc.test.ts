@@ -59,7 +59,7 @@ try {
  await hooks.get('session_start')({}, ctx);
  await new Promise(resolve => setTimeout(resolve, 1500));
  // RPC always links the item and re-sends the same text every interval while active.
- const shown = ['setStatus', 'pi-babysit', '⧉ $ \\x1b]8;;babysit://open?host=local&session=job\\x1b\\\\Background fixture\\x1b]8;;\\x1b\\\\'];
+ const shown = ['setStatus', 'pi-babysit', '\\x1b]8;;babysit://open?host=local&session=job\\x1b\\\\Background fixture\\x1b]8;;\\x1b\\\\'];
  assert(uiRequests.length >= 3 && uiRequests.every(r => JSON.stringify(r) === JSON.stringify(shown)), 'active status must be re-sent periodically: ' + JSON.stringify(uiRequests));
  assert.equal(messages.length, 0, 'a running session must not notify');
  status('exited', 0);

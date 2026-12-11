@@ -103,7 +103,7 @@ const ghostKill=await call('kill',{id:'ghost'}); assert(!ghostKill.isError,JSON.
 const logReads=()=>read().calls.filter(c=>c.args.includes('log')).length;
 const beforeStatus=logReads();
 const passive=await call('run',{host:'alpha',name:'passive-list',description:'Check passive remote list',command:'sleep 10',continueAfterStart:true}); assert(!passive.isError,JSON.stringify(passive));
-assert.equal(logReads(),beforeStatus); assert.equal(inputHooks,0); assert(status?.includes('$ Check passive remote'),status);
+assert.equal(logReads(),beforeStatus); assert.equal(inputHooks,0); assert(status?.includes('Check passive remote'),status);
 assert(!(await call('kill',{id:'passive-list'})).isError); assert.equal(logReads(),beforeStatus); assert(!(status??'').includes('Check passive remote'),status);
 // A restarted remote session clears its previously persisted terminal state.
 const finalRemoteId=meta('passive-list').babysitId; const restarted=read(); Object.assign(restarted.sessions.alpha[finalRemoteId],{state:'running',alive:true,exit_code:null}); fs.writeFileSync(process.env.FAKE_STATE,JSON.stringify(restarted)); assert(!(await call('check',{id:'passive-list'})).isError); assert.equal(meta('passive-list').remoteTerminalState,undefined); assert(!(await call('kill',{id:'passive-list'})).isError);
