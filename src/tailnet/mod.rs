@@ -4,6 +4,7 @@
 //! it through `--host ts://<name>`, which spawns the `__tailnet-exec` helper in
 //! place of ssh.
 
+mod compress;
 pub mod exec;
 pub mod frame;
 mod health;

@@ -712,6 +712,7 @@ pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>) -> i32 {
         version: PROTOCOL_VERSION,
         args,
         term: std::env::var("TERM").ok(),
+        compress: vec![super::compress::ZSTD.into()],
     };
     exec::client(
         stream,
