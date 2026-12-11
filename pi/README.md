@@ -9,20 +9,26 @@ It retires both `@mjakl/pi-processes` (the `process` tool) and the old
 
 ## Install
 
-```sh
-pi install npm:@yusukeshib/pi-babysit
-```
-
-Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.16.0 or
-newer** (the extension does **not** auto-install it):
+pi-babysit ships inside [`babysit`](https://github.com/yusukeshib/babysit)
+and always has the same version as the binary. Install babysit (see its
+README), then let it install the extension:
 
 ```sh
-cargo install --git https://github.com/yusukeshib/babysit
+babysit pi install
 ```
 
-or grab a prebuilt binary from the
-[releases](https://github.com/yusukeshib/babysit/releases) and put it on your
-`PATH`. If it is missing or older than 0.16.0, every tool and the `/babysit`
+This writes the extension to `~/.babysit/pi/` and registers that directory
+with pi (`pi install ~/.babysit/pi`). It also removes the old npm package
+(`npm:@yusukeshib/pi-babysit`) from pi's settings, so the two copies never
+load together. Without `pi` on `PATH` it writes the files and prints the
+`pi install` command to run.
+
+The extension keeps itself current: when the local `babysit` has a different
+version at session start, it runs `babysit pi install --files-only` and asks
+you to `/reload`. `babysit upgrade` refreshes it too. Remove it with
+`babysit pi uninstall`.
+
+If `babysit` is missing or older than 0.16.0, every tool and the `/babysit`
 command fail with upgrade instructions.
 
 ## The model

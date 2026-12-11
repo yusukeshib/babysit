@@ -116,6 +116,7 @@ _babysit() {
                 'hosts:List babysit hosts on the tailnet'
                 'serve:Tailnet gateway for --host ts://NAME (install/uninstall/status)'
                 'tailnet:Tailnet node status/login of the local serve'
+                'pi:Install the pi extension (install/uninstall/path)'
                 'config:Output shell integration (eval "$(babysit config zsh)")'
                 'help:Show help for a subcommand'
             )
@@ -250,6 +251,25 @@ _babysit() {
                         _describe 'action' actions
                     fi
                     ;;
+                pi)
+                    if (( CURRENT == 2 )); then
+                        local -a actions
+                        # shellcheck disable=SC2034  # used by _describe below
+                        actions=('install:Install and register the extension' 'uninstall:Unregister and delete the extension' 'path:Print the extension directory')
+                        _describe 'action' actions
+                    else
+                        case ${words[2]} in
+                            install)
+                                _arguments \
+                                    '--files-only[Only rewrite the files]' \
+                                    '--json[Emit a JSON result]'
+                                ;;
+                            uninstall)
+                                _arguments '--json[Emit a JSON result]'
+                                ;;
+                        esac
+                    fi
+                    ;;
                 config)
                     if (( CURRENT == 2 )); then
                         local -a shells
@@ -266,7 +286,7 @@ _babysit() {
                         helpcmds=(
                             run list status log screenshot send key expect
                             wait-idle wait resize flag unflag title restart kill
-                            attach detach prune upgrade hosts serve tailnet config
+                            attach detach prune upgrade hosts serve tailnet pi config
                         )
                         _describe 'subcommand' helpcmds
                     fi

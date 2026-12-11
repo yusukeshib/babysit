@@ -406,6 +406,56 @@ export function isSupportedBabysitVersion(output: string): boolean {
 // undefined = not probed, null = supported, string = actionable error.
 let babysitPreflightError: string | null | undefined;
 let babysitPreflightCheckedAt = 0;
+/** stdout of the last successful local `babysit --version`. */
+let babysitVersionOutput: string | undefined;
+
+// ---------------------------------------------------------------------------
+// self-update: the extension ships inside babysit (`babysit pi install`)
+// ---------------------------------------------------------------------------
+
+function ownVersion(): string | undefined {
+	try {
+		return JSON.parse(fs.readFileSync(path.join(EXT_DIR, "package.json"), "utf-8")).version;
+	} catch {
+		return undefined;
+	}
+}
+
+function samePath(a: string, b: string): boolean {
+	try {
+		return fs.realpathSync(a) === fs.realpathSync(b);
+	} catch {
+		return path.resolve(a) === path.resolve(b);
+	}
+}
+
+let selfUpdateStarted = false;
+/**
+ * When the local babysit is a different version than this extension, rewrite
+ * the extension files from the binary (`babysit pi install --files-only`) once
+ * per process and ask the user to /reload. Only applies when this extension was
+ * loaded from babysit's install dir (`~/.babysit/pi`, what `babysit pi path`
+ * prints), so a development checkout or an old npm copy is never reported as
+ * updated. Failures are ignored. Returns the version it updated to, or
+ * undefined.
+ */
+export async function selfUpdate(
+	notify?: (message: string, level: "info" | "warning" | "error") => void,
+): Promise<string | undefined> {
+	if (selfUpdateStarted || babysitVersionOutput === undefined) return undefined;
+	selfUpdateStarted = true;
+	try {
+		const version = /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/.exec(babysitVersionOutput)?.[0];
+		if (!version || version === ownVersion()) return undefined;
+		if (!samePath(path.join(os.homedir(), ".babysit", "pi"), EXT_DIR)) return undefined;
+		const r = await bs(["pi", "install", "--files-only"]);
+		if (r.code !== 0) return undefined;
+		notify?.(`pi-babysit updated to ${version}; run /reload`, "info");
+		return version;
+	} catch {
+		return undefined;
+	}
+}
 async function babysitAvailable(): Promise<boolean> {
 	if (babysitPreflightError === null) return true;
 	// Briefly negative-cache failures so repeated mistaken calls do not fork a
@@ -413,6 +463,7 @@ async function babysitAvailable(): Promise<boolean> {
 	if (babysitPreflightError && Date.now() - babysitPreflightCheckedAt < 2_000) return false;
 	const r = await bs(["--version"]);
 	babysitPreflightCheckedAt = Date.now();
+	if (r.code === 0) babysitVersionOutput = r.stdout;
 	if (r.code !== 0) {
 		babysitPreflightError = INSTALL_HINT;
 	} else if (!isSupportedBabysitVersion(r.stdout)) {
@@ -4366,6 +4417,8 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.hasUI && !(await babysitAvailable())) {
 			ctx.ui.notify(babysitPreflightError ?? INSTALL_HINT, "warning");
 		}
+		// Fire and forget: startup never waits for the rewrite.
+		if (ctx.hasUI) void selfUpdate((message, level) => ctx.ui.notify(message, level));
 		pollCtx = ctx;
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = setInterval(() => runPollTick(), POLL_TICK_MS);

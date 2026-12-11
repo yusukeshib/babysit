@@ -207,6 +207,7 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
             cli::Command::Config { .. }
+            | cli::Command::Pi { .. }
             | cli::Command::RemoteInfo
             | cli::Command::RemoteBridge { .. }
             | cli::Command::TailnetExec { .. }
@@ -426,7 +427,7 @@ async fn run() -> Result<()> {
         cli::Command::Upgrade => {
             #[cfg(feature = "upgrade")]
             {
-                let code = babysit::upgrade::run()?;
+                let code = babysit::upgrade::run(&bs)?;
                 std::process::exit(code);
             }
             #[cfg(not(feature = "upgrade"))]
@@ -435,6 +436,16 @@ async fn run() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        cli::Command::Pi { action } => match action {
+            cli::PiAction::Install { files_only, json } => {
+                babysit::pi::install(&bs, files_only, json)
+            }
+            cli::PiAction::Uninstall { json } => babysit::pi::uninstall(&bs, json),
+            cli::PiAction::Path => {
+                println!("{}", bs.pi_dir().display());
+                Ok(())
+            }
+        },
         cli::Command::Config { shell } => {
             match shell {
                 cli::Shell::Zsh => print!("{}", include_str!("completions/babysit.zsh")),

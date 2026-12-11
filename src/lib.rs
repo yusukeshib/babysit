@@ -18,6 +18,7 @@ pub mod control;
 mod events;
 pub mod pane;
 pub mod paths;
+pub mod pi;
 pub mod remote;
 pub mod render;
 pub mod run;

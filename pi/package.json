@@ -1,6 +1,7 @@
 {
   "name": "@yusukeshib/pi-babysit",
-  "version": "0.15.0",
+  "version": "0.21.1",
+  "private": true,
   "description": "Run any shell command and pi subagents under babysit, with context-safe captured output.",
   "keywords": [
     "pi-package",
@@ -9,13 +10,14 @@
   ],
   "license": "MIT",
   "author": "Yusuke Shibata <yusukeshib@gmail.com>",
-  "homepage": "https://github.com/yusukeshib/pi-babysit#readme",
+  "homepage": "https://github.com/yusukeshib/babysit#pi-extension",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yusukeshib/pi-babysit.git"
+    "url": "git+https://github.com/yusukeshib/babysit.git",
+    "directory": "pi"
   },
   "bugs": {
-    "url": "https://github.com/yusukeshib/pi-babysit/issues"
+    "url": "https://github.com/yusukeshib/babysit/issues"
   },
   "type": "module",
   "files": [
@@ -30,8 +32,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "bun test",
-    "release": "npm publish --access public"
+    "test": "bun test"
   },
   "pi": {
     "extensions": [

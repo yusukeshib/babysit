@@ -73,6 +73,10 @@ HUMAN HANDOFF
   a ⚑ in `babysit ls`); a human runs `babysit attach -s ID` to take over, then
   detaches (Ctrl-\\ Ctrl-\\). Clear it with `babysit unflag -s ID`.
 
+PI EXTENSION
+  `babysit pi install` installs the pi extension (pi-babysit, same version as
+  this binary) into ~/.babysit/pi and registers it with pi.
+
 MORE
   Every command has more flags than the loop above shows — run
   `babysit help <command>` (e.g. `babysit help expect`) before guessing.
@@ -521,6 +525,11 @@ pub enum Command {
         #[command(subcommand)]
         action: TailnetAction,
     },
+    /// Install the pi extension (pi-babysit) shipped with this binary
+    Pi {
+        #[command(subcommand)]
+        action: PiAction,
+    },
     /// Print shell integration (completions) to eval from your shell rc,
     /// e.g. `eval "$(babysit config zsh)"`.
     Config {
@@ -538,6 +547,28 @@ pub enum ServeAction {
     Uninstall,
     /// Show whether the service is installed and the node's state
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PiAction {
+    /// Write the extension to ~/.babysit/pi and register it with pi
+    /// (`pi install <dir>`), removing the old npm package entry
+    Install {
+        /// Only rewrite the files; leave pi's settings alone
+        #[arg(long = "files-only")]
+        files_only: bool,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unregister the extension from pi and delete ~/.babysit/pi
+    Uninstall {
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the extension directory
+    Path,
 }
 
 #[derive(Subcommand, Debug)]
