@@ -270,9 +270,10 @@ impl Babysit {
             let _ = terminate_pane(&pane).await;
             // The detached supervisor has no terminal, so record the cause
             // where `status`, `list`, and `events` report it (the note).
-            let _ = tokio::fs::write(
-                self.note_path(&id),
-                format!("babysit supervisor setup failed: {error:#}"),
+            let _ = session::write_note(
+                self,
+                &id,
+                &format!("babysit supervisor setup failed: {error:#}"),
             )
             .await;
             session::write_status(

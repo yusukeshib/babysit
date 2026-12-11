@@ -1,7 +1,9 @@
+use crate::cache::{Finished, ListCache, session_stamps};
 use crate::paths::Babysit;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Static metadata, written once at session start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,23 +230,18 @@ impl Babysit {
 
     /// [`list_sessions`](Self::list_sessions) restricted to `filter`.
     pub async fn list_sessions_in(&self, filter: &NamespaceFilter) -> Result<Vec<SessionInfo>> {
-        let ids = list_ids(self).await?;
-        let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> = Vec::new();
-        for id in &ids {
-            let Ok(meta) = read_meta(self, id).await else {
-                continue;
-            };
-            if !filter.matches(meta.namespace.as_deref()) {
-                continue;
-            }
-            let status = read_status(self, id).await.unwrap_or(Status {
-                last_change: meta.started_at,
-                ..Status::starting()
-            });
-            let note = read_note(self, id).await;
-            let title = read_title(self, id).await;
-            entries.push((meta, status, note, title));
-        }
+        let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> =
+            read_sessions(self, filter)
+                .await?
+                .into_iter()
+                .map(|files| {
+                    let status = files.status.unwrap_or(Status {
+                        last_change: files.meta.started_at,
+                        ..Status::starting()
+                    });
+                    (files.meta, status, files.note, files.title)
+                })
+                .collect();
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
 
         Ok(entries
@@ -252,6 +249,187 @@ impl Babysit {
             .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
             .collect())
     }
+}
+
+/// One session as read from disk.
+pub(crate) struct SessionFiles {
+    pub(crate) meta: Meta,
+    /// Absent or unreadable while starting.
+    pub(crate) status: Option<Status>,
+    pub(crate) note: Option<String>,
+    pub(crate) title: Option<String>,
+}
+
+/// Sessions per reader thread below which `read_sessions` stays on one thread.
+const SESSIONS_PER_READER: usize = 256;
+/// Upper bound on reader threads; the reads are short syscalls, so more threads
+/// mostly add contention.
+const MAX_READERS: usize = 8;
+
+/// Read every session matching `filter`, in registry (directory) order.
+/// Sessions whose metadata can't be read (mid-write, corrupt) are skipped.
+///
+/// All file I/O runs in one blocking task, split across a few threads for
+/// large registries: awaiting one `tokio::fs` call per file costs a handoff to
+/// the blocking pool per file, which dominated `list` on a loaded host.
+/// Finished sessions come from the list cache while their files' stamps match
+/// (see `cache.rs`), which avoids opening their files; the cache is rewritten
+/// when sessions finished, changed or were removed since.
+pub(crate) async fn read_sessions(
+    bs: &Babysit,
+    filter: &NamespaceFilter,
+) -> Result<Vec<SessionFiles>> {
+    let bs = bs.clone();
+    let filter = filter.clone();
+    let (sessions, _cache_hits) =
+        tokio::task::spawn_blocking(move || read_sessions_blocking(&bs, &filter)).await??;
+    Ok(sessions)
+}
+
+/// One session directory after a read.
+struct Observed {
+    id: String,
+    files: Option<SessionFiles>,
+    /// Its cache entry: the old one on a hit, else a new one if cacheable.
+    finished: Option<Finished>,
+    hit: bool,
+}
+
+/// The sessions matching `filter`, and how many sessions came from the cache.
+fn read_sessions_blocking(
+    bs: &Babysit,
+    filter: &NamespaceFilter,
+) -> Result<(Vec<SessionFiles>, usize)> {
+    let ids = list_ids_blocking(bs)?;
+    let mut cache = ListCache::load(bs);
+    // Before any stat, so a stamp is only trusted if older than this.
+    let now = std::time::SystemTime::now();
+    // Every session is read, whatever `filter`, so the cache stays complete.
+    let observe = |id: String| -> Observed {
+        let stamps = session_stamps(bs, &id);
+        if let Some(finished) = cache.get(&id, &stamps) {
+            let files = SessionFiles {
+                meta: finished.meta.clone(),
+                status: Some(finished.status.clone()),
+                note: finished.note.clone(),
+                title: finished.title.clone(),
+            };
+            return Observed {
+                id,
+                files: Some(files),
+                finished: None,
+                hit: true,
+            };
+        }
+        let Some(meta) = std::fs::read(bs.meta_path(&id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
+        else {
+            return Observed {
+                id,
+                files: None,
+                finished: None,
+                hit: false,
+            };
+        };
+        let status = std::fs::read(bs.status_path(&id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
+        let note = std::fs::read(bs.note_path(&id))
+            .ok()
+            .map(|bytes| note_text(&bytes));
+        // `None` when unreadable, `Some(None)` when read but blank.
+        let title = std::fs::read(bs.title_path(&id))
+            .ok()
+            .map(|bytes| title_from_bytes(&bytes));
+        let finished = Finished::new(
+            stamps,
+            now,
+            &meta,
+            status.as_ref(),
+            note.as_ref(),
+            title.as_ref().map(Option::as_ref),
+        );
+        Observed {
+            id,
+            files: Some(SessionFiles {
+                meta,
+                status,
+                note,
+                title: title.flatten(),
+            }),
+            finished,
+            hit: false,
+        }
+    };
+    let observed = map_in_parallel(ids, &observe);
+
+    let hits = observed.iter().filter(|o| o.hit).count();
+    let added = observed.iter().any(|o| o.finished.is_some());
+    // Rewrite when a session finished, or a cached one was removed or changed.
+    let save = added || hits != cache.len();
+    let mut sessions = Vec::with_capacity(observed.len());
+    let mut finished = HashMap::new();
+    for observed in observed {
+        if save {
+            let entry = if observed.hit {
+                cache.take(&observed.id)
+            } else {
+                observed.finished
+            };
+            if let Some(entry) = entry {
+                finished.insert(observed.id, entry);
+            }
+        }
+        if let Some(files) = observed.files
+            && filter.matches(files.meta.namespace.as_deref())
+        {
+            sessions.push(files);
+        }
+    }
+    if save {
+        // Best effort: a read-only root still lists, just without the cache.
+        let _ = ListCache::new(finished).save(bs);
+    }
+    Ok((sessions, hits))
+}
+
+/// `items.map(f)` in order, split across a few scoped threads when there are
+/// many items.
+fn map_in_parallel<T: Send, U: Send>(items: Vec<T>, f: &(impl Fn(T) -> U + Sync)) -> Vec<U> {
+    let readers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_READERS)
+        .min(items.len().div_ceil(SESSIONS_PER_READER))
+        .max(1);
+    if readers == 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let per_reader = items.len().div_ceil(readers);
+    let mut chunks = Vec::with_capacity(readers);
+    let mut items = items.into_iter();
+    loop {
+        let chunk: Vec<T> = items.by_ref().take(per_reader).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| scope.spawn(move || chunk.into_iter().map(f).collect::<Vec<_>>()))
+            .collect();
+        // Joined in chunk order, so the result keeps the input order.
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
 }
 
 /// True if `pid` corresponds to a process this user can see.
@@ -411,24 +589,57 @@ pub async fn read_status(bs: &Babysit, id: &str) -> Result<Status> {
 /// session dir if needed so it works regardless of the worker's state.
 pub async fn write_note(bs: &Babysit, id: &str, message: &str) -> Result<()> {
     tokio::fs::create_dir_all(bs.session_dir(id)).await?;
-    tokio::fs::write(bs.note_path(id), message.as_bytes()).await?;
-    Ok(())
+    // By rename: readers never see a torn note, and every write gets a new
+    // inode, so a stamp comparison (`babysit events`, the list cache) always
+    // sees it.
+    let path = bs.note_path(id);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    tokio::fs::write(&tmp, message.as_bytes()).await?;
+    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error.into());
+    }
+    mark_registry_changed(bs).await
 }
 
 /// Clear a session's attention note (`babysit unflag`). Missing note is fine.
 pub async fn clear_note(bs: &Babysit, id: &str) -> Result<()> {
     match tokio::fs::remove_file(bs.note_path(id)).await {
-        Ok(()) => Ok(()),
+        Ok(()) => mark_registry_changed(bs).await,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Tell `babysit events` streams that a session may have changed in a way they
+/// do not otherwise watch for: a finished session's note or title, or a removal (the
+/// directory listing shows removals, but not an id reused by a directory with
+/// the same inode number). Streams re-check finished sessions when the
+/// marker's contents change, so each write stores unique contents. Call it
+/// after the change itself.
+pub(crate) async fn mark_registry_changed(bs: &Babysit) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let count = WRITES.fetch_add(1, Ordering::Relaxed);
+    let path = bs.registry_marker_path();
+    tokio::fs::write(&path, format!("{} {nanos} {count}\n", std::process::id()))
+        .await
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// Read a session's attention note, if flagged. A present-but-empty file
 /// still counts as flagged and yields an empty string.
 pub async fn read_note(bs: &Babysit, id: &str) -> Option<String> {
     let bytes = tokio::fs::read(bs.note_path(id)).await.ok()?;
-    Some(String::from_utf8_lossy(&bytes).trim().to_string())
+    Some(note_text(&bytes))
+}
+
+pub(crate) fn note_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_string()
 }
 
 /// Maximum title length in characters (Unicode scalar values).
@@ -485,13 +696,16 @@ pub async fn write_title(bs: &Babysit, id: &str, title: &str) -> Result<String> 
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(error).with_context(|| format!("writing title for {id}"));
     }
+    // A title can change on a finished session, which `babysit events` only
+    // re-checks when the registry is marked.
+    mark_registry_changed(bs).await?;
     Ok(title)
 }
 
 /// Remove a session's title. A missing title is fine.
 pub async fn clear_title(bs: &Babysit, id: &str) -> Result<()> {
     match tokio::fs::remove_file(bs.title_path(id)).await {
-        Ok(()) => Ok(()),
+        Ok(()) => mark_registry_changed(bs).await,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -510,17 +724,23 @@ pub(crate) fn title_from_bytes(bytes: &[u8]) -> Option<String> {
 
 /// Enumerate all session ids by listing `<root>/sessions/`.
 pub async fn list_ids(bs: &Babysit) -> Result<Vec<String>> {
+    let bs = bs.clone();
+    tokio::task::spawn_blocking(move || list_ids_blocking(&bs)).await?
+}
+
+fn list_ids_blocking(bs: &Babysit) -> Result<Vec<String>> {
     let dir = bs.sessions_dir();
-    let mut rd = match tokio::fs::read_dir(&dir).await {
-        Ok(rd) => rd,
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(error).with_context(|| format!("reading registry {}", dir.display()));
         }
     };
     let mut ids = Vec::new();
-    while let Some(entry) = rd.next_entry().await? {
-        if entry.file_type().await?.is_dir()
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
             && let Some(name) = entry.file_name().to_str()
         {
             ids.push(name.to_string());
@@ -704,6 +924,202 @@ mod tests {
         assert_eq!(restored.id, meta.id);
         assert_eq!(restored.cmd, meta.cmd);
         assert!(read_tty(&bs, "missing").await.is_err());
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// `list_sessions` as it was before batched reads: one `tokio::fs` call
+    /// per file.
+    async fn list_by_reading_every_file(bs: &Babysit) -> Vec<SessionInfo> {
+        let mut entries = Vec::new();
+        for id in list_ids(bs).await.unwrap() {
+            let Ok(meta) = read_meta(bs, &id).await else {
+                continue;
+            };
+            let status = read_status(bs, &id).await.unwrap_or(Status {
+                last_change: meta.started_at,
+                ..Status::starting()
+            });
+            let note = read_note(bs, &id).await;
+            let title = read_title(bs, &id).await;
+            entries.push((meta, status, note, title));
+        }
+        entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
+        entries
+            .into_iter()
+            .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batched_list_matches_per_file_reads() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-list-batched-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        // Enough sessions for several reader threads, in every state.
+        for n in 0..600u32 {
+            let id = format!("s{n:03}");
+            let meta = Meta {
+                id: id.clone(),
+                cmd: vec!["cmd".into(), id.clone()],
+                babysit_pid: if n % 7 == 0 {
+                    dead.id()
+                } else {
+                    std::process::id()
+                },
+                started_at: Utc::now(),
+                namespace: (n % 3 == 0).then(|| format!("ns/{}", n % 2)),
+            };
+            write_meta(&bs, &meta).await.unwrap();
+            let state = match n % 4 {
+                0 => State::Exited,
+                1 => State::Killed,
+                2 => State::Running,
+                _ => State::Starting,
+            };
+            match n % 50 {
+                // No status yet.
+                10 => {}
+                // Torn or corrupt status.
+                11 => tokio::fs::write(bs.status_path(&id), b"{").await.unwrap(),
+                _ => {
+                    let status = Status {
+                        state,
+                        exit_code: state.is_terminal().then_some((n % 3) as i32),
+                        ..Status::starting()
+                    };
+                    write_status(&bs, &id, &status).await.unwrap();
+                }
+            }
+            if n % 5 == 0 {
+                write_note(&bs, &id, &format!("note {n}")).await.unwrap();
+            }
+            if n % 6 == 1 {
+                write_title(&bs, &id, &format!("title {n}")).await.unwrap();
+            }
+        }
+        // Unreadable metadata is skipped.
+        tokio::fs::create_dir_all(bs.session_dir("partial"))
+            .await
+            .unwrap();
+        tokio::fs::write(bs.meta_path("partial"), b"{\"id\":")
+            .await
+            .unwrap();
+
+        // Fresh files are not cached yet: their stamps are too recent.
+        let expected = list_by_reading_every_file(&bs).await;
+        assert_eq!(expected.len(), 600);
+        assert_eq!(
+            expected.iter().find(|s| s.id == "s013").unwrap().title,
+            Some("title 13".into())
+        );
+        assert_eq!(bs.list_sessions().await.unwrap(), expected);
+        assert_eq!(ListCache::load(&bs).len(), 0);
+        tokio::time::sleep(crate::cache::RACY_MARGIN + std::time::Duration::from_millis(200)).await;
+        assert_eq!(bs.list_sessions().await.unwrap(), expected);
+        // Finished sessions whose files were all read; the rest (live, or with
+        // a torn status) are read every time.
+        let finished = (0..600u32)
+            .filter(|n| n % 4 < 2 && n % 50 != 10 && n % 50 != 11)
+            .count();
+        assert_eq!(ListCache::load(&bs).len(), finished);
+        // Served from the cache without opening those sessions' files: same
+        // rows, same order, and the filter applies.
+        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All).unwrap();
+        assert_eq!(hits, finished);
+        assert_eq!(bs.list_sessions().await.unwrap(), expected);
+        let filter = NamespaceFilter::Exact("ns/0".into());
+        let filtered: Vec<_> = expected
+            .iter()
+            .filter(|s| s.namespace.as_deref() == Some("ns/0"))
+            .cloned()
+            .collect();
+        assert!(!filtered.is_empty());
+        assert_eq!(bs.list_sessions_in(&filter).await.unwrap(), filtered);
+
+        // A cache never hides a change: a status rewrite, notes by rename, an
+        // in-place note edit by a writer that does not rename, a title set,
+        // cleared or replaced, a removal.
+        let mut status = read_status(&bs, "s000").await.unwrap();
+        status.exit_code = Some(42);
+        write_status(&bs, "s000", &status).await.unwrap();
+        write_note(&bs, "s004", "flagged later").await.unwrap();
+        clear_note(&bs, "s005").await.unwrap();
+        tokio::fs::write(bs.note_path("s015"), b"edited in place")
+            .await
+            .unwrap();
+        write_title(&bs, "s008", "titled later").await.unwrap();
+        clear_title(&bs, "s013").await.unwrap();
+        write_title(&bs, "s025", "renamed").await.unwrap();
+        tokio::fs::remove_dir_all(bs.session_dir("s001"))
+            .await
+            .unwrap();
+        let listed = bs.list_sessions().await.unwrap();
+        assert_eq!(listed, list_by_reading_every_file(&bs).await);
+        let row = |id: &str| listed.iter().find(|s| s.id == id).cloned();
+        assert_eq!(row("s000").unwrap().exit_code, Some(42));
+        assert_eq!(row("s004").unwrap().note.as_deref(), Some("flagged later"));
+        assert_eq!(row("s005").unwrap().note, None);
+        assert_eq!(
+            row("s015").unwrap().note.as_deref(),
+            Some("edited in place")
+        );
+        assert_eq!(row("s008").unwrap().title.as_deref(), Some("titled later"));
+        assert_eq!(row("s013").unwrap().title, None);
+        assert_eq!(row("s025").unwrap().title.as_deref(), Some("renamed"));
+        assert!(row("s001").is_none());
+        // Cached sessions with a recent change (s000, s004, s008, s025) or
+        // removed (s001) left the cache. s005 and s013 were re-cached at once:
+        // their remaining files are old, and a note or title created later
+        // would change their stamps.
+        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All).unwrap();
+        assert_eq!(hits, finished - 5);
+        // The cache serves the new titles once they are cached.
+        tokio::time::sleep(crate::cache::RACY_MARGIN + std::time::Duration::from_millis(200)).await;
+        assert_eq!(bs.list_sessions().await.unwrap(), listed);
+        let (sessions, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All).unwrap();
+        assert_eq!(hits, finished - 1);
+        let title = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.meta.id == id)
+                .and_then(|s| s.title.clone())
+        };
+        assert_eq!(title("s008").as_deref(), Some("titled later"));
+        assert_eq!(title("s013"), None);
+        assert_eq!(title("s025").as_deref(), Some("renamed"));
+
+        // An id reused after prune is read afresh.
+        bs.prune(&NamespaceFilter::Exact("ns/0".into()), None, false, true)
+            .await
+            .unwrap();
+        let reused = Meta {
+            id: "s000".into(),
+            cmd: vec!["reused".into()],
+            babysit_pid: std::process::id(),
+            started_at: Utc::now(),
+            namespace: None,
+        };
+        write_meta(&bs, &reused).await.unwrap();
+        let listed = bs.list_sessions().await.unwrap();
+        assert_eq!(listed, list_by_reading_every_file(&bs).await);
+        let row = listed.iter().find(|s| s.id == "s000").unwrap();
+        assert_eq!(row.cmd, ["reused"]);
+        assert_eq!(row.state, "starting");
+
+        // A corrupt cache is ignored and rebuilt.
+        tokio::fs::write(bs.list_cache_path(), b"not json")
+            .await
+            .unwrap();
+        assert_eq!(
+            bs.list_sessions().await.unwrap(),
+            list_by_reading_every_file(&bs).await
+        );
 
         tokio::fs::remove_dir_all(root).await.unwrap();
     }

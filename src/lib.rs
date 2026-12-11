@@ -12,6 +12,7 @@
 //! uses `~/.babysit`.
 
 pub mod attach;
+mod cache;
 pub mod cli;
 pub mod control;
 mod events;
