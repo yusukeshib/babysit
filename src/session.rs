@@ -151,6 +151,9 @@ pub struct SessionInfo {
     pub cmd: Vec<String>,
     pub state: String,
     pub alive: bool,
+    /// What a client should show: `starting`, `running`, `dead` (the owner
+    /// died without recording an exit), `exited` or `killed`.
+    pub status: String,
     pub exit_code: Option<i32>,
     pub note: Option<String>,
     pub started_at: String,
@@ -159,8 +162,10 @@ pub struct SessionInfo {
 
 impl SessionInfo {
     pub(crate) fn from_parts(meta: Meta, status: Status, note: Option<String>) -> Self {
+        let alive = is_owner_alive(&meta, &status);
         Self {
-            alive: is_owner_alive(&meta, &status),
+            alive,
+            status: status_str(status.state, alive).to_string(),
             state: state_str(status.state).to_string(),
             id: meta.id,
             namespace: meta.namespace,
@@ -170,6 +175,29 @@ impl SessionInfo {
             started_at: meta.started_at.to_rfc3339(),
             last_change: status.last_change.to_rfc3339(),
         }
+    }
+}
+
+impl SessionInfo {
+    /// Records whether the owner is alive, keeping `status` consistent.
+    pub(crate) fn set_alive(&mut self, alive: bool) {
+        self.alive = alive;
+        if matches!(self.state.as_str(), "starting" | "running") {
+            self.status = if alive {
+                self.state.clone()
+            } else {
+                "dead".into()
+            };
+        }
+    }
+}
+
+/// The status a client shows: a live state, `dead` when its owner is gone,
+/// or the terminal state.
+pub fn status_str(s: State, alive: bool) -> &'static str {
+    match s {
+        State::Starting | State::Running if !alive => "dead",
+        s => state_str(s),
     }
 }
 

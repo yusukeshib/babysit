@@ -40,6 +40,7 @@ impl Babysit {
                             "cmd": m.cmd,
                             "state": s.state,
                             "alive": is_owner_alive(m, s),
+                            "status": session::status_str(s.state, is_owner_alive(m, s)),
                             "exit_code": s.exit_code,
                             "started_at": m.started_at,
                             "last_change": s.last_change,

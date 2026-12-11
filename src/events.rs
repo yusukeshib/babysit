@@ -149,7 +149,7 @@ impl Registry {
                     // The worker can die without updating status.json.
                     let alive = old.owner.is_some_and(session::is_pid_alive);
                     if old.info.alive != alive {
-                        old.info.alive = alive;
+                        old.info.set_alive(alive);
                         changed.push((old.last_change, old.info.clone()));
                     }
                     next.insert(id, old);
@@ -258,15 +258,18 @@ mod tests {
         owner.kill()?;
         owner.wait()?;
         assert!(snapshot[0].alive);
+        assert_eq!(snapshot[0].status, "running");
         let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(changed.len(), 1);
         assert!(!changed[0].alive);
+        assert_eq!(changed[0].status, "dead");
 
         status.state = session::State::Exited;
         status.exit_code = Some(0);
         session::write_status(&bs, id, &status).await?;
         let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(changed[0].state, "exited");
+        assert_eq!(changed[0].status, "exited");
         let (registry, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty() && removed.is_empty());
 
