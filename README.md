@@ -157,7 +157,12 @@ dials the peer, so it must run on the client too.
 - **Environment:** remote commands inherit serve's environment, not a login
   shell. `serve install` records the current `PATH` in the service.
 - **Gateway only:** sessions belong to their workers, so restarting or
-  upgrading serve never stops them.
+  upgrading serve never stops them. On Linux this relies on the unit from
+  `babysit serve install` 0.23.2 or newer (`KillMode=process`); with an older
+  unit, systemd kills sessions started through serve along with it. Run
+  `babysit serve install` once to update the unit (it reloads systemd before
+  restarting, so that restart already spares running sessions); serve logs a
+  warning while the unit is outdated.
 - **Self-healing:** when the tailnet node stops answering, serve starts
   itself again as a fresh process (same pid), so nothing from the dead node
   is left running.

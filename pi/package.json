@@ -1,6 +1,6 @@
 {
   "name": "@yusukeshib/pi-babysit",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "private": true,
   "description": "Run any shell command and pi subagents under babysit, with context-safe captured output.",
   "keywords": [
