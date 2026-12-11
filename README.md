@@ -165,7 +165,13 @@ dials the peer, so it must run on the client too.
   warning while the unit is outdated.
 - **Self-healing:** when the tailnet node stops answering, serve starts
   itself again as a fresh process (same pid), so nothing from the dead node
-  is left running.
+  is left running. The same restart follows a panic inside serve (in
+  practice, in the tailnet runtime, which does not recover from one: the
+  node keeps answering but connections to peers time out) and two
+  connection timeouts in a row to peers that control reports online while
+  the node itself is healthy. A panic restarts serve once it has been up
+  for 30 seconds; connection timeouts restart it at most once every two
+  minutes, so a peer that never answers cannot cause a restart loop.
 - **Current limits of tailscale-rs:** all traffic goes through DERP relays.
   After a peer's serve restarts, connections to it can fail for about a
   minute before they recover on their own.
