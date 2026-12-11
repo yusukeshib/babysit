@@ -513,6 +513,9 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
     let mut visual_reconnect = false;
     let mut reconnect_status = None;
     let mut cleanup = TerminalCleanup(false);
+    // stdin reached EOF: stop selecting on it (a closed channel is always
+    // ready and would spin the loops below).
+    let mut stdin_open = true;
 
     'reconnect: loop {
         let mut child = spawn_bridge(host, &id)?;
@@ -528,12 +531,13 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
         child_in.write_all(&hello).await?;
         child_in.write_all(b"\n").await?;
         child_in.flush().await?;
-        let mut reader = BufReader::new(child_out);
+        // Cancel-safe: stdin and timers win the selects below mid-frame.
+        let mut reader = attach::FrameReader::new(BufReader::new(child_out));
 
         let ready = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 tokio::select! {
-                    frame = attach::read_frame(&mut reader) => match frame? {
+                    frame = reader.next() => match frame? {
                         Some((S_READY, payload)) => {
                             return Ok::<(u8, bool), std::io::Error>((1, ready_uses_tty(&payload)));
                         }
@@ -546,10 +550,13 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                         Some(_) => continue,
                         None => return Ok((0, true)),
                     },
-                    chunk = stdin_rx.recv(), if interactive => {
-                        if let Some(bytes) = chunk {
-                            let (_, detach) = filter.push(&bytes);
-                            if detach { return Ok((2, true)); }
+                    chunk = stdin_rx.recv(), if interactive && stdin_open => {
+                        match chunk {
+                            Some(bytes) => {
+                                let (_, detach) = filter.push(&bytes);
+                                if detach { return Ok((2, true)); }
+                            }
+                            None => stdin_open = false,
                         }
                     }
                 }
@@ -693,7 +700,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
         tokio::pin!(escape_timeout);
         loop {
             tokio::select! {
-                frame = attach::read_frame(&mut reader) => match frame {
+                frame = reader.next() => match frame {
                     Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
                         let start = u64::from_be_bytes(payload[..8].try_into().unwrap());
                         let bytes = &payload[8..];
@@ -797,7 +804,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                         continue 'reconnect;
                     }
                 },
-                chunk = stdin_rx.recv() => if let Some(bytes) = chunk {
+                chunk = stdin_rx.recv(), if stdin_open => if let Some(bytes) = chunk {
                     let (forward, detach) = filter.push(&bytes);
                     if !forward.is_empty()
                         && let Err(error) = attach::write_frame(&mut child_in, C_INPUT, &forward).await
@@ -844,6 +851,8 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                             tokio::time::Instant::now() + Duration::from_millis(10),
                         );
                     }
+                } else {
+                    stdin_open = false;
                 },
                 _ = &mut escape_timeout, if filter.has_partial_escape() => {
                     let forward = filter.flush_partial_escape();
@@ -973,7 +982,12 @@ async fn wait_reconnect(
                     let (_, detach) = filter.push(&bytes);
                     if detach { return Ok(true); }
                 }
-                None => return Ok(false),
+                // stdin closed: still wait out the delay.
+                None => {
+                    (&mut sleep).await;
+                    filter.discard_pending();
+                    return Ok(false);
+                }
             }
         }
     }
