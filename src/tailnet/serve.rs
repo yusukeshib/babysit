@@ -6,17 +6,18 @@
 
 use super::exec::{self, Keepalive, TRANSPORT_FAILURE};
 use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
+use super::health::{self, ConnectTimeouts, Degraded};
 use super::{ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tailscale::{AuthState, Device, NodeInfo};
 use tokio::net::{UnixListener, UnixStream};
 
-fn log(message: impl std::fmt::Display) {
+pub(super) fn log(message: impl std::fmt::Display) {
     eprintln!(
         "{} babysit serve: {message}",
         chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%z")
@@ -40,6 +41,13 @@ struct Shared {
     device: std::sync::RwLock<Option<Arc<Device>>>,
     status: Mutex<Status>,
     exe: PathBuf,
+    /// When this process started: every node restart re-executes serve, so
+    /// this is also when the current node started.
+    started: Instant,
+    /// Set when the node must be rebuilt although it still answers the
+    /// health probe (a panic, or connections to peers that keep timing out).
+    degraded: Arc<Degraded>,
+    connect_timeouts: ConnectTimeouts,
 }
 
 impl Shared {
@@ -56,6 +64,13 @@ impl Shared {
 /// good when the control connection fails, and serve then starts a new one.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const RESTART_DELAY: Duration = Duration::from_secs(3);
+/// A degraded node is restarted no sooner than this after serve started, so
+/// a runtime that panicked on every start could not restart serve in a
+/// tight loop.
+const MIN_UPTIME_BEFORE_REBUILD: Duration = Duration::from_secs(30);
+/// Connection timeouts rebuild the node at most once per this window.
+const CONNECT_TIMEOUT_REBUILD_WINDOW: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Run the gateway in the foreground until SIGINT/SIGTERM.
 pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
@@ -90,6 +105,9 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     // Both aws-lc-rs and ring are compiled in (see Cargo.toml), so rustls
     // needs an explicit process-wide choice before control connects.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let started = Instant::now();
+    let degraded = Arc::new(Degraded::new());
+    health::install_panic_hook(degraded.clone());
     let shared = Arc::new(Shared {
         device: std::sync::RwLock::new(None),
         status: Mutex::new(Status {
@@ -101,6 +119,9 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
             listening: false,
         }),
         exe: super::stable_exe(),
+        started,
+        degraded,
+        connect_timeouts: ConnectTimeouts::new(started, CONNECT_TIMEOUT_REBUILD_WINDOW),
     });
 
     let listener = bind_local(&socket)?;
@@ -126,6 +147,9 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
 /// not stop everything a node started (DERP clients, actors), and what is
 /// left behind keeps reconnecting and panicking at full CPU. Re-executing
 /// serve is the only restart that leaves none of it behind.
+///
+/// A node reported degraded (see `health`) is stopped the same way, even
+/// though it may still answer the health probe.
 async fn supervise(
     shared: Arc<Shared>,
     config: tailscale::Config,
@@ -137,20 +161,47 @@ async fn supervise(
         log(format!("warning: {warning}"));
     }
     log(format!("starting node {node}"));
-    match Device::new(&config, auth_key).await {
-        Ok(device) => {
-            let device = Arc::new(device);
-            shared.set_device(Some(device.clone()));
-            let auth = tokio::spawn(track_auth(shared.clone(), device.clone()));
-            let error = serve_node(&shared, &device).await;
-            auth.abort();
-            shared.set_device(None);
-            log(format!("node stopped: {error:#}"));
-        }
-        Err(error) => log(format!("starting the tailnet node: {error}")),
+    let error = health::run_until_degraded(
+        run_node(&shared, &config, auth_key),
+        &shared.degraded,
+        shared.started,
+        MIN_UPTIME_BEFORE_REBUILD,
+    )
+    .await;
+    shared.set_device(None);
+    match shared.degraded.panics() {
+        0 => log(format!("node stopped: {error:#}")),
+        panics => log(format!("node stopped: {error:#} ({panics} panics)")),
     }
     tokio::time::sleep(RESTART_DELAY).await;
     restart_process(&socket);
+}
+
+/// Start the node and serve on it until it dies. Returns why it stopped.
+async fn run_node(
+    shared: &Arc<Shared>,
+    config: &tailscale::Config,
+    auth_key: Option<String>,
+) -> anyhow::Error {
+    let device = match Device::new(config, auth_key).await {
+        Ok(device) => Arc::new(device),
+        Err(error) => return anyhow::Error::new(error).context("starting the tailnet node"),
+    };
+    shared.set_device(Some(device.clone()));
+    let auth = AbortOnDrop(tokio::spawn(track_auth(shared.clone(), device.clone())));
+    let error = serve_node(shared, &device).await;
+    drop(auth);
+    error
+}
+
+/// Aborts the task when dropped, including when the future holding it is
+/// dropped because the node was reported degraded.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Replaces this process with a fresh `babysit serve` (same executable,
@@ -282,7 +333,9 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
 
 /// Ask the actors serve depends on (control for the self node, the peer
 /// tracker for lookups). tailscale-rs does not restart an actor that panics,
-/// so a failed or hung answer means the node must be rebuilt.
+/// so a failed or hung answer means the node must be rebuilt. A panic in an
+/// actor this does not reach is caught by the panic hook instead (see
+/// `health`).
 async fn probe(device: &Device) -> Result<()> {
     let limit = Duration::from_secs(10);
     tokio::time::timeout(limit, device.self_node())
@@ -313,18 +366,23 @@ async fn list_hosts(device: &Device) -> Result<Vec<Host>> {
                 name: name.to_string(),
                 node: peer.hostname.clone(),
                 ipv4: peer.tailnet_address.ipv4.addr().to_string(),
-                // `NodeStatus` is not re-exported; its Display is stable
-                // ("online", "offline, …", "unknown").
-                online: match peer.status.to_string() {
-                    status if status == "online" => Some(true),
-                    status if status.starts_with("offline") => Some(false),
-                    _ => None,
-                },
+                online: online(peer),
             })
         })
         .collect();
     hosts.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(hosts)
+}
+
+/// Whether control reports the node online (`None`: unknown).
+fn online(node: &NodeInfo) -> Option<bool> {
+    // `NodeStatus` is not re-exported; its Display is stable
+    // ("online", "offline, …", "unknown").
+    match node.status.to_string() {
+        status if status == "online" => Some(true),
+        status if status.starts_with("offline") => Some(false),
+        _ => None,
+    }
 }
 
 /// Ask the local serve for the babysit hosts on the tailnet.
@@ -596,13 +654,39 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
             format!("no tailnet node named {peer}; is `babysit serve` running and logged in there?")
         })?;
     let ip = node.tailnet_address.ipv4.addr();
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        device.tcp_connect((ip, PORT).into()),
-    )
-    .await
-    .with_context(|| format!("timed out connecting to {peer} ({ip}:{PORT})"))?
-    .with_context(|| format!("connecting to {peer} ({ip}:{PORT})"))
+    match tokio::time::timeout(CONNECT_TIMEOUT, device.tcp_connect((ip, PORT).into())).await {
+        Ok(Ok(stream)) => {
+            shared.connect_timeouts.connected();
+            Ok(stream)
+        }
+        Ok(Err(error)) => {
+            Err(anyhow::Error::new(error).context(format!("connecting to {peer} ({ip}:{PORT})")))
+        }
+        Err(elapsed) => {
+            connect_timed_out(shared, &device, &node, peer).await;
+            Err(anyhow::Error::new(elapsed)
+                .context(format!("timed out connecting to {peer} ({ip}:{PORT})")))
+        }
+    }
+}
+
+/// A connection to a peer timed out. A node whose runtime is partly dead
+/// (see `health`) still answers the health probe but times out every
+/// connection, so repeated timeouts rebuild it. Timeouts with another
+/// explanation are not counted (see `ConnectTimeouts` for the guards).
+async fn connect_timed_out(shared: &Shared, device: &Device, node: &NodeInfo, peer: &str) {
+    if online(node) == Some(false) {
+        return; // The peer is gone; timing out is expected.
+    }
+    if probe(device).await.is_err() {
+        return; // The health check restarts this node anyway.
+    }
+    if shared.connect_timeouts.timed_out(Instant::now()) {
+        let reason = format!("connections to peers keep timing out (last: {peer})");
+        if shared.degraded.report(reason.clone()) {
+            log(format!("{reason}; restarting the node"));
+        }
+    }
 }
 
 async fn connect_local(bs: &Babysit) -> Result<UnixStream> {
