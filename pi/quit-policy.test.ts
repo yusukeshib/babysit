@@ -76,7 +76,7 @@ import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map(), hooks = new Map();
 extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {} });
-const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, isIdle: () => true, ui: { setWidget() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'quit', getSessionFile: () => undefined } };
+const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, isIdle: () => true, ui: { setStatus() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'quit', getSessionFile: () => undefined } };
 const read = () => JSON.parse(fs.readFileSync(process.env.FAKE_STATE, 'utf8'));
 const metaDir = process.env.PI_BABYSIT_DIR + '/meta';
 const meta = (id) => JSON.parse(fs.readFileSync(metaDir + '/' + id + '.json', 'utf8'));

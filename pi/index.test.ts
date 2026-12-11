@@ -28,7 +28,6 @@ import extension, {
 	clip,
 	createSteeringTracker,
 	interruptOnSteering,
-	createWidgetComponent,
 	clipMultiWaitResult,
 	deliverProcessCompletionMessage,
 	gcBabysitRoots,
@@ -82,9 +81,10 @@ import extension, {
 	usageFromProgress,
 	validateKillResponse,
 	sessionPreview,
-	widgetSessionGroups,
-	widgetSessionHeader,
-	widgetSummaryText,
+	activeSessions,
+	SESSION_STATUS_TITLE_WIDTH,
+	sessionLink,
+	sessionStatusText,
 } from "./index.ts";
 
 const tools = new Map<string, any>();
@@ -129,7 +129,7 @@ const interactiveCtx = {
 	...ctx,
 	hasUI: true,
 	ui: {
-		setWidget() {},
+		setStatus() {},
 		theme: {
 			fg: (_color: string, text: string) => text,
 			bg: (_color: string, text: string) => text,
@@ -256,37 +256,42 @@ test("session previews prefer trimmed descriptions with legacy payload fallbacks
 	expect(sessionPreview(undefined)).toBe("");
 });
 
-test("widget preserves colored descriptions without keyboard or log-viewer APIs", () => {
-	const widget = createWidgetComponent(["RUNNING 1 process"], [{
-		id: "described", header: "described PROCESS RUNNING · host: alpha",
-		description: "\x1b[33mCheck remote build\x1b[0m",
-	}]);
-	expect(widget.render(120)).toEqual([
-		"RUNNING 1 process", "described PROCESS RUNNING · host: alpha \x1b[33mCheck remote build\x1b[0m",
-	]);
-	expect(Object.keys(widget).sort()).toEqual(["dispose", "handleMouse", "invalidate", "render", "update"]);
-	widget.invalidate();
-	expect(widget.render(120)).toHaveLength(2);
+test("status line lists active sessions side by side with kind glyphs", () => {
+	expect(sessionStatusText([
+		{ kind: "process", title: "Run tests" },
+		{ kind: "subagent", title: "Review auth" },
+	])).toBe("⧉ $ Run tests · @ Review auth");
+	// Nothing active clears the status.
+	expect(sessionStatusText([])).toBeUndefined();
+	// Titles are one line, with control characters made visible.
+	expect(sessionStatusText([{ kind: "process", title: "  a\n\tb\x1b[31m  " }])).toBe("⧉ $ a b\\x1B[31m");
+	expect(sessionStatusText([{ kind: "process", title: " " }])).toBe("⧉ $ ?");
 });
 
-test("widget labels make session kind and state explicit without visual clutter", () => {
-	expect(widgetSummaryText(2, 0, 8)).toBe("RUNNING 2 processes IDLE 8 agents");
-	expect(widgetSummaryText(1, 2, 0)).toBe("RUNNING 1 process 2 agents");
-	expect(widgetSessionHeader("watch-ci", "process", "running", "3m01s")).toBe(
-		"  ▶ watch-ci PROCESS RUNNING age 3m01s",
-	);
-	expect(widgetSessionHeader("review", "agent", "running")).toBe(
-		"  ▶ review AGENT RUNNING",
-	);
-	expect(widgetSessionHeader("review", "agent", "idle")).toBe(
-		"  ○ review AGENT IDLE",
-	);
-	expect(widgetSessionHeader("done", "agent", "finished")).toBe(
-		"  ○ done AGENT FINISHED",
-	);
-	expect(widgetSessionHeader("crash", "process", "failed")).toBe(
-		"  ✗ crash PROCESS FAILED",
-	);
+test("status line truncates each title to a fixed width", () => {
+	const long = "Review the authentication changes thoroughly";
+	const text = sessionStatusText([{ kind: "subagent", title: long }, { kind: "process", title: "日本語".repeat(20) }])!;
+	const [first, second] = text.slice("⧉ ".length).split(" · ");
+	expect(first).toBe(`@ ${long.slice(0, SESSION_STATUS_TITLE_WIDTH - 1)}…`);
+	expect(visibleWidth(first)).toBe(SESSION_STATUS_TITLE_WIDTH + 2);
+	expect(visibleWidth(second)).toBeLessThanOrEqual(SESSION_STATUS_TITLE_WIDTH + 2);
+	// A double-width character that would cross the limit is dropped.
+	expect(second).toBe(`$ ${"日本語".repeat(3)}日本…`);
+	// No terminal sequences beyond the optional link.
+	expect(text).not.toContain("\x1b");
+	// A title that fits is not padded or marked.
+	expect(sessionStatusText([{ kind: "process", title: "x".repeat(SESSION_STATUS_TITLE_WIDTH) }]))
+		.toBe(`⧉ $ ${"x".repeat(SESSION_STATUS_TITLE_WIDTH)}`);
+});
+
+test("status items link to their session by percent-encoded babysit:// URL", () => {
+	expect(sessionLink("ts://yusuke-t4", "build-3f9a1c")).toBe("babysit://open?host=ts%3A%2F%2Fyusuke-t4&session=build-3f9a1c");
+	expect(sessionLink("user@server", "a b&c")).toBe("babysit://open?host=user%40server&session=a%20b%26c");
+	expect(sessionLink(LOCAL_HOST, "job")).toBe("babysit://open?host=local&session=job");
+	const link = sessionLink("ts://yusuke-t4", "review-1");
+	const text = sessionStatusText([{ kind: "subagent", title: "Review", link }, { kind: "process", title: "Build" }]);
+	expect(text).toBe(`⧉ @ \x1b]8;;${link}\x1b\\Review\x1b]8;;\x1b\\ · $ Build`);
+	expect(visibleWidth(text!)).toBe("⧉ @ Review · $ Build".length);
 });
 
 test("subagent reuse hint reflects caller-specified idle grace", () => {
@@ -296,7 +301,7 @@ test("subagent reuse hint reflects caller-specified idle grace", () => {
 	}
 });
 
-test("widget sorts only active sessions newest first, including idle workers", () => {
+test("status line orders only active sessions newest first, including idle workers", () => {
 	const sessions = [
 		{ id: "success", state: "exited", exit_code: 0 },
 		{ id: "running", state: "running" },
@@ -305,27 +310,8 @@ test("widget sorts only active sessions newest first, including idle workers", (
 		{ id: "failed", state: "exited", exit_code: 1 },
 		{ id: "killed", state: "killed" },
 	];
-	const { active } = widgetSessionGroups(sessions, (id) => id === "idle" ? 20 : 10);
-	expect(active.map((session) => session.id)).toEqual(["idle", "running"]);
+	expect(activeSessions(sessions, (id) => id === "idle" ? 20 : 10).map((session) => session.id)).toEqual(["idle", "running"]);
 	expect(sessions[0].id).toBe("success");
-});
-
-test("passive widget renders every running row without paging", () => {
-	const rows = Array.from({ length: 51 }, (_, i) => ({ id: `job-${i}`, header: `job-${i} PROCESS RUNNING` }));
-	const widget = createWidgetComponent(["RUNNING 51 processes"], rows);
-	expect(widget.render(80)).toEqual(["RUNNING 51 processes", ...rows.map((row) => row.header)]);
-	expect(createWidgetComponent([], []).render(80)).toEqual([]);
-});
-
-test("passive widget truncates colored Unicode rows at narrow widths", () => {
-	const widget = createWidgetComponent(["\x1b[32mRUNNING\x1b[0m"], [{
-		id: "job", header: "日本語 AGENT IDLE", description: "\x1b[33mReview 界 changes\x1b[0m",
-	}]);
-	for (const width of [0, 1, 2, 7, 22, 80]) {
-		expect(widget.render(width)).toHaveLength(2);
-		expect(widget.render(width).every((line) => visibleWidth(line) <= width)).toBe(true);
-	}
-	expect(widget.render(22).join("")).toContain("…");
 });
 
 test("old agent launch argv is readable without shell quoting", () => {
