@@ -703,7 +703,7 @@ impl Babysit {
         }
         // Even a failed removal may have deleted some of a session's files.
         if !dry_run {
-            session::mark_registry_changed(self).await?;
+            session::mark_registry_removed(self).await?;
         }
         if json {
             println!("{}", serde_json::to_string_pretty(&results)?);
