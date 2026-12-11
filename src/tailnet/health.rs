@@ -137,6 +137,67 @@ pub(super) async fn run_until_degraded(
     }
 }
 
+/// How far a starting node has got, as the startup watchdog sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Startup {
+    /// Authorized and listening on the tailnet.
+    Up,
+    /// Waiting for the user: a login (`babysit tailnet login`) or a new auth
+    /// key. Restarting would not help and would only replace the login URL.
+    WaitingForUser,
+    /// Anything else: connecting to control, or authorized without a
+    /// listener yet.
+    Starting,
+}
+
+impl Startup {
+    /// Classify serve's status (`auth` as in [`super::Status::auth`]).
+    pub(super) fn of(listening: bool, auth: &str) -> Self {
+        match (listening, auth) {
+            (true, _) => Startup::Up,
+            (false, "needs_login" | "key_rejected") => Startup::WaitingForUser,
+            (false, _) => Startup::Starting,
+        }
+    }
+}
+
+/// Safety net for a node that never gets on the tailnet after a start (say,
+/// a control connection that hangs inside the tailnet runtime): once it has
+/// been [`Startup::Starting`] for `deadline` in a row, report it degraded so
+/// serve restarts the same way as for any other broken node.
+///
+/// Time spent waiting for the user does not count, so a node that needs a
+/// login keeps saying so instead of restarting. Returns once the node is up
+/// or has been reported.
+pub(super) async fn watch_startup(
+    status: impl Fn() -> (Startup, String),
+    degraded: &Degraded,
+    deadline: Duration,
+    interval: Duration,
+) {
+    let mut since = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(interval).await;
+        let now = tokio::time::Instant::now();
+        let (startup, auth) = status();
+        match startup {
+            Startup::Up => return,
+            Startup::WaitingForUser => since = now,
+            Startup::Starting if now.duration_since(since) >= deadline => {
+                let reason = format!(
+                    "the node did not get on the tailnet within {}s (auth: {auth})",
+                    deadline.as_secs()
+                );
+                if degraded.report(reason.clone()) {
+                    log(format!("{reason}; restarting the node"));
+                }
+                return;
+            }
+            Startup::Starting => {}
+        }
+    }
+}
+
 /// Connection timeouts in a row before the node is rebuilt.
 const TIMEOUTS_BEFORE_REBUILD: u32 = 2;
 
@@ -288,6 +349,83 @@ mod tests {
         // Another test panicking concurrently could win the report; this
         // one's own panic is the usual case.
         assert!(reason.starts_with("tailnet runtime panicked: "), "{reason}");
+    }
+
+    #[test]
+    fn startup_phases_follow_the_status() {
+        assert_eq!(Startup::of(true, "authorized"), Startup::Up);
+        assert_eq!(Startup::of(false, "needs_login"), Startup::WaitingForUser);
+        assert_eq!(Startup::of(false, "key_rejected"), Startup::WaitingForUser);
+        assert_eq!(Startup::of(false, "connecting"), Startup::Starting);
+        assert_eq!(Startup::of(false, "authorized"), Startup::Starting);
+    }
+
+    /// Runs the watchdog against a status that `phases` changes over (fake)
+    /// time: `(seconds after start, phase)`, each phase holding until the
+    /// next. Returns the reported reason and when, if the watchdog fired.
+    async fn watchdog_with(phases: &[(u64, Startup)]) -> Option<(String, Duration)> {
+        let start = tokio::time::Instant::now();
+        let degraded = Degraded::new();
+        let status = || {
+            let elapsed = start.elapsed();
+            let phase = phases
+                .iter()
+                .rev()
+                .find(|(at, _)| elapsed >= Duration::from_secs(*at))
+                .map_or(Startup::Starting, |(_, phase)| *phase);
+            (phase, "connecting".to_string())
+        };
+        let watch = watch_startup(status, &degraded, 120 * SECOND, 5 * SECOND);
+        if tokio::time::timeout(3600 * SECOND, watch).await.is_err() {
+            panic!("the watchdog neither returned nor fired within an hour");
+        }
+        let fired = start.elapsed();
+        let reason = degraded.reason.borrow().clone();
+        reason.map(|reason| (reason, fired))
+    }
+
+    /// A node that stays off the tailnet (e.g. started while offline and
+    /// never reconnecting) is restarted after the deadline, not before.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_restarts_a_node_that_never_comes_up() {
+        let (reason, fired) = watchdog_with(&[]).await.expect("no restart");
+        assert_eq!(
+            reason,
+            "the node did not get on the tailnet within 120s (auth: connecting)"
+        );
+        assert!(fired >= 120 * SECOND && fired <= 125 * SECOND, "{fired:?}");
+    }
+
+    /// A node that comes up in time (the network came back and the runtime
+    /// reconnected) is left alone.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_leaves_a_node_that_comes_up_alone() {
+        assert_eq!(watchdog_with(&[(90, Startup::Up)]).await, None);
+    }
+
+    /// A node waiting for a login keeps waiting: the watchdog never restarts
+    /// it, however long the login takes.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_does_not_loop_on_a_login() {
+        let result = tokio::time::timeout(
+            3000 * SECOND,
+            watchdog_with(&[(0, Startup::WaitingForUser)]),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the watchdog acted on a node waiting for a login"
+        );
+    }
+
+    /// After the login the node gets the full deadline again.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_restarts_after_a_login() {
+        let (_, fired) = watchdog_with(&[(0, Startup::WaitingForUser), (600, Startup::Starting)])
+            .await
+            .expect("no restart");
+        // The last check that saw the login wait was at 595 s.
+        assert!(fired >= 715 * SECOND && fired <= 725 * SECOND, "{fired:?}");
     }
 
     #[test]

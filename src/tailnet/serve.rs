@@ -6,7 +6,7 @@
 
 use super::exec::{self, Keepalive, TRANSPORT_FAILURE};
 use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
-use super::health::{self, ConnectTimeouts, Degraded};
+use super::health::{self, ConnectTimeouts, Degraded, Startup};
 use super::{ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
 use anyhow::{Context, Result, bail};
@@ -71,6 +71,10 @@ const MIN_UPTIME_BEFORE_REBUILD: Duration = Duration::from_secs(30);
 /// Connection timeouts rebuild the node at most once per this window.
 const CONNECT_TIMEOUT_REBUILD_WINDOW: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A started node that is not on the tailnet after this long (not counting
+/// time spent waiting for a login) is restarted; see `health::watch_startup`.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
+const STARTUP_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Run the gateway in the foreground until SIGINT/SIGTERM.
 pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
@@ -98,6 +102,15 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     let mut config = tailscale::Config::from(key_state);
     config.requested_hostname = Some(node.clone());
     config.client_name = Some(format!("babysit/{}", env!("CARGO_PKG_VERSION")));
+    // Another control server (e.g. Headscale), as tailscale-rs names it.
+    if let Some(url) = std::env::var("TS_CONTROL_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+    {
+        config.control_server_url = url
+            .parse()
+            .with_context(|| format!("invalid TS_CONTROL_URL {url:?}"))?;
+    }
     let auth_key = std::env::var("TS_AUTHKEY")
         .ok()
         .filter(|key| !key.is_empty());
@@ -161,6 +174,25 @@ async fn supervise(
         log(format!("warning: {warning}"));
     }
     log(format!("starting node {node}"));
+    let watchdog = AbortOnDrop(tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            let status = || {
+                let status = shared.status.lock().unwrap();
+                (
+                    Startup::of(status.listening, &status.auth),
+                    status.auth.clone(),
+                )
+            };
+            health::watch_startup(
+                status,
+                &shared.degraded,
+                STARTUP_DEADLINE,
+                STARTUP_CHECK_INTERVAL,
+            )
+            .await;
+        }
+    }));
     let error = health::run_until_degraded(
         run_node(&shared, &config, auth_key),
         &shared.degraded,
@@ -168,6 +200,7 @@ async fn supervise(
         MIN_UPTIME_BEFORE_REBUILD,
     )
     .await;
+    drop(watchdog);
     shared.set_device(None);
     match shared.degraded.panics() {
         0 => log(format!("node stopped: {error:#}")),
@@ -848,6 +881,38 @@ mod tests {
         // The relay dropped its end of the peer connection.
         let mut rest = Vec::new();
         assert_eq!(peer.read_to_end(&mut rest).await.unwrap(), 0);
+    }
+
+    /// Starting the node while control is unreachable (as on a machine
+    /// without network) must not hang, and the node must keep trying until
+    /// control answers again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_started_offline_reaches_control_once_it_is_back() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Nothing listens on this port, so every connection is refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = tailscale::Config {
+            control_server_url: format!("http://127.0.0.1:{port}/").parse().unwrap(),
+            ..Default::default()
+        };
+        let device = tokio::time::timeout(Duration::from_secs(20), Device::new(&config, None))
+            .await
+            .expect("starting the node hung while control was unreachable")
+            .expect("starting the node failed");
+        // Let a few attempts fail, then bring control back.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let control = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(45), control.accept())
+            .await
+            .expect("the node stopped trying to reach control")
+            .unwrap();
+        drop(device);
     }
 
     /// The peer finishes first: everything it sent reaches the helper.
