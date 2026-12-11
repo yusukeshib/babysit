@@ -69,6 +69,7 @@ async fn run() -> Result<()> {
                 None,
                 Vec::new(),
                 env_namespace(),
+                None,
             )
             .await?;
         std::process::exit(code);
@@ -88,6 +89,7 @@ async fn run() -> Result<()> {
             cli::Command::Run {
                 id,
                 namespace,
+                title,
                 detach,
                 detached_id,
                 root,
@@ -122,6 +124,12 @@ async fn run() -> Result<()> {
                 if let Some(namespace) = namespace.or_else(env_namespace) {
                     babysit::session::validate_namespace(&namespace)?;
                     args.extend(["--namespace".into(), namespace]);
+                }
+                // Titles are not inherited, so only an explicit --title is
+                // forwarded (`=` form: a title may start with `-`).
+                if let Some(title) = title {
+                    let title = session::require_title(&title)?;
+                    args.push(format!("--title={title}"));
                 }
                 if no_tty {
                     args.push("--no-tty".into());
@@ -238,6 +246,7 @@ async fn run() -> Result<()> {
         cli::Command::Run {
             id,
             namespace,
+            title,
             detach,
             detached_id,
             no_tty,
@@ -266,6 +275,7 @@ async fn run() -> Result<()> {
                     cwd,
                     env,
                     namespace.or_else(env_namespace),
+                    title,
                 )
                 .await?;
             std::process::exit(code);
@@ -382,6 +392,12 @@ async fn run() -> Result<()> {
         cli::Command::Resize { sel, size, json } => bs.resize(sel.session, size, json).await,
         cli::Command::Flag { sel, message, json } => bs.flag(sel.session, message, json).await,
         cli::Command::Unflag { sel, json } => bs.unflag(sel.session, json).await,
+        cli::Command::Title {
+            sel,
+            text,
+            clear,
+            json,
+        } => bs.title(sel.session, text, clear, json).await,
         cli::Command::Wait { sel, timeout } => {
             let code = bs.wait(sel.session, timeout).await?;
             std::process::exit(code);

@@ -60,6 +60,17 @@ forwards the namespace explicitly.
 least that old. `list --json` and `events` include a `namespace` field (`null`
 when unset).
 
+## Titles
+
+`run --title TEXT` gives a session a human-readable title; `babysit title -s
+ID TEXT` sets or replaces it later (also after the session finished), and
+`babysit title -s ID --clear` removes it. Control characters (including
+newlines and tabs) become spaces, whitespace runs collapse, and titles are cut
+to 200 characters; an empty title is an error. `ls` shows the title in place
+of the command, and `list --json` and `events` include a `title` field (`null`
+when unset). Titles are stored in `~/.babysit/sessions/<id>/title`, are not
+inherited by nested sessions, and remote `run` forwards `--title`.
+
 ## Automation across hosts
 
 `run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.
@@ -228,6 +239,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `wait` | Block until exit, return the exit code |
 | `resize` | Resize the terminal (`COLSxROWS`) |
 | `flag` / `unflag` | Flag a session for attention / clear it |
+| `title` | Set a session's title (`TEXT`) or remove it (`--clear`) |
 | `restart` | Restart the command |
 | `kill` | Terminate the command's process group (graceful signal, then forced escalation) and return only after exit is confirmed |
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`; `--from-now`/`--since` skip the replay) / detach others |

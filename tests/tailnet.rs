@@ -196,6 +196,57 @@ async fn ts_host_runs_status_and_kills_through_the_gateway() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ts_run_forwards_the_title_and_title_command_is_relayed() {
+    let home = short_home("tstitle");
+    fake_serve(&home);
+    let run = cli(
+        &home,
+        &[
+            "--host",
+            "ts://box",
+            "run",
+            "--id",
+            "tstitled",
+            "--detach",
+            "--title",
+            "-ts\ttitle",
+            "--",
+            "true",
+        ],
+    )
+    .await;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let title = |home: PathBuf| async move {
+        let list = cli(&home, &["--host", "ts://box", "list", "--json"]).await;
+        assert!(
+            list.status.success(),
+            "{}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+        rows[0]["title"].clone()
+    };
+    assert_eq!(title(home.clone()).await, "-ts title");
+
+    let set = cli(
+        &home,
+        &["--host", "ts://box", "title", "-s", "tstitled", "renamed"],
+    )
+    .await;
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert_eq!(title(home.clone()).await, "renamed");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn foreground_ts_run_attaches_and_returns_the_exit_code() {
     let home = short_home("tsfg");
     fake_serve(&home);

@@ -156,12 +156,19 @@ pub struct SessionInfo {
     pub status: String,
     pub exit_code: Option<i32>,
     pub note: Option<String>,
+    /// Human-readable title (`run --title`, `babysit title`), if set.
+    pub title: Option<String>,
     pub started_at: String,
     pub last_change: String,
 }
 
 impl SessionInfo {
-    pub(crate) fn from_parts(meta: Meta, status: Status, note: Option<String>) -> Self {
+    pub(crate) fn from_parts(
+        meta: Meta,
+        status: Status,
+        note: Option<String>,
+        title: Option<String>,
+    ) -> Self {
         let alive = is_owner_alive(&meta, &status);
         Self {
             alive,
@@ -172,6 +179,7 @@ impl SessionInfo {
             cmd: meta.cmd,
             exit_code: status.exit_code,
             note,
+            title,
             started_at: meta.started_at.to_rfc3339(),
             last_change: status.last_change.to_rfc3339(),
         }
@@ -221,7 +229,7 @@ impl Babysit {
     /// [`list_sessions`](Self::list_sessions) restricted to `filter`.
     pub async fn list_sessions_in(&self, filter: &NamespaceFilter) -> Result<Vec<SessionInfo>> {
         let ids = list_ids(self).await?;
-        let mut entries: Vec<(Meta, Status, Option<String>)> = Vec::new();
+        let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> = Vec::new();
         for id in &ids {
             let Ok(meta) = read_meta(self, id).await else {
                 continue;
@@ -234,13 +242,14 @@ impl Babysit {
                 ..Status::starting()
             });
             let note = read_note(self, id).await;
-            entries.push((meta, status, note));
+            let title = read_title(self, id).await;
+            entries.push((meta, status, note, title));
         }
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
 
         Ok(entries
             .into_iter()
-            .map(|(m, s, note)| SessionInfo::from_parts(m, s, note))
+            .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
             .collect())
     }
 }
@@ -422,6 +431,83 @@ pub async fn read_note(bs: &Babysit, id: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+/// Maximum title length in characters (Unicode scalar values).
+pub const MAX_TITLE_CHARS: usize = 200;
+
+/// Normalize a session title so it is safe to show on one line: every control
+/// character (including newlines and tabs) becomes a space, runs of whitespace
+/// collapse to one space, the ends are trimmed, and the result is cut to
+/// [`MAX_TITLE_CHARS`] characters (199 plus `…` when cut). Returns `None` when
+/// nothing is left. Idempotent, so every writer and reader can apply it.
+pub fn normalize_title(title: &str) -> Option<String> {
+    let mut out = String::with_capacity(title.len());
+    for word in title
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().count() > MAX_TITLE_CHARS {
+        let mut cut: String = out.chars().take(MAX_TITLE_CHARS - 1).collect();
+        cut.push('\u{2026}');
+        out = cut;
+    }
+    Some(out)
+}
+
+/// Normalize `title`, failing when nothing is left (use [`clear_title`] to
+/// remove a title).
+pub fn require_title(title: &str) -> Result<String> {
+    normalize_title(title).ok_or_else(|| anyhow!("title must not be empty"))
+}
+
+/// Set a session's title (`run --title`, `babysit title`). The title is
+/// normalized with [`normalize_title`] (empty is an error) and written
+/// atomically: a temp file in the session dir, then a rename. The session dir
+/// must already exist. Returns the stored title.
+pub async fn write_title(bs: &Babysit, id: &str, title: &str) -> Result<String> {
+    let title = require_title(title)?;
+    let path = bs.title_path(id);
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let tmp = bs
+        .session_dir(id)
+        .join(format!(".title.{}.{nanos}.tmp", std::process::id()));
+    tokio::fs::write(&tmp, title.as_bytes())
+        .await
+        .with_context(|| format!("writing title for {id}"))?;
+    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error).with_context(|| format!("writing title for {id}"));
+    }
+    Ok(title)
+}
+
+/// Remove a session's title. A missing title is fine.
+pub async fn clear_title(bs: &Babysit, id: &str) -> Result<()> {
+    match tokio::fs::remove_file(bs.title_path(id)).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Read a session's title, if set. A missing (or blank) file means no title.
+pub async fn read_title(bs: &Babysit, id: &str) -> Option<String> {
+    title_from_bytes(&tokio::fs::read(bs.title_path(id)).await.ok()?)
+}
+
+/// Decode a stored title: lossy UTF-8, then [`normalize_title`] so a
+/// hand-edited file still shows on one line.
+pub(crate) fn title_from_bytes(bytes: &[u8]) -> Option<String> {
+    normalize_title(&String::from_utf8_lossy(bytes))
+}
+
 /// Enumerate all session ids by listing `<root>/sessions/`.
 pub async fn list_ids(bs: &Babysit) -> Result<Vec<String>> {
     let dir = bs.sessions_dir();
@@ -508,6 +594,83 @@ mod tests {
         assert!(validate_namespace("a b").is_err());
         assert!(validate_namespace(&"a".repeat(129)).is_err());
         assert!(validate_namespace("pi/0193-ab:x_y.z").is_ok());
+    }
+
+    #[test]
+    fn normalize_title_makes_one_trimmed_line() {
+        assert_eq!(
+            normalize_title("  build\tand\r\ntest\u{7}  now ").as_deref(),
+            Some("build and test now")
+        );
+        assert_eq!(normalize_title("a   b\n\n\nc").as_deref(), Some("a b c"));
+        assert_eq!(normalize_title("\u{1b}[31mred").as_deref(), Some("[31mred"));
+        assert_eq!(
+            normalize_title("日本語 タイトル").as_deref(),
+            Some("日本語 タイトル")
+        );
+        assert_eq!(normalize_title(""), None);
+        assert_eq!(normalize_title(" \n\t\u{0}\r "), None);
+    }
+
+    #[test]
+    fn normalize_title_truncates_by_chars_with_ellipsis() {
+        let exact = "あ".repeat(MAX_TITLE_CHARS);
+        assert_eq!(normalize_title(&exact).as_deref(), Some(exact.as_str()));
+
+        let long = "あ".repeat(MAX_TITLE_CHARS + 1);
+        let cut = normalize_title(&long).unwrap();
+        assert_eq!(cut.chars().count(), MAX_TITLE_CHARS);
+        assert!(cut.ends_with('\u{2026}'));
+        assert_eq!(
+            cut.chars().take(MAX_TITLE_CHARS - 1).collect::<String>(),
+            "あ".repeat(MAX_TITLE_CHARS - 1)
+        );
+        // Idempotent: normalizing again changes nothing.
+        assert_eq!(normalize_title(&cut).as_deref(), Some(cut.as_str()));
+        // Whitespace collapses before the length is measured.
+        let spaced = format!("{}{}", " ".repeat(500), "x");
+        assert_eq!(normalize_title(&spaced).as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn title_file_round_trips_and_clears() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-session-title-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        tokio::fs::create_dir_all(bs.session_dir("t"))
+            .await
+            .unwrap();
+        assert_eq!(read_title(&bs, "t").await, None);
+        assert!(write_title(&bs, "t", " \n ").await.is_err());
+        assert_eq!(
+            write_title(&bs, "t", "first\nline").await.unwrap(),
+            "first line"
+        );
+        assert_eq!(read_title(&bs, "t").await.as_deref(), Some("first line"));
+        write_title(&bs, "t", "second").await.unwrap();
+        assert_eq!(read_title(&bs, "t").await.as_deref(), Some("second"));
+        // Only the title file is left behind (no temp files).
+        let mut names = Vec::new();
+        let mut rd = tokio::fs::read_dir(bs.session_dir("t")).await.unwrap();
+        while let Some(entry) = rd.next_entry().await.unwrap() {
+            names.push(entry.file_name().into_string().unwrap());
+        }
+        assert_eq!(names, ["title"]);
+        // Invalid UTF-8 is read lossily.
+        tokio::fs::write(bs.title_path("t"), b"a\xffb")
+            .await
+            .unwrap();
+        assert_eq!(read_title(&bs, "t").await.as_deref(), Some("a\u{fffd}b"));
+        clear_title(&bs, "t").await.unwrap();
+        clear_title(&bs, "t").await.unwrap();
+        assert_eq!(read_title(&bs, "t").await, None);
+        // The session dir must exist; a title never creates one.
+        assert!(write_title(&bs, "missing", "x").await.is_err());
+        assert!(!bs.session_dir("missing").exists());
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[test]

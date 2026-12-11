@@ -48,10 +48,16 @@ impl Babysit {
             None,
             Vec::new(),
             None,
+            None,
         )
         .await
     }
 
+    /// [`run`](Self::run) with a working directory, extra environment, a
+    /// namespace and a title. `title` is normalized with
+    /// [`session::normalize_title`]; one that is empty after normalization is
+    /// an error. The title is written before the session's metadata, so a
+    /// listed session already shows it.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_with_environment(
         &self,
@@ -68,10 +74,12 @@ impl Babysit {
         cwd: Option<PathBuf>,
         env: Vec<(String, String)>,
         namespace: Option<String>,
+        title: Option<String>,
     ) -> Result<i32> {
         if let Some(namespace) = &namespace {
             session::validate_namespace(namespace)?;
         }
+        let title = title.as_deref().map(session::require_title).transpose()?;
         // Parse the inputs up front so a bad value errors before we spawn.
         // Use parse_timeout (not parse_duration) so `0`/`none`/`off`/`never`
         // mean "no timeout" here too, consistent with wait/expect/wait-idle —
@@ -98,6 +106,7 @@ impl Babysit {
                 view_cmd,
                 env,
                 namespace,
+                title,
             )
             .await?;
             return Ok(0);
@@ -116,6 +125,7 @@ impl Babysit {
             cwd.as_deref(),
             &env,
             namespace.as_deref(),
+            title.as_deref(),
         )?;
         self.await_registration(&session_id, &mut worker).await?;
         if json {
@@ -167,7 +177,12 @@ impl Babysit {
         view_cmd: Option<String>,
         mut env: Vec<(String, String)>,
         namespace: Option<String>,
+        title: Option<String>,
     ) -> Result<()> {
+        // Before meta: once a session is listed, its title is already there.
+        if let Some(title) = &title {
+            session::write_title(self, &id, title).await?;
+        }
         let meta = Meta {
             id: id.clone(),
             cmd: cmd.clone(),
@@ -449,6 +464,7 @@ impl Babysit {
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
         namespace: Option<&str>,
+        title: Option<&str>,
     ) -> Result<std::process::Child> {
         use std::process::{Command, Stdio};
 
@@ -462,6 +478,10 @@ impl Babysit {
             .arg(self.root());
         if let Some(namespace) = namespace {
             command.arg("--namespace").arg(namespace);
+        }
+        if let Some(title) = title {
+            // `=` form: a title may start with `-`.
+            command.arg(format!("--title={title}"));
         }
         if no_tty {
             command.arg("--no-tty");

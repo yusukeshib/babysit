@@ -154,6 +154,13 @@ impl Babysit {
     pub fn note_path(&self, id: &str) -> PathBuf {
         self.session_dir(id).join("note")
     }
+
+    /// `<session_dir>/title` — optional human-readable title, set by
+    /// `run --title` or `title`. Kept out of `meta.json` so it can change
+    /// after start; written atomically (temp file + rename).
+    pub fn title_path(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join("title")
+    }
 }
 
 /// Unix socket paths are limited to 104 bytes including the NUL on macOS (108

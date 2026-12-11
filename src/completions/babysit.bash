@@ -17,7 +17,7 @@ _babysit() {
 	local cur prev words cword
 	_init_completion || return
 
-	local subcommands="run list status log screenshot send key expect wait-idle wait resize flag unflag restart kill attach detach prune upgrade hosts serve tailnet config help"
+	local subcommands="run list status log screenshot send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet config help"
 	local subcmd_index=1
 	if [[ "${words[1]}" == "--host" ]]; then
 		subcmd_index=3
@@ -44,7 +44,7 @@ _babysit() {
 	case "$subcmd" in
 	run)
 		case "$cur" in
-		-*) COMPREPLY=($(compgen -W "--id --namespace --detach --no-tty --timeout --idle-timeout --size --json" -- "$cur")) ;;
+		-*) COMPREPLY=($(compgen -W "--id --namespace --title --detach --no-tty --timeout --idle-timeout --size --json" -- "$cur")) ;;
 		*) COMPREPLY=($(compgen -c -- "$cur")) ;;
 		esac
 		;;
@@ -59,6 +59,9 @@ _babysit() {
 		;;
 	key | resize | flag | unflag)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
+		;;
+	title)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --clear --json" -- "$cur"))
 		;;
 	list | ls)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --watch --all-hosts --interval --namespace --namespace-prefix" -- "$cur"))
@@ -104,7 +107,7 @@ _babysit() {
 		;;
 	help)
 		# help takes a subcommand name as its argument.
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot send key expect wait-idle wait resize flag unflag restart kill attach detach prune upgrade hosts serve tailnet config" -- "$cur"))
+		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet config" -- "$cur"))
 		;;
 	esac
 }
