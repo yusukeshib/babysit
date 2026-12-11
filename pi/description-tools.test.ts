@@ -72,7 +72,7 @@ import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map();
 extension({registerTool:t=>tools.set(t.name,t),on(){},registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
-const ctx={hasUI:true,ui:{setWidget(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=> 'operation-description-test',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake'}};
+const ctx={hasUI:true,ui:{setStatus(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=> 'operation-description-test',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake'}};
 const call=(name,args)=>tools.get('babysit_'+name).execute('test',args,undefined,undefined,ctx);
 ${source}`);
  try {

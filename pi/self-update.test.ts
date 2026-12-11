@@ -41,7 +41,7 @@ else { console.error('error: session not found'); process.exit(1); }
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const hooks = new Map(); const notes = [];
 extension({registerTool(){},on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage(){}});
-const ctx={hasUI:true,mode:'tui',ui:{notify:m=>notes.push(m),setWidget(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/tmp',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
+const ctx={hasUI:true,mode:'tui',ui:{notify:m=>notes.push(m),setStatus(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/tmp',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
 await hooks.get('session_start')({}, ctx);
 await new Promise(r => setTimeout(r, 1500));
 await hooks.get('session_start')({}, ctx);

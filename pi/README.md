@@ -106,7 +106,7 @@ In Pi's main transcript the description is the prominent yellow heading, with
 the tool name and execution kind in muted gray. The full command or task (or
 all other operation arguments, including target IDs and input) is always visible
 in gray beneath it, even when tool results are collapsed. Session lists, the
-widget, and completion notifications show the session's original description.
+status line, and completion notifications show the session's original description.
 Older saved sessions and tool calls without descriptions remain readable,
 falling back to their command, task, or other arguments. Callers must supply a
 description for every new call; blank or missing values are rejected before
@@ -210,7 +210,7 @@ their babysit id and old state root, and they may still be running.
 When a registry answers but does not list a tracked worker (for example a
 record removed on the host), the session is resolved as `dead` with a "not in
 the babysit registry" note: it sends one completion notification, leaves the
-widget, and becomes collectable. A persisted terminal state (`exited`/`killed`,
+status line, and becomes collectable. A persisted terminal state (`exited`/`killed`,
 with its exit code, or `dead`) is final, so a finished session never reappears
 as running/unknown while its registry is unreachable. `babysit_kill` on a `dead`
 session succeeds without a live worker to signal and suppresses its notification.
@@ -235,26 +235,28 @@ work. Explicit `babysit_check`/`wait`/`kill` calls always query the registry.
 | `/babysit` | Arrow-key picker over all sessions. Renders an **inline snapshot** (no tmux): running **process** → current rendered screen + recent output + a copy-paste `babysit attach` take-over hint (detach `Ctrl-\ Ctrl-\`); running **subagent** → read-only progress (RPC stdin stays untouchable); finished → summary. Re-run `/babysit` to refresh |
 | `/babysit gc [days]` | Preview and confirm deletion of old Pi-session roots (default 14 days). Active leases, live sessions in the root's babysit namespace (or any root when the local babysit registry cannot be read), live supervisor/child PIDs in legacy roots, unknown states, the current root, and recent roots are retained; old empty roots are eligible once their lease is gone. Deletion uses a GC lock and atomic rename, then runs `babysit prune --namespace` for the deleted root |
 
-The TUI-only widget below the editor lists all running sessions, newest first,
-including reusable idle agents. Summary counts use `RUNNING` / `IDLE`; rows show
-`PROCESS RUNNING`, `AGENT RUNNING`, or `AGENT IDLE`, total session age, remote host
-and unknown-status indicators when applicable, and a colored one-line description.
-Older sessions fall back to their command or task. Rows truncate to terminal width
-with `…`. In fullscreen mode, click the single `⧉` icon at the right edge of a row
-to copy that session's shell-quoted `babysit log` command (for a subagent, the
-command piped into pi-tail; see [Viewing a subagent transcript](#viewing-a-subagent-transcript)).
-The command names the session's babysit id
-(plus `--host` for SSH hosts), without executing the command or changing
-the input buffer. The icon changes in place: `…` while copying, `✓` on success,
-or `!` on failure. The result stays visible for two seconds before returning to
-`⧉`, including across list refreshes. When the terminal supports hyperlinks, the
-row text links to `babysit://open?host=<host>&session=<id>` (both values
-percent-encoded); an app that handles the `babysit` URL scheme (e.g. nursery)
-opens the session. Rows never expand.
-There is no paging, all/running toggle, keyboard handling, or log fetching. Very narrow widgets omit the icon.
-Finished sessions disappear from the widget. Without mouse support, or for finished
-sessions, use the keyboard picker `/babysit`; its snapshot includes the log command
-for manual copying. The babysit tools also remain available to inspect output.
+One extension status line (key `pi-babysit`; Pi shows it in the footer) lists
+the running sessions of this Pi session side by side, newest first, including
+reusable idle agents:
+
+```text
+⧉ $ Run regression tests · @ Review the authentication…
+```
+
+`$` marks a process and `@` a subagent. Each item is the session's description
+(older sessions fall back to their command or task) on one line, truncated to 24
+columns with `…`; there is no elapsed time, so the line changes only when a session
+starts or ends, and Pi truncates the whole line to the terminal width.
+Each item links to `babysit://open?host=<host>&session=<id>` (the session's
+host and babysit id, both percent-encoded): clicking it opens the session in
+an app that handles the `babysit` URL scheme (for example nursery), on the
+machine running Pi. In the TUI the links are emitted only when the terminal
+supports hyperlinks. The status is cleared when no session is running, and on
+reload or session switch.
+The status line replaces the former session widget and its copy-log button.
+To copy a log command, use the keyboard picker `/babysit`; its snapshot includes
+the log command for manual copying. The babysit tools also remain available to
+inspect output.
 Transcript details from tool results, snapshots, and completion notifications still
 use Pi's tool-output toggle (`Ctrl+O` by default).
 
@@ -287,9 +289,12 @@ targeted pattern over a broad tail, and do not read a potentially large log file
 in full. Subagent crashes return structured errors plus the full log path, never
 a raw RPC JSON tail.
 
-Periodic widget updates are disabled outside TUI mode, so headless RPC workers
-do not fill their logs with status/age UI requests. Background completion
-notifications and actionable warnings/errors remain enabled.
+The status line works the same in RPC mode, where Pi forwards it as a
+`setStatus` extension UI request. It is published only when its text changes,
+never on a timer, so headless RPC workers do not fill their logs with UI
+requests. In RPC mode the items always carry their OSC 8 links; clients that
+render OSC 8 show them, others can strip the escape sequences. Background
+completion notifications and actionable warnings/errors remain enabled.
 
 Subagents run in RPC mode with normal Pi session persistence enabled, using
 Pi's configured session storage (by default `~/.pi/agent/sessions/`). Each worker
@@ -313,8 +318,7 @@ detection reads `agent_end.messages`.
 
 ### Viewing a subagent transcript
 
-The widget's copy icon on a subagent row copies a command that streams the
-subagent's log into [pi-tail](https://github.com/yusukeshib/pi-tail), which
+To follow a subagent's transcript, stream its log into [pi-tail](https://github.com/yusukeshib/pi-tail), which
 renders Pi's standard RPC event stream with Pi's own components. It is the same
 on every host:
 

@@ -4,8 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-test("RPC polling stays UI-silent, spawns no CLI per tick, and delivers process completion once", () => {
-const dir = mkdtempSync(path.join(tmpdir(), "pi-widget-rpc-"));
+test("RPC publishes the status line once per change, spawns no CLI per tick, and delivers process completion once", () => {
+const dir = mkdtempSync(path.join(tmpdir(), "pi-status-rpc-"));
 const root = path.join(dir, "root");
 const meta = path.join(root, "rpc-test", "meta");
 // The scenario's HOME is `dir`, so the default babysit registry is dir/.babysit.
@@ -51,13 +51,16 @@ const completion = new Promise(resolve => { complete = resolve; });
 extension({registerTool(){}, on:(name, handler)=>hooks.set(name, handler), registerCommand(){}, registerMessageRenderer(){}, getActiveTools:()=>[], getThinkingLevel:()=>'low', sendMessage:message=>{messages.push(message);complete();}});
 const ctx = {
  hasUI:true, mode:'rpc', cwd:${JSON.stringify(import.meta.dir)}, isIdle:()=>true,
- ui:{setWidget:(...args)=>uiRequests.push(['setWidget', ...args]), notify:(...args)=>uiRequests.push(['notify', ...args]), theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},
+ ui:{setStatus:(...args)=>uiRequests.push(['setStatus', ...args]), notify:(...args)=>uiRequests.push(['notify', ...args]), theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},
  sessionManager:{getSessionId:()=>'rpc-test',getSessionFile:()=>undefined},
 };
+let shutDown = false;
 try {
  await hooks.get('session_start')({}, ctx);
  await new Promise(resolve => setTimeout(resolve, 1500));
- assert.deepEqual(uiRequests, [], 'running-session polling must not emit UI requests');
+ // RPC always links the item; repeated ticks with the same sessions stay silent.
+ const shown = ['setStatus', 'pi-babysit', '⧉ \\x1b]8;;babysit://open?host=local&session=job\\x1b\\\\$ Background fixture\\x1b]8;;\\x1b\\\\'];
+ assert.deepEqual(uiRequests, [shown], 'running-session polling must publish the status once');
  assert.equal(messages.length, 0, 'a running session must not notify');
  status('exited', 0);
  const exitedAt = Date.now();
@@ -72,13 +75,16 @@ try {
  assert(messages[0].content.includes('fixture output'));
  assert(!messages[0].content.includes('\\x1b'), 'output must be stripped of terminal controls');
  assert(messages[0].content.includes('Background fixture'));
- assert.deepEqual(uiRequests, [], 'terminal-session polling must not emit UI requests');
+ assert.deepEqual(uiRequests, [shown, ['setStatus', 'pi-babysit', undefined]], 'the exit must clear the status once');
  const spawned = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n').filter(Boolean);
  // One resident registry stream and one log read for the completion; nothing per tick.
  assert.deepEqual(spawned, ['--version', 'events --namespace pi/rpc-test', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
+ await hooks.get('session_shutdown')({reason:'reload'}, ctx);
+ shutDown = true;
+ assert.equal(uiRequests.length, 2, 'shutdown with no status shown must not publish');
 } finally {
  supervisor.kill();
- await hooks.get('session_shutdown')({reason:'reload'});
+ if (!shutDown) await hooks.get('session_shutdown')({reason:'reload'}, ctx);
 }
 `);
 	try {

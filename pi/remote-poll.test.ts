@@ -8,7 +8,7 @@ import path from "node:path";
 // CLI where `beta` is unreachable, `alpha` lists one exited worker, and every
 // other host lists nothing. `metas` seeds the session's metadata directory and
 // `assertions` runs after shutdown with `lines`, `connects`, `messages`,
-// `widgetText`, and `readMeta(id)` in scope.
+// `statusText`, and `readMeta(id)` in scope.
 function runPollScenario(metas: Record<string, object>, waitMs: number, assertions: string): void {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-remote-poll-"));
 	const calls = path.join(dir, "calls.log");
@@ -48,11 +48,11 @@ import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const hooks = new Map(); const messages = [];
 extension({registerTool(){},on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
-let widget;
-const ctx={hasUI:true,mode:'tui',ui:{notify(){},setWidget(_name,factory){widget=typeof factory==='function'?factory({requestRender(){}}):undefined;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/tmp',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
+let status;
+const ctx={hasUI:true,mode:'tui',ui:{notify(){},setStatus(_key,text){status=text;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/tmp',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
 await hooks.get('session_start')({}, ctx);
 await new Promise(r => setTimeout(r, ${waitMs}));
-const widgetText = widget ? widget.render(200).join('\\n') : '';
+const statusText = status ?? '';
 await hooks.get('session_shutdown')({ reason: 'reload' });
 const lines = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n');
 const connects = host => lines.filter(l => l === host + ' events --namespace pi/fake').length;
@@ -104,8 +104,8 @@ assert(connects('beta') >= 3 && connects('beta') <= 4, 'beta dialed ' + connects
 assert(!lines.some(l => l.startsWith('local ') && l !== 'local --version'), lines.join('\\n'));
 assert.equal(messages.length, 0, JSON.stringify(messages));
 // The unreachable session stays unknown; the finished one never reappears as running.
-assert(widgetText.includes('lost') && widgetText.includes('status unknown'), widgetText);
-assert(!widgetText.includes('finished-offline'), widgetText);
+assert(statusText.includes('$ lost'), statusText);
+assert(!statusText.includes('finished-offline'), statusText);
 `,
 	);
 }, 40_000);
@@ -139,7 +139,7 @@ assert.equal(connects('delta'), 0);
 assert.equal(connects('epsilon'), 0);
 assert(!lines.some(l => l.startsWith('local events')), lines.join('\\n'));
 assert.equal(connects('gamma'), 1);
-assert(!widgetText.includes('missing') && !widgetText.includes('legacy'), widgetText);
+assert(!statusText.includes('missing') && !statusText.includes('legacy'), statusText);
 `,
 	);
 }, 40_000);

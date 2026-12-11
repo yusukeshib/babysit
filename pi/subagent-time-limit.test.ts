@@ -49,7 +49,7 @@ import assert from 'node:assert/strict';
 const { default: extension } = await import(${JSON.stringify(path.join(import.meta.dir, "index.ts"))});
 const tools = new Map(), hooks = new Map();
 extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), registerMessageRenderer() {}, registerCommand() {}, getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {} });
-const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, ui: { setWidget() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'time-limit', getSessionFile: () => undefined } };
+const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, ui: { setStatus() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'time-limit', getSessionFile: () => undefined } };
 await hooks.get('session_start')?.({}, ctx);
 const call = (name, params) => tools.get(name).execute('t', { description: 'Exercise the subagent time limit', ...params }, undefined, undefined, ctx);
 const started = await call('babysit_run', { profile: 'subagent', name: 'slow', task: 'Work until told otherwise', timeout: '8s', reapAfter: 'none' });

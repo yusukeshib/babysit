@@ -56,8 +56,8 @@ import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map(); const hooks = new Map(); const messages = [];
 extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
-let widget;
-const ctx={hasUI:true,mode:'tui',ui:{notify(){},setWidget(_name,factory){widget=typeof factory==='function'?factory({requestRender(){}}):undefined;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
+let status;
+const ctx={hasUI:true,mode:'tui',ui:{notify(){},setStatus(_key,text){status=text;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
 const call=async(name,args)=>{try {return await tools.get('babysit_'+name).execute('call',{description:'Verify remote '+name,...args},undefined,undefined,ctx);} catch(e){return {isError:true,content:[{text:e.message}],details:{}};}};
 const callLog=()=>fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(l=>JSON.parse(l));
 const metaPath=id=>${JSON.stringify(meta)}+'/'+id+'.json';
@@ -143,7 +143,7 @@ console.error('error: session not found'); process.exit(1);
 		},
 		`
 await new Promise(r => setTimeout(r, 4_000));
-const widgetText = widget ? widget.render(200).join('\\n') : '';
+const statusText = status ?? '';
 assert.equal(readMeta('timed-out').remoteTerminalState, 'dead');
 assert(readMeta('timed-out').remoteTerminalNote.includes('timeout has elapsed'), readMeta('timed-out').remoteTerminalNote);
 assert.equal(readMeta('still-bounded').remoteTerminalState, undefined);
@@ -151,8 +151,8 @@ assert.equal(readMeta('unbounded').remoteTerminalState, undefined);
 const text = JSON.stringify(messages);
 assert(text.includes('timed-out'), text);
 assert(!text.includes('still-bounded') && !text.includes('unbounded'), text);
-assert(!widgetText.includes('timed-out'), widgetText);
-assert(widgetText.includes('still-bounded') && widgetText.includes('unbounded') && widgetText.includes('status unknown'), widgetText);
+assert(!statusText.includes('timed-out'), statusText);
+assert(statusText.includes('$ still-bounded') && statusText.includes('$ unbounded'), statusText);
 `,
 	);
 }, 40_000);

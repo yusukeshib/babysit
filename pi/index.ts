@@ -29,7 +29,7 @@
  *
  * Tools (LLM):  babysit_run, babysit_check, babysit_send, babysit_wait, babysit_kill
  * Commands:     /babysit (arrow-key picker: attach/tail/inspect)
- * Widget:       live counts (processes running · subagents working · idle)
+ * Status:       one footer line naming the active sessions, linked by babysit:// URL
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -43,8 +43,8 @@ import type {
 	Theme,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { copyToClipboard, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Box, getCapabilities, hyperlink, Markdown, Text, truncateToWidth, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { Box, getCapabilities, hyperlink, Markdown, sliceByColumn, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents";
@@ -101,7 +101,7 @@ function requireDescription(value: unknown): void {
 // set on session_start to <base>/<session-id>. The babysit sessions themselves
 // live in each host's default babysit registry under the namespace
 // NAMESPACE = `pi/<basename(ROOT)>`, so each pi session only sees its own
-// sessions in list/widget/kill, and commands it launches inherit the namespace
+// sessions in list/status/kill, and commands it launches inherit the namespace
 // through $BABYSIT_NAMESPACE.
 const ROOT_BASE = process.env.PI_BABYSIT_DIR ?? path.join(os.homedir(), ".pi-babysit");
 let ROOT = ROOT_BASE;
@@ -2993,165 +2993,47 @@ async function spawnSubagent(
 }
 
 // ---------------------------------------------------------------------------
-// widget (passive running-session list)
+// status line (passive one-line list of active sessions)
 // ---------------------------------------------------------------------------
 
-export function widgetSessionGroups(sessions: BsSession[], startedAt: (id: string) => number) {
+/** Key of the extension status pi shows in its footer (TUI) or forwards (RPC). */
+export const SESSION_STATUS_KEY = "pi-babysit";
+/** Maximum terminal columns of one session title in the status line. */
+export const SESSION_STATUS_TITLE_WIDTH = 24;
+
+/** Running sessions (including reusable idle agents), newest first. */
+export function activeSessions(sessions: BsSession[], startedAt: (id: string) => number): BsSession[] {
 	const active = sessions.filter((session) => session.state === "running");
 	const started = new Map(active.map((session) => [session.id, startedAt(session.id)]));
 	active.sort((a, b) => (started.get(b.id) ?? 0) - (started.get(a.id) ?? 0) || b.id.localeCompare(a.id));
-	return { active };
+	return active;
 }
 
-// A subagent whose task is done stays alive as an idle RPC worker (for
-// follow-ups), so "running" in babysit does NOT mean "working" — count
-// processes / busy subagents / idle subagents separately.
-export type WidgetSessionKind = "process" | "agent";
-export type WidgetSessionState = "running" | "idle" | "finished" | "failed";
-
-export function widgetSummaryText(procs: number, busy: number, idle: number): string {
-	const sections: string[] = [];
-	const running: string[] = [];
-	if (procs > 0) running.push(`${procs} process${procs > 1 ? "es" : ""}`);
-	if (busy > 0) running.push(`${busy} agent${busy > 1 ? "s" : ""}`);
-	if (running.length > 0) sections.push(`RUNNING ${running.join(" ")}`);
-	if (idle > 0) sections.push(`IDLE ${idle} agent${idle > 1 ? "s" : ""}`);
-	return sections.join(" ");
-}
-
-export function widgetSessionHeader(
-	id: string,
-	kind: WidgetSessionKind,
-	state: WidgetSessionState,
-	elapsed?: string,
-): string {
-	const icon = state === "running" ? "▶" : state === "failed" ? "✗" : "○";
-	return `  ${icon} ${id} ${kind.toUpperCase()} ${state.toUpperCase()}${elapsed ? ` age ${elapsed}` : ""}`;
-}
-
-function renderWidgetLines(procs: number, busy: number, idle: number, theme: Theme): string[] {
-	if (procs === 0 && busy === 0 && idle === 0) return [];
-	const sections: string[] = [];
-	const running: string[] = [];
-	if (procs > 0) running.push(`${procs} process${procs > 1 ? "es" : ""}`);
-	if (busy > 0) running.push(`${busy} agent${busy > 1 ? "s" : ""}`);
-	if (running.length > 0) {
-		sections.push(`${theme.fg("success", theme.bold("RUNNING"))} ${running.join(" ")}`);
-	}
-	if (idle > 0) {
-		sections.push(`${theme.fg("muted", theme.bold("IDLE"))} ${idle} agent${idle > 1 ? "s" : ""}`);
-	}
-	return [theme.bg("toolPendingBg", ` ${sections.join(" ")} `)];
-}
-
-function renderWidgetSessionHeader(
-	id: string,
-	kind: WidgetSessionKind,
-	state: WidgetSessionState,
-	elapsed: string,
-	theme: Theme,
-): string {
-	const color = state === "running" ? "success" : state === "failed" ? "error" : "muted";
-	const icon = theme.fg(color, state === "running" ? "▶" : state === "failed" ? "✗" : "○");
-	const kindLabel = theme.fg(kind === "process" ? "accent" : "warning", theme.bold(kind.toUpperCase()));
-	const stateLabel = theme.fg(color, theme.bold(state.toUpperCase()));
-	return `  ${icon} ${id} ${kindLabel} ${stateLabel}${elapsed ? theme.fg("dim", ` age ${elapsed}`) : ""}`;
-}
-
-export interface WidgetSessionDisplay {
-	id: string;
-	header: string;
-	description?: string;
+export interface SessionStatusItem {
+	kind: "process" | "subagent";
+	title: string;
+	/** babysit:// URL of the session; omitted when links are not wanted. */
 	link?: string;
 }
 
-const linked = (text: string, url: string | undefined) => (url ? hyperlink(text, url) : text);
-
-/** Running-session list with an optional copy-log icon; never reads logs. */
-export function createWidgetComponent(
-	summaryLines: string[],
-	sessions: WidgetSessionDisplay[],
-	onCopy?: (id: string) => void | Promise<void>,
-	requestRender: () => void = () => {},
-) {
-	let renderedWidth = 0;
-	let disposed = false;
-	const copyTargets = new Map<number, string>();
-	const feedback = new Map<string, { icon: string; timer?: ReturnType<typeof setTimeout> }>();
-	const clearFeedback = (id: string) => {
-		clearTimeout(feedback.get(id)?.timer);
-		feedback.delete(id);
-	};
-	const copy = (id: string) => {
-		if (!onCopy || feedback.get(id)?.icon === "…") return;
-		clearFeedback(id);
-		const state: { icon: string; timer?: ReturnType<typeof setTimeout> } = { icon: "…" };
-		feedback.set(id, state);
-		requestRender();
-		const finish = (icon: string) => {
-			if (disposed || feedback.get(id) !== state) return;
-			state.icon = icon;
-			state.timer = setTimeout(() => {
-				if (feedback.get(id) !== state) return;
-				feedback.delete(id);
-				requestRender();
-			}, 2000);
-			state.timer.unref?.();
-			requestRender();
-		};
-		try {
-			void Promise.resolve(onCopy(id)).then(() => finish("✓"), () => finish("!"));
-		} catch {
-			finish("!");
-		}
-	};
-	return {
-		update(summary: string[], rows: WidgetSessionDisplay[]) {
-			// The poller ticks several times per second; only repaint on change.
-			if (JSON.stringify([summary, rows]) === JSON.stringify([summaryLines, sessions])) return;
-			summaryLines = summary;
-			sessions = rows;
-			copyTargets.clear();
-			const ids = new Set(rows.map((row) => row.id));
-			for (const id of feedback.keys()) if (!ids.has(id)) clearFeedback(id);
-			requestRender();
-		},
-		render(width: number): string[] {
-			renderedWidth = Math.max(0, width);
-			copyTargets.clear();
-			const lines = summaryLines.map((line) => truncateToWidth(line, renderedWidth, "…"));
-			for (const session of sessions) {
-				const text = `${session.header}${session.description ? ` ${session.description}` : ""}`;
-				if (onCopy && renderedWidth >= 3) {
-					const content = truncateToWidth(text, renderedWidth - 2, "…");
-					copyTargets.set(lines.length, session.id);
-					lines.push(`${linked(content, session.link)}${" ".repeat(renderedWidth - 1 - visibleWidth(content))}${feedback.get(session.id)?.icon ?? "⧉"}`);
-				} else {
-					lines.push(linked(truncateToWidth(text, renderedWidth, "…"), session.link));
-				}
-			}
-			return lines;
-		},
-		handleMouse(event: TuiMouseEvent) {
-			if (disposed || !onCopy || event.width !== renderedWidth || event.x !== renderedWidth - 1 ||
-				event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
-			const id = copyTargets.get(event.y);
-			if (!id) return undefined;
-			if (event.type === "press") {
-				copy(id);
-				return { handled: true, render: true };
-			}
-			// Pi synthesizes a click after press/release; do not copy twice.
-			if (event.type === "click" || event.type === "release") return { handled: true, render: false };
-			return undefined;
-		},
-		invalidate() { copyTargets.clear(); },
-		dispose() {
-			disposed = true;
-			copyTargets.clear();
-			for (const id of feedback.keys()) clearFeedback(id);
-		},
-	};
+/**
+ * The status text for the active sessions: `⧉ $ build · @ review`, where `$`
+ * marks a process and `@` a subagent. Each title is one line truncated to
+ * SESSION_STATUS_TITLE_WIDTH columns; an item with a link is an OSC 8
+ * hyperlink. Undefined when nothing is active, which clears the status.
+ */
+export function sessionStatusText(items: SessionStatusItem[]): string | undefined {
+	if (items.length === 0) return undefined;
+	const rendered = items.map((item) => {
+		const title = escapeCommandForDisplay(item.title.replace(/\s+/g, " ").trim()) || "?";
+		// Plain-text truncation: truncateToWidth would add SGR resets to every item.
+		const shown = visibleWidth(title) <= SESSION_STATUS_TITLE_WIDTH
+			? title
+			: `${sliceByColumn(title, 0, SESSION_STATUS_TITLE_WIDTH - 1, true)}…`;
+		const text = `${item.kind === "subagent" ? "@" : "$"} ${shown}`;
+		return item.link ? hyperlink(text, item.link) : text;
+	});
+	return `⧉ ${rendered.join(" · ")}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -3166,18 +3048,8 @@ function sessionCliCommand(id: string, command: "log" | "attach"): string {
 	return commandFor(meta?.host ?? LOCAL_HOST, command, meta ? babysitIdOf(id, meta) : id);
 }
 
-/**
- * Text copied by the widget icon: the log command for every session on every
- * host. A subagent's raw RPC event stream is piped into pi-tail to render it.
- */
-export function widgetCopyCommand(id: string): string {
-	const meta = readMeta(id);
-	if (meta?.kind === "subagent") return `${sessionCliCommand(id, "log")} --raw --follow | pi-tail`;
-	return sessionCliCommand(id, "log");
-}
-
 /** The babysit:// URL that names a session, for apps that handle the scheme. */
-function sessionLink(host: string, babysitId: string): string {
+export function sessionLink(host: string, babysitId: string): string {
 	return `babysit://open?host=${encodeURIComponent(host)}&session=${encodeURIComponent(babysitId)}`;
 }
 
@@ -4259,56 +4131,29 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	let sessionWidget: ReturnType<typeof createWidgetComponent> | undefined;
-	const refreshWidget = async (ctx: ExtensionContext, snapshot?: BsSession[]) => {
-		// RPC hasUI is also true, but every setWidget call becomes a log record.
-		// Keep the age/status ticker local to the TUI, not headless worker logs.
-		if (!ctx.hasUI || ctx.mode !== "tui") return;
+	// The status text last published; publish again only when it changes, so the
+	// poller's ticks never produce UI requests (RPC logs each one as a record).
+	let sessionStatus: string | undefined;
+	const refreshStatus = async (ctx: ExtensionContext, snapshot?: BsSession[]) => {
+		if (!ctx.hasUI) return;
 		const all = snapshot ?? (await listSessions()).sessions;
-		const { active } = widgetSessionGroups(all, (id) => readMeta(id)?.startedAt ?? 0);
-		const subs = active.filter((session) => kindOf(session.id) === "subagent");
-		const procs = active.length - subs.length;
-		const progressById = new Map<string, Progress>();
-		for (const subagent of subs) {
-			try {
-				progressById.set(subagent.id, taskProgressOf(subagent.id).progress);
-			} catch {
-				progressById.set(subagent.id, emptyProgress());
-			}
-		}
-		const idle = subs.filter((session) => progressById.get(session.id)?.done).length;
-
-		const theme = ctx.ui.theme;
-		const summaryLines = renderWidgetLines(procs, subs.length - idle, idle, theme);
-		const displays = active.map((session): WidgetSessionDisplay => {
-			const id = session.id;
-			const meta = readMeta(id);
+		// RPC clients that understand OSC 8 render the links; others can strip them.
+		const links = ctx.mode === "rpc" || getCapabilities().hyperlinks;
+		const items = activeSessions(all, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionStatusItem => {
+			const meta = readMeta(session.id);
 			const isSubagent = meta?.kind === "subagent";
-			const state: WidgetSessionState = isSubagent && progressById.get(id)?.done ? "idle" : "running";
-			const description = meta?.description?.trim() || (isSubagent ? meta?.task : meta?.command);
-			const host = session.host ?? meta?.host;
+			const title = meta?.description?.trim() || (isSubagent ? meta?.task : meta?.command) || session.id;
 			return {
-				id,
-				header: renderWidgetSessionHeader(id, isSubagent ? "agent" : "process", state, elapsedOf(id), theme)
-					+ (host ? ` · host: ${host}` : "")
-					+ (session.transportError ? " · status unknown" : ""),
-				description: description ? theme.fg("warning", theme.bold(escapeCommandForDisplay(description))) : undefined,
+				kind: isSubagent ? "subagent" : "process",
+				title,
 				// The link opens on the machine running pi, in whatever app handles babysit:// URLs.
-				link: meta && getCapabilities().hyperlinks
-					? sessionLink(host ?? LOCAL_HOST, babysitIdOf(id, meta))
-					: undefined,
+				link: links && meta ? sessionLink(session.host ?? meta.host ?? LOCAL_HOST, babysitIdOf(session.id, meta)) : undefined,
 			};
 		});
-		if (!sessionWidget) {
-			ctx.ui.setWidget("pi-babysit", (tui) => {
-				sessionWidget = createWidgetComponent(summaryLines, displays,
-					(id) => copyToClipboard(widgetCopyCommand(id)),
-					() => tui.requestRender());
-				return sessionWidget;
-			}, { placement: "belowEditor" });
-		} else {
-			sessionWidget.update(summaryLines, displays);
-		}
+		const text = sessionStatusText(items);
+		if (text === sessionStatus) return;
+		sessionStatus = text;
+		ctx.ui.setStatus(SESSION_STATUS_KEY, text);
 	};
 
 	type DisplayStatus = "started" | "running" | "idle" | "success" | "failed" | "terminated";
@@ -4520,7 +4365,7 @@ export default function (pi: ExtensionAPI) {
 			await Promise.all([
 				notifyEndedProcesses(ctx, snapshot),
 				notifySettledSubagents(ctx, snapshot),
-				refreshWidget(ctx, snapshot),
+				refreshStatus(ctx, snapshot),
 			]);
 			const pendingTerminal = new Set<string>();
 			for (const session of snapshot) {
@@ -4545,9 +4390,17 @@ export default function (pi: ExtensionAPI) {
 			});
 	}
 
-	pi.on("session_shutdown", async (event) => {
-		sessionWidget?.dispose();
-		sessionWidget = undefined;
+	pi.on("session_shutdown", async (event, ctx?: ExtensionContext) => {
+		// The next extension instance (reload, session switch) starts with no
+		// status; do not leave this one's sessions on a client that keeps statuses.
+		if (sessionStatus !== undefined) {
+			sessionStatus = undefined;
+			try {
+				if (ctx?.hasUI) ctx.ui.setStatus(SESSION_STATUS_KEY, undefined);
+			} catch {
+				// A context already replaced by the next session has nothing to clear.
+			}
+		}
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = undefined;
 		pollCtx = undefined;
@@ -4888,7 +4741,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 				armPolling();
-				await refreshWidget(ctx);
+				await refreshStatus(ctx);
 
 				// One-shot / non-interactive mode has no event loop that can deliver an
 				// exit notification. `foreground: true` provides the same single-tool-call
@@ -4910,7 +4763,7 @@ export default function (pi: ExtensionAPI) {
 							outcome = await waitForProcessWithLifecycle(res.id, _signal, lifecycle, outputSelection);
 						}
 					}
-					if (ctx.hasUI) await refreshWidget(ctx);
+					if (ctx.hasUI) await refreshStatus(ctx);
 					return {
 						content: [{ type: "text", text: `${retried ? "Retried once after external worker death.\n" : ""}${outcome.text}` }],
 						isError: !outcome.ok,
@@ -4948,7 +4801,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (quickStatus && quickStatus.state !== "running") {
 					const outcome = await waitForExit(res.id, null, _signal, undefined, outputSelection);
-					await refreshWidget(ctx);
+					await refreshStatus(ctx);
 					return {
 						content: [{ type: "text", text: `${retried ? "Retried once after external worker death.\n" : ""}${outcome.text}` }],
 						isError: !outcome.ok,
@@ -5055,12 +4908,12 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			armPolling();
-			await refreshWidget(ctx);
+			await refreshStatus(ctx);
 			if (params.foreground || !ctx.hasUI) {
 				const outcome = await waitForTask(res.id, null, _signal);
 				collectSubagentOutcome(outcome);
 				const usage = claimOutcomeUsage(outcome);
-				if (ctx.hasUI) await refreshWidget(ctx);
+				if (ctx.hasUI) await refreshStatus(ctx);
 				return {
 					content: [{ type: "text", text: outcome.text }],
 					isError: !outcome.ok,
@@ -5885,7 +5738,7 @@ export default function (pi: ExtensionAPI) {
 			pauseNotify(params.id);
 			const fail = async (message: string, status?: BsSession | null) => {
 				resumeNotify(params.id);
-				await refreshWidget(ctx);
+				await refreshStatus(ctx);
 				return {
 					content: [{ type: "text" as const, text: message }],
 					isError: true,
@@ -5906,7 +5759,7 @@ export default function (pi: ExtensionAPI) {
 			if (!status) return fail(`Kill could not be verified: session ${params.id} disappeared.`);
 
 			suppressNotify(params.id, "kill");
-			await refreshWidget(ctx);
+			await refreshStatus(ctx);
 			const text = status.state === "dead"
 				? `${params.id} has no live babysit worker (dead${status.host && status.note ? `: ${status.note}` : ""}); nothing left to kill. ` +
 					"It is no longer tracked as running and will not send a completion notification. " +
