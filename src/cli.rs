@@ -31,7 +31,8 @@ MODEL
   all output to a log, and serves a per-session control socket. Your terminal (or
   an agent's `babysit` calls) are just clients of that worker, so you can detach,
   re-attach, and query state from anywhere. State lives in ~/.babysit/sessions/<id>/
-  (group sessions with `run --namespace`).
+  (group sessions with `run --namespace`; label one with `run --title` or
+  `babysit title -s ID TEXT`).
 
 SELECTING A SESSION
   `run --json` prints the session id as JSON. Other commands take `-s <id>`;
@@ -134,6 +135,12 @@ pub enum Command {
         /// $BABYSIT_NAMESPACE, so sessions they start join the same namespace.
         #[arg(long, value_name = "NS")]
         namespace: Option<String>,
+        /// Human-readable title for the session, shown by `ls` instead of the
+        /// command (change it later with `babysit title`). Control characters
+        /// become spaces, whitespace runs collapse, and it is cut to 200
+        /// characters; must not be empty. Not inherited by nested sessions.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
         /// Run detached: start the command in the background and return
         /// immediately. babysit keeps supervising it; query later with
         /// `babysit log`/`status`.
@@ -433,6 +440,26 @@ pub enum Command {
     Unflag {
         #[command(flatten)]
         sel: SessionSel,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or clear a session's human-readable title (shown by `ls` instead
+    /// of the command, and as `title` in `list --json` and `events`)
+    Title {
+        #[command(flatten)]
+        sel: SessionSel,
+        /// New title. Control characters become spaces, whitespace runs
+        /// collapse, and it is cut to 200 characters; must not be empty
+        #[arg(
+            value_name = "TEXT",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        text: Option<String>,
+        /// Remove the title instead of setting one
+        #[arg(long)]
+        clear: bool,
         /// Emit a JSON result instead of a human message
         #[arg(long)]
         json: bool,

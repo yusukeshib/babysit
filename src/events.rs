@@ -76,7 +76,7 @@ struct Registry {
 }
 
 struct CachedSession {
-    files: [Option<FileStamp>; 3],
+    files: [Option<FileStamp>; 4],
     info: SessionInfo,
     last_change: DateTime<Utc>,
     owner: Option<u32>,
@@ -135,7 +135,12 @@ impl Registry {
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
-            let paths = [bs.meta_path(&id), bs.status_path(&id), bs.note_path(&id)];
+            let paths = [
+                bs.meta_path(&id),
+                bs.status_path(&id),
+                bs.note_path(&id),
+                bs.title_path(&id),
+            ];
             let files = paths.each_ref().map(|path| stamp(path));
             if let Some(old) = self.excluded.remove(&id)
                 && files[0].as_ref() == Some(&old)
@@ -179,16 +184,19 @@ impl Registry {
                     let note = fs::read(&paths[2])
                         .ok()
                         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string());
+                    let title_bytes = fs::read(&paths[3]).ok();
                     // Retry failed reads of files that exist (e.g. a concurrent write).
                     let cacheable = (status.is_some() || files[1].is_none())
-                        && (note.is_some() || files[2].is_none());
+                        && (note.is_some() || files[2].is_none())
+                        && (title_bytes.is_some() || files[3].is_none());
+                    let title = title_bytes.and_then(|bytes| session::title_from_bytes(&bytes));
                     let status = status.unwrap_or(Status {
                         last_change: meta.started_at,
                         ..Status::starting()
                     });
                     let owner = (!status.state.is_terminal()).then_some(meta.babysit_pid);
                     let last_change = status.last_change;
-                    let info = SessionInfo::from_parts(meta, status, note);
+                    let info = SessionInfo::from_parts(meta, status, note, title);
                     if previous.as_ref().is_none_or(|old| old.info != info) {
                         changed.push((last_change, info.clone()));
                     }
@@ -282,6 +290,19 @@ mod tests {
             }
             let (next, changed, _) = registry.scan(&bs).await?;
             assert_eq!(changed[0].note.as_deref(), note);
+            registry = next;
+        }
+
+        assert_eq!(snapshot[0].title, None);
+        for title in [Some("first title"), Some("second title"), None] {
+            if let Some(title) = title {
+                session::write_title(&bs, id, title).await?;
+            } else {
+                session::clear_title(&bs, id).await?;
+            }
+            let (next, changed, _) = registry.scan(&bs).await?;
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0].title.as_deref(), title);
             registry = next;
         }
 

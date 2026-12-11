@@ -62,6 +62,8 @@ __babysit_sessions() {
                     | tr '\n' ' ')
                 cmd="${cmd%% }"
             fi
+            # A title (run --title, babysit title) replaces the command, as in ls.
+            [[ -s "$sess/title" ]] && cmd="$(<"$sess/title")"
             # A flagged session (babysit flag) is prefixed with ⚑.
             flag=""
             [[ -e "$sess/note" ]] && flag="⚑ "
@@ -106,6 +108,7 @@ _babysit() {
                 'resize:Resize the wrapped command terminal (COLSxROWS)'
                 'flag:Flag a session for human attention'
                 'unflag:Clear a session attention flag'
+                'title:Set or clear a session title'
                 'attach:Attach your terminal to a session (detach: Ctrl-\ Ctrl-\)'
                 'detach:Detach any terminal attached to a session'
                 'prune:Delete finished or dead sessions'
@@ -130,6 +133,7 @@ _babysit() {
                     _arguments \
                         '--id=[Session id to assign]:id:' \
                         '--namespace=[Group the session under this namespace]:namespace:' \
+                        '--title=[Human-readable session title]:title:' \
                         '--detach[Run detached in the background]' \
                         '--no-tty[Use pipes instead of a PTY (clean line output)]' \
                         '--timeout=[Auto-terminate after e.g. 30s, 10m, 2h]:duration:' \
@@ -181,6 +185,13 @@ _babysit() {
                         '--namespace=[Kill every live session in this namespace]:namespace:' \
                         '--namespace-prefix=[Kill every live session under this prefix]:prefix:' \
                         '--json[Emit a JSON result]'
+                    ;;
+                title)
+                    _arguments \
+                        '--session[Session id]:session:__babysit_sessions' \
+                        '(1)--clear[Remove the title]' \
+                        '--json[Emit a JSON result]' \
+                        '(--clear)1:title:'
                     ;;
                 restart|r|detach|key|resize|flag|unflag)
                     _arguments \
@@ -254,7 +265,7 @@ _babysit() {
                         # shellcheck disable=SC2034  # used by _describe below
                         helpcmds=(
                             run list status log screenshot send key expect
-                            wait-idle wait resize flag unflag restart kill
+                            wait-idle wait resize flag unflag title restart kill
                             attach detach prune upgrade hosts serve tailnet config
                         )
                         _describe 'subcommand' helpcmds

@@ -33,20 +33,28 @@ impl Babysit {
             if json {
                 let arr: Vec<serde_json::Value> = entries
                     .iter()
-                    .map(|(m, s, note)| {
-                        serde_json::json!({
-                            "id": m.id,
-                            "namespace": m.namespace,
-                            "cmd": m.cmd,
-                            "state": s.state,
-                            "alive": is_owner_alive(m, s),
-                            "status": session::status_str(s.state, is_owner_alive(m, s)),
-                            "exit_code": s.exit_code,
-                            "started_at": m.started_at,
-                            "last_change": s.last_change,
-                            "note": note,
-                        })
-                    })
+                    .map(
+                        |ListEntry {
+                             meta: m,
+                             status: s,
+                             note,
+                             title,
+                         }| {
+                            serde_json::json!({
+                                "id": m.id,
+                                "namespace": m.namespace,
+                                "cmd": m.cmd,
+                                "state": s.state,
+                                "alive": is_owner_alive(m, s),
+                                "status": session::status_str(s.state, is_owner_alive(m, s)),
+                                "exit_code": s.exit_code,
+                                "started_at": m.started_at,
+                                "last_change": s.last_change,
+                                "note": note,
+                                "title": title,
+                            })
+                        },
+                    )
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&arr)?);
             } else {
@@ -74,8 +82,8 @@ impl Babysit {
                     // Read each session's latest output line (cheap: tail of
                     // the log only) so the watch view shows current activity.
                     let mut last_lines = Vec::with_capacity(entries.len());
-                    for (m, _, _) in &entries {
-                        last_lines.push(read_last_output_line(self, &m.id).await);
+                    for entry in &entries {
+                        last_lines.push(read_last_output_line(self, &entry.meta.id).await);
                     }
                     let cols = match crossterm::terminal::size() {
                         Ok((c, _)) if c > 0 => c as usize,
@@ -299,8 +307,11 @@ impl Babysit {
         let entries = gather_list_entries(self, filter).await?;
         let mut results = Vec::new();
         let mut failed = 0usize;
-        for (meta, _, _) in entries.iter().filter(|(m, s, _)| is_owner_alive(m, s)) {
-            let id = &meta.id;
+        for entry in entries
+            .iter()
+            .filter(|e| is_owner_alive(&e.meta, &e.status))
+        {
+            let id = &entry.meta.id;
             match operate(self, id, &Request::Kill, "kill").await {
                 Ok(data) => {
                     if !json {
@@ -414,6 +425,36 @@ impl Babysit {
         emit_result(json, serde_json::json!({ "unflagged": true }), || {
             format!("unflagged session {id}")
         })
+    }
+
+    /// Set (`text`) or remove (`clear`) a session's human-readable title.
+    /// Works whether or not the worker is alive. An empty title after
+    /// normalization is an error; use `clear` to remove one.
+    pub async fn title(
+        &self,
+        session: Option<String>,
+        text: Option<String>,
+        clear: bool,
+        json: bool,
+    ) -> Result<()> {
+        let id = session::resolve(self, session).await?;
+        match (text, clear) {
+            (Some(text), false) => {
+                let title = session::write_title(self, &id, &text).await?;
+                emit_result(
+                    json,
+                    serde_json::json!({ "id": id, "title": title }),
+                    || format!("titled session {id}: {title}"),
+                )
+            }
+            (None, true) => {
+                session::clear_title(self, &id).await?;
+                emit_result(json, serde_json::json!({ "id": id, "title": null }), || {
+                    format!("cleared title of session {id}")
+                })
+            }
+            _ => Err(anyhow!("pass either a title or --clear")),
+        }
     }
 
     /// Block until `pattern` (a regex) appears in the output, or `timeout`
@@ -720,10 +761,15 @@ fn truncate_cols(s: &str, max: usize) -> String {
     out
 }
 
-async fn gather_list_entries(
-    bs: &Babysit,
-    filter: &NamespaceFilter,
-) -> Result<Vec<(Meta, Status, Option<String>)>> {
+/// One session as read from disk for `list` and namespace operations.
+struct ListEntry {
+    meta: Meta,
+    status: Status,
+    note: Option<String>,
+    title: Option<String>,
+}
+
+async fn gather_list_entries(bs: &Babysit, filter: &NamespaceFilter) -> Result<Vec<ListEntry>> {
     let ids = session::list_ids(bs).await?;
     let mut entries = Vec::new();
     for id in &ids {
@@ -738,10 +784,16 @@ async fn gather_list_entries(
             .await
             .unwrap_or(Status::starting());
         let note = session::read_note(bs, id).await;
-        entries.push((meta, status, note));
+        let title = session::read_title(bs, id).await;
+        entries.push(ListEntry {
+            meta,
+            status,
+            note,
+            title,
+        });
     }
     // Most-recently-active first.
-    entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.status.last_change));
     Ok(entries)
 }
 
@@ -750,7 +802,7 @@ async fn gather_list_entries(
 /// step with `entries`; each present line is printed dimmed under its row,
 /// truncated to `width` columns (0 = no limit).
 fn render_list_text(
-    entries: &[(Meta, Status, Option<String>)],
+    entries: &[ListEntry],
     color: bool,
     last_lines: &[Option<String>],
     width: usize,
@@ -765,23 +817,31 @@ fn render_list_text(
     // its widest value; fixed widths break alignment when an id is long.
     let rows: Vec<(String, String, String, String)> = entries
         .iter()
-        .map(|(m, s, note)| {
-            let age = format_age(m.started_at, Utc::now());
-            let cmd = m.cmd.join(" ");
-            // A flagged session is prefixed with ⚑ and its note appended, so
-            // a human scanning `babysit ls` sees what needs attention.
-            let suffix = match note {
-                Some(n) if !n.is_empty() => format!("  ⚑ {n}"),
-                Some(_) => "  ⚑".to_string(),
-                None => String::new(),
-            };
-            (
-                m.id.clone(),
-                state_label_for(Some(m), s),
-                age,
-                format!("{cmd}{suffix}"),
-            )
-        })
+        .map(
+            |ListEntry {
+                 meta: m,
+                 status: s,
+                 note,
+                 title,
+             }| {
+                let age = format_age(m.started_at, Utc::now());
+                // A title, when set, replaces the command in the table.
+                let cmd = title.clone().unwrap_or_else(|| m.cmd.join(" "));
+                // A flagged session is prefixed with ⚑ and its note appended, so
+                // a human scanning `babysit ls` sees what needs attention.
+                let suffix = match note {
+                    Some(n) if !n.is_empty() => format!("  ⚑ {n}"),
+                    Some(_) => "  ⚑".to_string(),
+                    None => String::new(),
+                };
+                (
+                    m.id.clone(),
+                    state_label_for(Some(m), s),
+                    age,
+                    format!("{cmd}{suffix}"),
+                )
+            },
+        )
         .collect();
 
     let id_w = rows

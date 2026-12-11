@@ -181,6 +181,100 @@ fn direct_ssh_destination_runs_remote_commands() {
 }
 
 #[test]
+fn remote_run_forwards_the_title_and_title_command_is_proxied() {
+    let root = temp_root("title");
+    let ssh = fake_ssh(&root, false);
+    let list = || {
+        let output = cli(&root, &ssh, &["--host", "user@fake", "list", "--json"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()[0].clone()
+    };
+
+    // Quotes, a leading `-` and a newline all survive the SSH shell quoting.
+    let started = cli(
+        &root,
+        &ssh,
+        &[
+            "--host",
+            "user@fake",
+            "run",
+            "-d",
+            "--json",
+            "--id",
+            "rt",
+            "--title",
+            "-it's \"quoted\"\nnext",
+            "--",
+            "true",
+        ],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert_eq!(list()["title"], "-it's \"quoted\" next");
+
+    let set = cli(
+        &root,
+        &ssh,
+        &[
+            "--host",
+            "user@fake",
+            "title",
+            "-s",
+            "rt",
+            "remote title",
+            "--json",
+        ],
+    );
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&set.stdout).unwrap(),
+        serde_json::json!({"id": "rt", "title": "remote title"})
+    );
+    assert_eq!(list()["title"], "remote title");
+
+    let cleared = cli(
+        &root,
+        &ssh,
+        &["--host", "user@fake", "title", "-s", "rt", "--clear"],
+    );
+    assert!(cleared.status.success());
+    assert!(list()["title"].is_null());
+
+    // An empty title fails locally, before the remote is contacted.
+    let empty = cli(
+        &root,
+        &ssh,
+        &[
+            "--host",
+            "user@fake",
+            "run",
+            "-d",
+            "--id",
+            "rt2",
+            "--title",
+            " ",
+            "--",
+            "true",
+        ],
+    );
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("title must not be empty"));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn incompatible_remote_is_rejected_before_foreground_run_creation() {
     let root = temp_root("incompatible");
     let ssh = fake_ssh_incompatible(&root);
