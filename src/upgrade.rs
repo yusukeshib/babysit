@@ -1,8 +1,10 @@
+use crate::Babysit;
+use crate::pi::{Refresh, refresh_after_upgrade};
 use anyhow::{Result, bail};
 use std::fs;
 use std::io::Write;
 
-pub fn run() -> Result<i32> {
+pub fn run(bs: &Babysit) -> Result<i32> {
     let current_version = env!("CARGO_PKG_VERSION");
     println!("Current version: {}", current_version);
 
@@ -53,6 +55,9 @@ pub fn run() -> Result<i32> {
     let tmp_path = download(&download_url)?;
     let _guard = TempGuard(tmp_path.clone());
 
+    // Resolve before replacing: on Linux the old path reads as `(deleted)`
+    // afterwards.
+    let exe = std::env::current_exe()?;
     println!("Installing update...");
     self_update::self_replace::self_replace(&tmp_path).map_err(|e| {
         let msg = e.to_string();
@@ -66,6 +71,16 @@ pub fn run() -> Result<i32> {
     })?;
 
     println!("Upgraded from {} to {}.", current_version, latest_version);
+    // The extension must match the new binary; let the new binary write it.
+    match refresh_after_upgrade(bs, &exe) {
+        Refresh::NotInstalled => {}
+        Refresh::Updated => println!(
+            "Updated the pi extension to {latest_version}; run /reload in running pi sessions."
+        ),
+        Refresh::Failed(err) => eprintln!(
+            "warning: could not update the pi extension ({err}); run `babysit pi install --files-only`"
+        ),
+    }
     Ok(0)
 }
 

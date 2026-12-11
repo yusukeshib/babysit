@@ -25,6 +25,30 @@ jobs:
       - run: cargo clippy --no-default-features -- -D warnings
       - run: cargo test
 
+  # The pi extension in pi/ (shipped inside the binary by `babysit pi install`).
+  pi-extension:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Several tests drive a real babysit: test against this checkout's.
+      - name: Build babysit
+        working-directory: .
+        run: |
+          cargo build
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Installs the peer dependencies (pi's packages) the tests import.
+      - run: npm ci
+      - run: bun test
+
   # The release targets that are easiest to break (musl, cross aarch64), so a
   # dependency change fails here instead of during a release.
   build-linux:

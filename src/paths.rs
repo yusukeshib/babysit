@@ -96,6 +96,11 @@ impl Babysit {
         &self.root
     }
 
+    /// `<root>/pi` — the pi extension written by `babysit pi install`.
+    pub fn pi_dir(&self) -> PathBuf {
+        self.root.join("pi")
+    }
+
     /// `<root>/sessions`.
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")

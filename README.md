@@ -170,6 +170,35 @@ and probes each one; `babysit list --all-hosts` runs `list` locally and on all
 of them (`--json` rows gain a `host` field). `babysit serve status` and
 `babysit tailnet status` show the service and the node's state.
 
+## pi extension
+
+The [pi](https://github.com/earendil-works/pi) extension pi-babysit (in
+[`pi/`](pi/README.md)) ships inside the binary and always has the binary's
+version.
+
+```sh
+babysit pi install
+```
+
+writes it to `~/.babysit/pi/` (each file atomically; files no longer shipped
+are removed) and registers that directory with pi (`pi install ~/.babysit/pi`)
+unless pi already lists it. Without `pi` on `PATH` it writes the files and
+prints the `pi install` command to run. `babysit pi path` prints the
+directory, and `babysit pi uninstall` unregisters and deletes it.
+
+Self-update: at session start the extension compares its version with the
+local `babysit --version`. When they differ it runs
+`babysit pi install --files-only` (rewrite the files without touching pi's
+settings) once and asks you to run `/reload`. `babysit upgrade` does the same
+right after replacing the binary when `~/.babysit/pi` exists, so running pi
+sessions only need `/reload`. A failed refresh is reported as a warning and does
+not fail the upgrade.
+
+Migrating from npm: pi-babysit is no longer published to npm. Run
+`babysit pi install`; it removes the `npm:@yusukeshib/pi-babysit` entry from
+pi's settings before registering the local directory, so the two copies never
+load together.
+
 ## Library use (embedding)
 
 babysit is also a library. Everything is reached through a `Babysit` context — an
@@ -244,7 +273,8 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `kill` | Terminate the command's process group (graceful signal, then forced escalation) and return only after exit is confirmed |
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`; `--from-now`/`--since` skip the replay) / detach others |
 | `prune` | Delete finished or dead sessions |
-| `upgrade` | Self-update |
+| `upgrade` | Self-update (also refreshes an installed pi extension) |
+| `pi` | Install the pi extension: `pi install [--files-only]\|uninstall\|path` |
 | `hosts` | Babysit hosts on the tailnet and whether they answer (`--json`) |
 | `serve` | Tailnet gateway for `--host ts://…`; `serve install\|uninstall\|status` |
 | `tailnet` | `tailnet status` / `tailnet login` for the local serve |
