@@ -1373,13 +1373,64 @@ async function sendRpc(
 	}
 }
 
+/**
+ * RPC id of the status requests pi-babysit sends its subagents on its own
+ * (see requestSubagentStatus). Their responses exist only for log readers such
+ * as nursery: pi-babysit's own response matching skips them, and progress
+ * parsing ignores them.
+ */
+export const SUBAGENT_STATUS_REQUEST_ID = "pi-babysit-status";
+/** Commands of one status request: pi's footer stats, then model and thinking level. */
+export const SUBAGENT_STATUS_COMMANDS = ["get_session_stats", "get_state"] as const;
+
+const subagentStatusRequests = new Map<string, { again: boolean }>();
+
+/**
+ * Ask a subagent for `get_session_stats` and `get_state`, so its output log
+ * always holds a recent answer. nursery shows a subagent read-only from that
+ * log (its stdin belongs to pi-babysit) and builds pi's footer status line from
+ * these responses. Called once after start, after each assistant message and
+ * when a run ends, never on a timer. Requests go through the same
+ * `babysit send` path as every other RPC command, one whole line each, so they
+ * never interleave with other input. A trigger while a request is in flight
+ * folds into one more request after it, so a burst of events costs one pair.
+ */
+export function requestSubagentStatus(
+	id: string,
+	send: (id: string, cmd: Record<string, unknown>) => Promise<{ offset: number } | { error: string }> = sendRpc,
+): Promise<void> {
+	const inFlight = subagentStatusRequests.get(id);
+	if (inFlight) {
+		inFlight.again = true;
+		return Promise.resolve();
+	}
+	const request = { again: false };
+	subagentStatusRequests.set(id, request);
+	return (async () => {
+		try {
+			do {
+				request.again = false;
+				for (const type of SUBAGENT_STATUS_COMMANDS) {
+					// A finished or unreachable subagent needs no status.
+					if ("error" in (await send(id, { id: SUBAGENT_STATUS_REQUEST_ID, type }))) return;
+				}
+			} while (request.again);
+		} catch {
+			/* best effort: the next trigger asks again */
+		} finally {
+			subagentStatusRequests.delete(id);
+		}
+	})();
+}
+
 export function parseRpcResponseBytes(
 	bytes: Buffer,
 	since: number,
 	command: string,
 ):
 	| { ok: true; data?: Record<string, unknown>; offset: number }
-	| { ok: false; error: string } {
+	| { ok: false; error: string; ignoredThrough?: number } {
+	let ignoredThrough: number | undefined;
 	let start = 0;
 	while (start < bytes.length) {
 		const newline = bytes.indexOf(0x0a, start);
@@ -1392,7 +1443,10 @@ export function parseRpcResponseBytes(
 		if (line.startsWith("{")) {
 			try {
 				const event = JSON.parse(line);
-				if (event.type === "response" && event.command === command) {
+				if (event.type === "response" && event.command === command && event.id === SUBAGENT_STATUS_REQUEST_ID) {
+					// The answer to a status request, not to the command being awaited.
+					ignoredThrough = since + end;
+				} else if (event.type === "response" && event.command === command) {
 					if (event.success === false) {
 						return { ok: false, error: clip(String(event.error ?? `${command} failed`)) };
 					}
@@ -1408,7 +1462,11 @@ export function parseRpcResponseBytes(
 		}
 		start = end;
 	}
-	return { ok: false, error: `no ${command} response found in log` };
+	return {
+		ok: false,
+		error: `no ${command} response found in log`,
+		...(ignoredThrough === undefined ? {} : { ignoredThrough }),
+	};
 }
 
 // Wait for `{"type":"response","command":<command>}` after `since`, then parse
@@ -1459,15 +1517,39 @@ async function rpcResponse(
 	| { ok: true; data?: Record<string, unknown>; offset: number }
 	| { ok: false; error: string }
 > {
+	const timeoutMs = parseDurMs(timeout);
+	const deadline = timeoutMs === null ? undefined : Date.now() + timeoutMs;
+	// The pattern also matches the answer to a status request for the same
+	// command (requestSubagentStatus); after one, wait again past it.
+	for (let from = since; ; ) {
+		const remainingMs = deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
+		const found = await expectRpcResponse(id, since, from, command, timeout, remainingMs, signal);
+		if (found.ok || found.ignoredThrough === undefined) return found;
+		from = found.ignoredThrough;
+	}
+}
+
+async function expectRpcResponse(
+	id: string,
+	since: number,
+	from: number,
+	command: string,
+	timeout: string,
+	remainingMs: number | undefined,
+	signal?: AbortSignal,
+): Promise<
+	| { ok: true; data?: Record<string, unknown>; offset: number }
+	| { ok: false; error: string; ignoredThrough?: number }
+> {
 	const e = await bs(
 		[
 			"expect",
 			"-s",
 			id,
 			"--since",
-			String(since),
+			String(from),
 			"--timeout",
-			timeout,
+			remainingMs === undefined ? timeout : `${remainingMs}ms`,
 			rpcResponsePattern(command),
 		],
 		{ signal },
@@ -1501,7 +1583,7 @@ async function rpcResponse(
 		};
 	}
 	try {
-		const window = await readLogWindowFrom(id, since);
+		const window = await readLogWindowFrom(id, from);
 		return parseRpcResponseBytes(window.bytes, window.offset, command);
 	} catch (error) {
 		return { ok: false, error: `could not read ${command} response: ${String(error)}` };
@@ -2231,15 +2313,21 @@ function appendProgressLog(progress: Progress, text: string, separate = false): 
 	progress.logText = (progress.logText + separator + text).split("\n").slice(-50).join("\n");
 }
 
-function parseEventLine(progress: Progress, raw: string): void {
+/**
+ * Fold one log line into `progress`. Returns true for the events after which
+ * the subagent is asked for its status (requestSubagentStatus): an assistant
+ * message's end, and the end of a run.
+ */
+function parseEventLine(progress: Progress, raw: string): boolean {
 	const line = raw.replace(/\r$/, "").trim();
-	if (!line.startsWith("{")) return;
+	if (!line.startsWith("{")) return false;
 	let event: Record<string, unknown>;
 	try {
 		event = JSON.parse(line);
 	} catch {
-		return; // partial trailing line, etc.
+		return false; // partial trailing line, etc.
 	}
+	let statusDue = false;
 	switch (event.type) {
 		case "turn_start":
 			progress.turns++;
@@ -2299,6 +2387,7 @@ function parseEventLine(progress: Progress, raw: string): void {
 				}
 			}
 			if (message?.role === "assistant") {
+				statusDue = true;
 				const text = (message.content ?? [])
 					.filter((content) => content.type === "text" && content.text)
 					.map((content) => content.text)
@@ -2335,15 +2424,19 @@ function parseEventLine(progress: Progress, raw: string): void {
 			progress.agentStarts++;
 			break;
 		case "agent_end":
+			statusDue = true;
 			progress.agentEnds++;
 			progress.lastEndWasProcessWait = isParkedMessages(
 				Array.isArray(event.messages) ? (event.messages as ParkedMessage[]) : undefined,
 			);
 			break;
 		case "agent_settled":
+			statusDue = true;
 			progress.agentSettled++;
 			break;
 		case "response":
+			// Status answers are for log readers only, never part of the task.
+			if (event.id === SUBAGENT_STATUS_REQUEST_ID) break;
 			if (event.success === false) {
 				progress.errorMsg = String(event.error ?? `rpc ${event.command ?? "command"} failed`);
 			}
@@ -2357,6 +2450,7 @@ function parseEventLine(progress: Progress, raw: string): void {
 			break;
 		}
 	}
+	return statusDue;
 }
 
 export function parseEvents(logText: string): Progress {
@@ -2412,17 +2506,20 @@ interface TaskProgressCache {
 }
 const taskProgressCache = new Map<string, TaskProgressCache>();
 
-function feedTaskProgress(cached: TaskProgressCache, added: Buffer): void {
-	if (added.length === 0) return;
+/** Parse new log bytes; true when they hold an event that makes a status request due. */
+function feedTaskProgress(cached: TaskProgressCache, added: Buffer): boolean {
+	if (added.length === 0) return false;
 	cached.offset += added.length;
 	const bytes = cached.pending.length ? Buffer.concat([cached.pending, added]) : added;
+	let statusDue = false;
 	let start = 0;
 	for (let index = 0; index < bytes.length; index++) {
 		if (bytes[index] !== 0x0a) continue;
-		parseEventLine(cached.progress, bytes.subarray(start, index).toString("utf8"));
+		if (parseEventLine(cached.progress, bytes.subarray(start, index).toString("utf8"))) statusDue = true;
 		start = index + 1;
 	}
 	cached.pending = Buffer.from(bytes.subarray(start));
+	return statusDue;
 }
 
 function stopProgressFollower(cached: TaskProgressCache): void {
@@ -2475,7 +2572,9 @@ function startProgressFollower(id: string, cached: TaskProgressCache): void {
 	const follower = { child, closed };
 	cached.follower = follower;
 	child.stdout?.on("data", (chunk: Buffer) => {
-		if (cached.follower === follower && taskProgressCache.get(id) === cached) feedTaskProgress(cached, chunk);
+		if (cached.follower === follower && taskProgressCache.get(id) === cached && feedTaskProgress(cached, chunk)) {
+			void requestSubagentStatus(id);
+		}
 	});
 	void closed.then(() => {
 		if (cached.follower === follower) cached.follower = undefined;
@@ -2532,11 +2631,15 @@ async function ensureTaskProgress(id: string, state?: string, atLeast?: number):
 			try {
 				const read = await readLogFrom(id, cached.offset);
 				if (taskProgressCache.get(id) !== cached || cached.follower) return;
-				feedTaskProgress(cached, read.bytes);
+				const statusDue = feedTaskProgress(cached, read.bytes);
 				cached.offset = read.end;
 				cached.caughtUp = true;
 				cached.complete = read.done;
-				if (!read.done && !finished) startProgressFollower(id, cached);
+				if (!read.done && !finished) {
+					// One request covers everything this catch-up read brought in.
+					if (statusDue) void requestSubagentStatus(id);
+					startProgressFollower(id, cached);
+				}
 			} catch {
 				/* the next observation retries */
 			} finally {
@@ -3004,6 +3107,7 @@ async function spawnSubagent(
 		cwd: opts.cwd === undefined ? undefined : remote ? opts.cwd : path.resolve(opts.cwd),
 		startedAt: Date.now(),
 	});
+	void requestSubagentStatus(id);
 	return { id, model: resolvedModel };
 }
 
