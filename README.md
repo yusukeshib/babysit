@@ -123,6 +123,13 @@ byte offsets, so their remote attach returns an error after transport loss
 instead of replaying duplicate output. `run -d` starts the remote worker without
 attaching.
 
+A remote command gets your stdin only when it reads it: `attach`, a foreground
+`run` (both send keystrokes), and `events` (sync requests). Every other command
+(`list`, `status`, `log`, `send`, `expect`, …) runs like `ssh -n` over either
+transport: local stdin is never read and the remote command sees EOF. So a call
+such as `out=$(timeout 60 babysit --host H list --json)` from a background
+process group of a terminal returns instead of stopping on SIGTTIN.
+
 `--host local` is the default and runs directly without SSH. `ts://<name>`
 selects the tailnet transport below; any other value is passed to `ssh` as its
 destination. The embedding API remains local-only.
