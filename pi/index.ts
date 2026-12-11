@@ -1666,10 +1666,25 @@ function escapeCommandForDisplay(command: string): string {
 		);
 }
 
+/**
+ * A tracked session's id as an OSC 8 link to its babysit:// URL when the
+ * terminal supports hyperlinks. Rendering only: never put this in tool content.
+ */
+export function linkedSessionId(id: string, text: string = id): string {
+	if (!getCapabilities().hyperlinks) return text;
+	const meta = readMeta(id);
+	return meta ? hyperlink(text, sessionLink(meta.host ?? LOCAL_HOST, babysitIdOf(id, meta))) : text;
+}
+
 function renderOperationCall(name: string, args: Record<string, unknown> | undefined, theme: Theme) {
 	const { description, ...operationArgs } = args ?? {};
 	const purpose = typeof description === "string" ? description.trim() : "";
-	const title = theme.fg("muted", theme.bold(name));
+	const ids = [operationArgs.id, ...(Array.isArray(operationArgs.ids) ? operationArgs.ids : [])]
+		.filter((id): id is string => typeof id === "string" && id !== "");
+	const links = getCapabilities().hyperlinks
+		? ids.map((id) => linkedSessionId(id, escapeCommandForDisplay(id))).filter((text, i) => text !== escapeCommandForDisplay(ids[i]))
+		: [];
+	const title = theme.fg("muted", theme.bold(name)) + (links.length ? ` ${links.join(" ")}` : "");
 	const heading = purpose
 		? `${title}  ${theme.fg("warning", theme.bold(escapeCommandForDisplay(purpose)))}`
 		: title;
@@ -5026,7 +5041,11 @@ export default function (pi: ExtensionAPI) {
 							: details.kind === "subagent" || content.includes(NOTIFY_MARKER)
 								? "started"
 								: "success");
-			const label = renderTimedStatus(status, isPartial ? undefined : details.runtime, theme);
+			const timed = renderTimedStatus(status, isPartial ? undefined : details.runtime, theme);
+			const id = (result.details as { id?: unknown } | undefined)?.id;
+			const linkedId = typeof id === "string" ? linkedSessionId(id, escapeCommandForDisplay(id)) : undefined;
+			// Name the session only when it links somewhere; the plain label is unchanged.
+			const label = linkedId && linkedId !== escapeCommandForDisplay(id as string) ? `${linkedId}  ${timed}` : timed;
 			return new Text(
 				expanded && content ? `${label}\n${theme.fg("toolOutput", content)}` : label,
 				0,
@@ -5735,7 +5754,7 @@ export default function (pi: ExtensionAPI) {
 		renderResult(result, { expanded }, theme) {
 			const { completions = [] } = (result.details ?? {}) as { completions?: ReturnType<typeof timedWaitCompletions> };
 			const content = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
-			const labels = completions.map(({ id, status, runtime }) => `${id}  ${renderTimedStatus(status, runtime, theme)}`).join("\n");
+			const labels = completions.map(({ id, status, runtime }) => `${linkedSessionId(id)}  ${renderTimedStatus(status, runtime, theme)}`).join("\n");
 			if (!expanded && labels) return new Text(labels, 0, 0);
 			const lines = content.split("\n");
 			const preview = expanded || lines.length <= 5 ? content : `${lines.slice(0, 5).join("\n")}\n… (${lines.length - 5} more lines)`;
