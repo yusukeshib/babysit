@@ -172,6 +172,10 @@ dials the peer, so it must run on the client too.
   the node itself is healthy. A panic restarts serve once it has been up
   for 30 seconds; connection timeouts restart it at most once every two
   minutes, so a peer that never answers cannot cause a restart loop.
+- **Compression:** command output is sent zstd-compressed (flushed per
+  chunk, so streamed output such as `attach` and `log --follow` arrives
+  without delay) when both ends run 0.24 or later; older peers on either
+  side keep working uncompressed.
 - **Current limits of tailscale-rs:** all traffic goes through DERP relays.
   After a peer's serve restarts, connections to it can fail for about a
   minute before they recover on their own.

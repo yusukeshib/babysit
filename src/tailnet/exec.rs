@@ -2,8 +2,10 @@
 //! `babysit serve` (server) to run `babysit <args>` and relays stdio, exit
 //! code, and connection loss with ssh-like semantics.
 
+use super::compress::{self, Compressor, Decompressor};
 use super::frame::{
-    self, ERROR, EXIT, ExecHeader, Frame, PING, PROTOCOL_VERSION, STDERR, STDIN, STDIN_EOF, STDOUT,
+    self, ERROR, EXIT, ExecHeader, Frame, PING, PROTOCOL_VERSION, STDERR, STDERR_ZSTD, STDIN,
+    STDIN_EOF, STDOUT, STDOUT_ZSTD,
 };
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -72,19 +74,46 @@ where
     (tx, task)
 }
 
-/// Forward a byte stream as frames of `kind`.
-async fn pump<R: AsyncRead + Unpin>(mut reader: R, kind: u8, tx: mpsc::UnboundedSender<Frame>) {
+/// Forward a byte stream as frames of `kind`, each read as one frame (so
+/// nothing waits for a buffer to fill). With a compressor, every read is
+/// compressed and flushed into its own frame.
+async fn pump<R: AsyncRead + Unpin>(
+    mut reader: R,
+    kind: u8,
+    mut compressor: Option<Compressor>,
+    tx: mpsc::UnboundedSender<Frame>,
+) {
     let mut buf = vec![0u8; 32 * 1024];
     loop {
-        match reader.read(&mut buf).await {
+        let n = match reader.read(&mut buf).await {
             Ok(0) | Err(_) => return,
-            Ok(n) => {
-                if tx.send(Frame::new(kind, buf[..n].to_vec())).is_err() {
+            Ok(n) => n,
+        };
+        let payload = match &mut compressor {
+            None => buf[..n].to_vec(),
+            Some(compressor) => match compressor.compress(&buf[..n]) {
+                Ok(packed) => packed,
+                Err(error) => {
+                    let _ = tx.send(Frame::new(ERROR, format!("compressing output: {error}")));
                     return;
                 }
-            }
+            },
+        };
+        if tx.send(Frame::new(kind, payload)).is_err() {
+            return;
         }
     }
+}
+
+/// The frame kind and compressor for one output stream: zstd when the client
+/// listed it (and a compressor could be made), plain `kind` otherwise.
+fn output_encoding(header: &ExecHeader, plain: u8, zstd: u8) -> (u8, Option<Compressor>) {
+    if header.compress.iter().any(|name| name == compress::ZSTD)
+        && let Ok(compressor) = Compressor::new()
+    {
+        return (zstd, Some(compressor));
+    }
+    (plain, None)
 }
 
 /// Send an ERROR frame and close, for requests refused before running anything.
@@ -156,8 +185,20 @@ where
     };
     let pgid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
 
-    let stdout = tokio::spawn(pump(child.stdout.take().unwrap(), STDOUT, out.clone()));
-    let stderr = tokio::spawn(pump(child.stderr.take().unwrap(), STDERR, out.clone()));
+    let (stdout_kind, stdout_compressor) = output_encoding(&header, STDOUT, STDOUT_ZSTD);
+    let (stderr_kind, stderr_compressor) = output_encoding(&header, STDERR, STDERR_ZSTD);
+    let stdout = tokio::spawn(pump(
+        child.stdout.take().unwrap(),
+        stdout_kind,
+        stdout_compressor,
+        out.clone(),
+    ));
+    let stderr = tokio::spawn(pump(
+        child.stderr.take().unwrap(),
+        stderr_kind,
+        stderr_compressor,
+        out.clone(),
+    ));
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut child_stdin = child.stdin.take().unwrap();
     tokio::spawn(async move {
@@ -266,13 +307,16 @@ where
     let (out, _writer) = spawn_frame_writer(write_half);
     let stdin_out = out.clone();
     tokio::spawn(async move {
-        pump(stdin, STDIN, stdin_out.clone()).await;
+        pump(stdin, STDIN, None, stdin_out.clone()).await;
         let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new()));
     });
 
     let mut incoming = spawn_frame_reader(read_half);
     let mut ticker = tokio::time::interval(keepalive.interval);
     let mut last_seen = Instant::now();
+    // One zstd stream per output, started by its first compressed frame.
+    let mut stdout_zstd: Option<Decompressor> = None;
+    let mut stderr_zstd: Option<Decompressor> = None;
     loop {
         tokio::select! {
             frame = incoming.recv() => {
@@ -290,6 +334,30 @@ where
                     }
                     STDERR => {
                         let _ = stderr.write_all(&frame.payload).await;
+                        let _ = stderr.flush().await;
+                    }
+                    STDOUT_ZSTD => {
+                        let bytes = match decompress(&mut stdout_zstd, &frame.payload) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                report(&mut stderr, &format!("corrupt compressed stdout: {error}")).await;
+                                return TRANSPORT_FAILURE;
+                            }
+                        };
+                        if stdout.write_all(&bytes).await.is_err() {
+                            return TRANSPORT_FAILURE;
+                        }
+                        let _ = stdout.flush().await;
+                    }
+                    STDERR_ZSTD => {
+                        let bytes = match decompress(&mut stderr_zstd, &frame.payload) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                report(&mut stderr, &format!("corrupt compressed stderr: {error}")).await;
+                                return TRANSPORT_FAILURE;
+                            }
+                        };
+                        let _ = stderr.write_all(&bytes).await;
                         let _ = stderr.flush().await;
                     }
                     EXIT => return frame.exit_code().unwrap_or(TRANSPORT_FAILURE),
@@ -311,6 +379,14 @@ where
     }
 }
 
+fn decompress(stream: &mut Option<Decompressor>, payload: &[u8]) -> std::io::Result<Vec<u8>> {
+    let decompressor = match stream {
+        Some(decompressor) => decompressor,
+        None => stream.insert(Decompressor::new()?),
+    };
+    decompressor.decompress(payload)
+}
+
 async fn report<E: AsyncWrite + Unpin>(stderr: &mut E, message: &str) {
     let _ = stderr
         .write_all(format!("babysit: tailnet: {message}\n").as_bytes())
@@ -321,18 +397,33 @@ async fn report<E: AsyncWrite + Unpin>(stderr: &mut E, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
     use std::path::PathBuf;
     use tokio::net::UnixStream;
 
+    /// A current client's header: asks for zstd.
     fn header(script: &str) -> ExecHeader {
         ExecHeader {
             version: PROTOCOL_VERSION,
             args: vec!["-c".into(), script.into()],
             term: Some("xterm-test".into()),
+            compress: vec![compress::ZSTD.into()],
+        }
+    }
+
+    /// A header without compression (what clients before 0.24 send).
+    fn plain_header(script: &str) -> ExecHeader {
+        ExecHeader {
+            compress: Vec::new(),
+            ..header(script)
         }
     }
 
     async fn run(script: &str, stdin: &'static [u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        run_with(&header(script), stdin).await
+    }
+
+    async fn run_with(header: &ExecHeader, stdin: &'static [u8]) -> (i32, Vec<u8>, Vec<u8>) {
         let (server, client_end) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
@@ -341,7 +432,7 @@ mod tests {
         let mut err = Vec::new();
         let code = client(
             client_end,
-            &header(script),
+            header,
             stdin,
             &mut out,
             &mut err,
@@ -354,10 +445,264 @@ mod tests {
 
     #[tokio::test]
     async fn relays_stdio_term_and_exit_code() {
-        let (code, out, err) = run("cat; echo \"$TERM\"; echo oops >&2; exit 7", b"in\n").await;
-        assert_eq!(code, 7);
-        assert_eq!(out, b"in\nxterm-test\n");
-        assert_eq!(err, b"oops\n");
+        let script = "cat; echo \"$TERM\"; echo oops >&2; exit 7";
+        for header in [header(script), plain_header(script)] {
+            let (code, out, err) = run_with(&header, b"in\n").await;
+            assert_eq!(code, 7);
+            assert_eq!(out, b"in\nxterm-test\n");
+            assert_eq!(err, b"oops\n");
+        }
+    }
+
+    /// Mixed compressible text and noise, so both zstd paths are exercised.
+    fn mixed_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut data = Vec::with_capacity(len);
+        let mut line = 0u64;
+        while data.len() < len {
+            line += 1;
+            if line.is_multiple_of(7) {
+                for _ in 0..4096 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    data.push(state as u8);
+                }
+            } else {
+                data.extend_from_slice(
+                    format!("{{\"id\":\"{line:06}\",\"status\":\"running\"}}\n").as_bytes(),
+                );
+            }
+        }
+        data.truncate(len);
+        data
+    }
+
+    #[tokio::test]
+    async fn large_and_small_outputs_round_trip_either_way() {
+        let dir = tempfile_dir();
+        for len in [0, 1, 5, 32 * 1024 + 1, 3 << 20] {
+            let data = mixed_bytes(len);
+            let path = dir.join(format!("data-{len}"));
+            std::fs::write(&path, &data).unwrap();
+            let script = format!("cat '{0}'; cat '{0}' >&2; exit 3", path.display());
+            for header in [header(&script), plain_header(&script)] {
+                let (code, out, err) = run_with(&header, b"").await;
+                assert_eq!(code, 3, "len {len}");
+                assert!(out == data, "stdout differs for len {len}");
+                assert!(err == data, "stderr differs for len {len}");
+            }
+        }
+    }
+
+    /// Frames the server sends for `header`, read by a hand-rolled client that
+    /// writes `header_line` verbatim (as an older client would).
+    async fn server_frames(header_line: &str) -> Vec<Frame> {
+        let (server, mut client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+        });
+        client_end
+            .write_all(format!("{header_line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = frame::read_frame(&mut client_end).await.unwrap() {
+            let last = frame.kind == EXIT;
+            frames.push(frame);
+            if last {
+                break;
+            }
+        }
+        server.await.unwrap().unwrap();
+        frames
+    }
+
+    const SCRIPT: &str =
+        "i=0; while [ $i -lt 2000 ]; do echo line $i; echo warn $i >&2; i=$((i+1)); done; exit 4";
+
+    fn expected(prefix: &str) -> Vec<u8> {
+        (0..2000)
+            .flat_map(|i| format!("{prefix} {i}\n").into_bytes())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_old_client_gets_only_the_old_frame_types() {
+        // Exactly what 0.23 clients send: no `compress` field.
+        let line = serde_json::json!({
+            "version": 1,
+            "args": ["-c", SCRIPT],
+            "term": null,
+        })
+        .to_string();
+        let frames = server_frames(&line).await;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for frame in &frames {
+            match frame.kind {
+                STDOUT => out.extend_from_slice(&frame.payload),
+                STDERR => err.extend_from_slice(&frame.payload),
+                PING | EXIT => {}
+                other => panic!("old client got frame type {other}"),
+            }
+        }
+        assert_eq!(frames.last().unwrap().exit_code(), Some(4));
+        assert_eq!(out, expected("line"));
+        assert_eq!(err, expected("warn"));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_asks_gets_compressed_output() {
+        let line = serde_json::to_string(&header(SCRIPT)).unwrap();
+        let frames = server_frames(&line).await;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut out_zstd, mut err_zstd) = (None, None);
+        for frame in &frames {
+            match frame.kind {
+                STDOUT_ZSTD => out.extend(decompress(&mut out_zstd, &frame.payload).unwrap()),
+                STDERR_ZSTD => err.extend(decompress(&mut err_zstd, &frame.payload).unwrap()),
+                PING | EXIT => {}
+                other => panic!("unexpected frame type {other}"),
+            }
+        }
+        assert_eq!(frames.last().unwrap().exit_code(), Some(4));
+        assert_eq!(out, expected("line"));
+        assert_eq!(err, expected("warn"));
+    }
+
+    #[tokio::test]
+    async fn unknown_compression_names_fall_back_to_plain_frames() {
+        let mut asked = header("echo hi");
+        asked.compress = vec!["brotli".into()];
+        let frames = server_frames(&serde_json::to_string(&asked).unwrap()).await;
+        assert!(frames.iter().any(|frame| frame.kind == STDOUT));
+        assert!(frames.iter().all(|frame| frame.kind != STDOUT_ZSTD));
+    }
+
+    /// The exec header of 0.23, which an old server parses the current
+    /// client's header into.
+    #[derive(Deserialize)]
+    struct OldExecHeader {
+        version: u32,
+        args: Vec<String>,
+        #[serde(default)]
+        term: Option<String>,
+    }
+
+    #[tokio::test]
+    async fn a_new_client_works_with_an_old_server() {
+        let (mut server_end, client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            // The 0.23 server: parse the header, answer with plain frames.
+            let line = frame::read_line(&mut server_end).await.unwrap().unwrap();
+            assert!(line.contains("\"compress\":[\"zstd\"]"), "{line}");
+            let old: OldExecHeader = serde_json::from_str(&line).unwrap();
+            assert_eq!(old.version, PROTOCOL_VERSION);
+            assert_eq!(old.term.as_deref(), Some("xterm-test"));
+            let reply = old.args.join(" ");
+            for frame in [
+                Frame::new(STDOUT, format!("{reply}\n")),
+                Frame::new(STDERR, "warn\n"),
+                Frame::new(PING, Vec::new()),
+                Frame::exit(9),
+            ] {
+                frame::write_frame(&mut server_end, &frame).await.unwrap();
+            }
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = client(
+            client_end,
+            &header("exit 9"),
+            tokio::io::empty(),
+            &mut out,
+            &mut err,
+            Keepalive::default(),
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(code, 9);
+        assert_eq!(out, b"-c exit 9\n");
+        assert_eq!(err, b"warn\n");
+    }
+
+    #[tokio::test]
+    async fn corrupt_compressed_output_is_a_transport_failure() {
+        let (mut server_end, client_end) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            frame::read_line(&mut server_end).await.unwrap().unwrap();
+            let garbage = Frame::new(STDOUT_ZSTD, b"definitely not zstd".to_vec());
+            frame::write_frame(&mut server_end, &garbage).await.unwrap();
+            frame::write_frame(&mut server_end, &Frame::exit(0))
+                .await
+                .unwrap();
+            // Keep the connection open until the client gives up.
+            let _ = frame::read_frame(&mut server_end).await;
+        });
+        let mut err = Vec::new();
+        let code = client(
+            client_end,
+            &header("exit 0"),
+            tokio::io::empty(),
+            Vec::new(),
+            &mut err,
+            Keepalive::default(),
+        )
+        .await;
+        assert_eq!(code, TRANSPORT_FAILURE);
+        assert!(String::from_utf8_lossy(&err).contains("corrupt compressed stdout"));
+    }
+
+    /// Interactive streams (attach, `log --follow`) must see each line as soon
+    /// as the remote command writes it, not when a compression block fills.
+    #[tokio::test]
+    async fn each_line_arrives_without_waiting() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        for header in [
+            header("while read l; do echo \"got $l\"; echo \"err $l\" >&2; done"),
+            plain_header("while read l; do echo \"got $l\"; echo \"err $l\" >&2; done"),
+        ] {
+            let (server, client_end) = UnixStream::pair().unwrap();
+            let server = tokio::spawn(async move {
+                serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+            });
+            let (mut stdin_w, stdin_r) = tokio::io::duplex(1024);
+            let (out_w, out_r) = tokio::io::duplex(1024);
+            let (err_w, err_r) = tokio::io::duplex(1024);
+            let session = tokio::spawn(async move {
+                client(
+                    client_end,
+                    &header,
+                    stdin_r,
+                    out_w,
+                    err_w,
+                    Keepalive::default(),
+                )
+                .await
+            });
+            let mut out_lines = BufReader::new(out_r).lines();
+            let mut err_lines = BufReader::new(err_r).lines();
+            for word in ["a", "b", "c"] {
+                stdin_w
+                    .write_all(format!("{word}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let within = Duration::from_secs(2);
+                let line = tokio::time::timeout(within, out_lines.next_line())
+                    .await
+                    .expect("stdout line was held back")
+                    .unwrap();
+                assert_eq!(line.as_deref(), Some(format!("got {word}").as_str()));
+                let line = tokio::time::timeout(within, err_lines.next_line())
+                    .await
+                    .expect("stderr line was held back")
+                    .unwrap();
+                assert_eq!(line.as_deref(), Some(format!("err {word}").as_str()));
+            }
+            drop(stdin_w);
+            assert_eq!(session.await.unwrap(), 0);
+            server.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

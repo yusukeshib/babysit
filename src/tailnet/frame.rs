@@ -3,6 +3,12 @@
 //!
 //! After a single JSON header line ([`ExecHeader`]), both directions carry
 //! frames of `[type u8][len u32 BE][payload]`.
+//!
+//! Compression is negotiated without a version bump: a client that can decode
+//! zstd lists it in [`ExecHeader::compress`] (older servers ignore the unknown
+//! field), and only then does the server send stdout and stderr as
+//! [`STDOUT_ZSTD`] and [`STDERR_ZSTD`] frames instead of [`STDOUT`] and
+//! [`STDERR`]. An older client never asks, so it never sees the new types.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -24,6 +30,11 @@ pub const STDERR: u8 = 11;
 pub const EXIT: u8 = 12;
 /// Server -> client: the request was refused or failed (payload: UTF-8).
 pub const ERROR: u8 = 13;
+/// Server -> client, only after the client listed `zstd`: the next flushed
+/// chunk of the zstd stream that carries the remote command's stdout.
+pub const STDOUT_ZSTD: u8 = 14;
+/// Like [`STDOUT_ZSTD`], for stderr (a separate zstd stream).
+pub const STDERR_ZSTD: u8 = 15;
 
 /// Upper bound on one frame's payload; anything larger is a protocol error.
 pub const MAX_PAYLOAD: usize = 1 << 20;
@@ -37,6 +48,11 @@ pub struct ExecHeader {
     /// The client's `$TERM`, forwarded like ssh does.
     #[serde(default)]
     pub term: Option<String>,
+    /// Compression the client can decode for output frames (`"zstd"`).
+    /// Omitted when empty, so the header stays byte-identical for peers that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compress: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
