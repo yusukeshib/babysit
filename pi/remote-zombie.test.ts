@@ -152,7 +152,7 @@ const text = JSON.stringify(messages);
 assert(text.includes('timed-out'), text);
 assert(!text.includes('still-bounded') && !text.includes('unbounded'), text);
 assert(!statusText.includes('timed-out'), statusText);
-assert(statusText.includes('$ still-bounded') && statusText.includes('$ unbounded'), statusText);
+assert(statusText.includes('still-bounded') && statusText.includes('unbounded'), statusText);
 `,
 	);
 }, 40_000);

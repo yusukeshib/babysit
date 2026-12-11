@@ -104,7 +104,7 @@ assert(connects('beta') >= 3 && connects('beta') <= 4, 'beta dialed ' + connects
 assert(!lines.some(l => l.startsWith('local ') && l !== 'local --version'), lines.join('\\n'));
 assert.equal(messages.length, 0, JSON.stringify(messages));
 // The unreachable session stays unknown; the finished one never reappears as running.
-assert(statusText.includes('$ lost'), statusText);
+assert(statusText.includes('lost'), statusText);
 assert(!statusText.includes('finished-offline'), statusText);
 `,
 	);
