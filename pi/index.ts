@@ -3071,6 +3071,69 @@ export function sessionLink(host: string, babysitId: string): string {
 	return `babysit://open?host=${encodeURIComponent(host)}&session=${encodeURIComponent(babysitId)}`;
 }
 
+/**
+ * One `details.links` entry of a babysit tool result: a session the call
+ * concerns, named by its tool-facing id and opened by its babysit:// URL.
+ * RPC clients (for example nursery) may show these; the model never sees them.
+ */
+export interface ToolResultLink {
+	text: string;
+	url: string;
+}
+
+/** At most this many listed sessions are linked from a babysit_check list. */
+export const TOOL_RESULT_LIST_LINKS_MAX = 20;
+
+/**
+ * The link for tracked session `id`, or undefined when no session is known.
+ * `host` is a registry-reported host, preferred like the status line does.
+ */
+export function sessionToolLink(id: string, host?: string): ToolResultLink | undefined {
+	const meta = readMeta(id);
+	return meta ? { text: id, url: sessionLink(host ?? meta.host ?? LOCAL_HOST, babysitIdOf(id, meta)) } : undefined;
+}
+
+/** The sessions named by a tool call's `id` / `ids` arguments, in order. */
+function calledSessionLinks(params: unknown): ToolResultLink[] {
+	const args = (params ?? {}) as { id?: unknown; ids?: unknown };
+	const ids = [args.id, ...(Array.isArray(args.ids) ? args.ids : [])];
+	return mergeToolLinks([], ids.map((id) => typeof id === "string" && id !== "" ? sessionToolLink(id) : undefined));
+}
+
+/** The sessions a result itself names: a started session or a session list. */
+function resultSessionLinks(details: unknown): ToolResultLink[] {
+	if (!details || typeof details !== "object") return [];
+	const { id, sessions } = details as { id?: unknown; sessions?: unknown };
+	const links = typeof id === "string" && id !== "" ? [sessionToolLink(id)] : [];
+	if (Array.isArray(sessions)) {
+		for (const session of sessions.slice(0, TOOL_RESULT_LIST_LINKS_MAX) as Partial<BsSession>[]) {
+			if (typeof session?.id === "string") links.push(sessionToolLink(session.id, session.host));
+		}
+	}
+	return mergeToolLinks([], links);
+}
+
+function mergeToolLinks(base: ToolResultLink[], more: (ToolResultLink | undefined)[]): ToolResultLink[] {
+	const merged = [...base];
+	for (const link of more) {
+		if (link && !merged.some((known) => known.text === link.text)) merged.push(link);
+	}
+	return merged;
+}
+
+/**
+ * `result` with `details.links` naming the sessions it concerns: those of the
+ * call's arguments first, then any the result names. Only `details` changes;
+ * the model-visible content stays as it is. Without a known session the
+ * result is returned unchanged.
+ */
+export function withSessionLinks<R extends { details?: unknown }>(result: R, called: ToolResultLink[] = []): R {
+	const links = mergeToolLinks(called, resultSessionLinks(result.details));
+	if (links.length === 0) return result;
+	const details = result.details && typeof result.details === "object" ? result.details : {};
+	return { ...result, details: { ...details, links } };
+}
+
 function attachCmd(id: string): string {
 	return sessionCliCommand(id, "attach");
 }
@@ -3855,6 +3918,11 @@ export default function (pi: ExtensionAPI) {
 	// tool_result hook; an `isError` property returned from execute() is ignored.
 	// Keep the structured result (status, log path, diagnostics) while promoting
 	// its declared error bit at the supported hook boundary.
+	//
+	// Every result, partial updates included, carries `details.links` for the
+	// sessions the call concerns (see withSessionLinks), so RPC clients can link
+	// them. A call naming known sessions publishes them at once as an empty
+	// partial update, which the TUI renders as nothing.
 	const registerTool = <TParams extends TSchema>(
 		tool: ToolDefinition<TParams, unknown, unknown>,
 	): void => {
@@ -3869,7 +3937,10 @@ export default function (pi: ExtensionAPI) {
 			renderCall: tool.renderCall ?? ((args, theme) => renderOperationCall(tool.name, args as Record<string, unknown>, theme)),
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				requireDescription((params as { description?: unknown }).description);
-				const result = await execute(toolCallId, params, signal, onUpdate, ctx);
+				const called = calledSessionLinks(params);
+				if (called.length > 0) onUpdate?.({ content: [], details: { links: called } });
+				const linkedUpdate: typeof onUpdate = onUpdate && ((partial) => onUpdate(withSessionLinks(partial, called)));
+				const result = withSessionLinks(await execute(toolCallId, params, signal, linkedUpdate, ctx), called);
 				if ((result as typeof result & { isError?: boolean }).isError === true) {
 					declaredToolErrors.add(toolCallId);
 				}
@@ -4647,8 +4718,12 @@ export default function (pi: ExtensionAPI) {
 			),
 
 		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		async execute(_id, params, _signal, onUpdate, ctx) {
 			const description = params.description.trim();
+			// Name the session to RPC clients as soon as it exists (registerTool adds
+			// its links); the TUI renders this empty update as nothing.
+			const announce = (id: string, kind: "process" | "subagent") =>
+				onUpdate?.({ content: [], details: { id, kind } });
 			const isSubagent = params.profile === "subagent";
 			const waitsInline = !ctx.hasUI || params.foreground === true;
 			const timeout = resolveRunTimeout(params.timeout, isSubagent, waitsInline);
@@ -4775,6 +4850,7 @@ export default function (pi: ExtensionAPI) {
 						details: {},
 					};
 				}
+				announce(res.id, "process");
 				armPolling();
 				await refreshStatus(ctx);
 
@@ -4795,6 +4871,7 @@ export default function (pi: ExtensionAPI) {
 						if (!("error" in retry)) {
 							res = retry;
 							retried = true;
+							announce(res.id, "process");
 							outcome = await waitForProcessWithLifecycle(res.id, _signal, lifecycle, outputSelection);
 						}
 					}
@@ -4830,6 +4907,7 @@ export default function (pi: ExtensionAPI) {
 					if (!("error" in retry)) {
 						res = retry;
 						retried = true;
+						announce(res.id, "process");
 						await waitForStop(res.id, QUICK_COMMAND_GRACE_MS, _signal);
 						quickStatus = await statusOf(res.id);
 					}
@@ -4942,6 +5020,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			announce(res.id, "subagent");
 			armPolling();
 			await refreshStatus(ctx);
 			if (params.foreground || !ctx.hasUI) {
@@ -5021,6 +5100,8 @@ export default function (pi: ExtensionAPI) {
 				.filter((item): item is { type: "text"; text: string } => item.type === "text")
 				.map((item) => item.text)
 				.join("\n");
+			// The empty update announcing a started session is for RPC clients only.
+			if (isPartial && !content) return new Text("", 0, 0);
 			// A vanished supervisor must never be presented as success, even if an
 			// older/stale result omitted status details or the host did not preserve
 			// the custom isError field. The textual diagnosis is part of our stable
