@@ -48,6 +48,10 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"],
 # Compression of the tailnet exec protocol (negotiated per connection).
 zstd = { version = "0.14.5", default-features = false, optional = true }
 
+[dev-dependencies]
+# Paused (fake) time in tests.
+tokio = { version = "1.54", features = ["test-util"] }
+
 [features]
 # `upgrade` pulls the network stack (self_update -> reqwest/rustls). It is on by
 # default for the CLI, but embedders (e.g. looop) depend with

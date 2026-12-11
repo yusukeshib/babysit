@@ -1,16 +1,18 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
+use core::time::Duration;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, Spawn, WeakActorRef},
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
     supervision::RestartPolicy,
 };
 use ts_control::{
-    ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
+    ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, Operation, RegistrationError,
+    StateUpdate,
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
 
@@ -103,12 +105,44 @@ struct AuthRequired(url::Url);
 
 struct RegisterResult(Result<HttpConn, RegistrationError>);
 
-impl kameo::Actor for ControlRunner {
-    type Args = Params;
-    type Error = ControlRunnerError;
+/// Bound on connecting to control (TCP, TLS, key fetch and the ts2021 upgrade). Without it, a
+/// connection attempt made while the network is going away can hang forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-    async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let client = params
+/// Bound on a registration request that does not long-poll for an interactive login.
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Delay before the first retry of a failed connection to control.
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Retry delays double up to this.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Capped exponential backoff between attempts to reach control.
+#[derive(Default)]
+struct RetryDelay(Option<Duration>);
+
+impl RetryDelay {
+    fn next(&mut self) -> Duration {
+        let delay = self
+            .0
+            .map_or(FIRST_RETRY_DELAY, |delay| (delay * 2).min(MAX_RETRY_DELAY));
+        self.0 = Some(delay);
+        delay
+    }
+}
+
+/// Connect to control and register, retrying with capped backoff for as long as control cannot
+/// be reached (e.g. while the network is down), then report the outcome to the control runner.
+///
+/// An interactive login (`MachineNotAuthorized` with a URL) and a rejected auth key are outcomes,
+/// not failures: they are reported and never retried blindly.
+async fn register_with_retry(aref: WeakActorRef<ControlRunner>, params: Params) {
+    let mut retry = RetryDelay::default();
+    let mut followup: Option<url::Url> = None;
+
+    loop {
+        let client = match params
             .env
             .ask::<DialerActor, _>(
                 None,
@@ -117,58 +151,84 @@ impl kameo::Actor for ControlRunner {
                 },
                 true,
             )
-            .await?;
+            .await
+        {
+            Ok(client) => client,
+            Err(e) => {
+                let delay = retry.next();
+                tracing::warn!(error = %e, ?delay, "connecting to control failed; retrying");
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        };
 
-        Task::supervise_with(&slf, {
-            let aref = slf.downgrade();
-            let client = client.clone();
-            let params = params.clone();
+        loop {
+            let register = ts_control::register(
+                &params.config,
+                &params.config.server_url,
+                params.auth_key.as_deref(),
+                followup.clone(),
+                &params.env.keys,
+                &client,
+            );
 
-            move || {
-                let aref = aref.clone();
-                let client = client.clone();
-                let params = params.clone();
+            // A follow-up request long-polls until the user logs in, so only the first one
+            // is bounded.
+            let result = if followup.is_some() {
+                register.await
+            } else {
+                tokio::time::timeout(REGISTER_TIMEOUT, register)
+                    .await
+                    .unwrap_or(Err(RegistrationError::NetworkError))
+            };
 
-                async move {
-                    let mut followup = None;
+            match result {
+                Err(RegistrationError::MachineNotAuthorized(Some(u))) => {
+                    tracing::warn!(auth_url = %u, "machine not authorized");
+                    followup = Some(u.clone());
 
-                    loop {
-                        let result = ts_control::register(
-                            &params.config,
-                            &params.config.server_url,
-                            params.auth_key.as_deref(),
-                            followup,
-                            &params.env.keys,
-                            &client,
-                        )
-                        .await;
+                    let Some(aref) = aref.upgrade() else {
+                        // if the control runner is dead, we should die shortly, no reason
+                        // to keep running.
+                        return;
+                    };
 
-                        if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
-                            tracing::warn!(auth_url = %u, "machine not authorized");
-                            followup = Some(u.clone());
-
-                            let Some(aref) = aref.upgrade() else {
-                                // if the control runner is dead, we should die shortly, no reason
-                                // to keep running.
-                                return;
-                            };
-
-                            if let Err(e) = aref.tell(AuthRequired(u)).await {
-                                tracing::error!(error = %e, "failed to tell control runner required auth");
-                            }
-
-                            continue;
-                        }
-
-                        let Some(aref) = aref.upgrade() else {
-                            return;
-                        };
-                        drop(aref.tell(RegisterResult(result.map(|_| client))).await);
-
-                        break;
+                    if let Err(e) = aref.tell(AuthRequired(u)).await {
+                        tracing::error!(error = %e, "failed to tell control runner required auth");
                     }
                 }
+                Err(e @ (RegistrationError::NetworkError | RegistrationError::Internal(_))) => {
+                    // The connection broke or control failed the request: connect again.
+                    let delay = retry.next();
+                    tracing::warn!(error = %e, ?delay, "registering with control failed; retrying");
+                    tokio::time::sleep(delay).await;
+                    break;
+                }
+                result => {
+                    let Some(aref) = aref.upgrade() else {
+                        return;
+                    };
+                    drop(aref.tell(RegisterResult(result.map(|_| client))).await);
+                    return;
+                }
             }
+        }
+    }
+}
+
+impl kameo::Actor for ControlRunner {
+    type Args = Params;
+    type Error = ControlRunnerError;
+
+    async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        // Control is never contacted here, only in the registration task: the runtime waits for
+        // this actor to start and cannot restart it until its own startup has finished, so an
+        // on_start that failed because the network was down hung the node forever.
+        Task::supervise_with(&slf, {
+            let aref = slf.downgrade();
+            let params = params.clone();
+
+            move || register_with_retry(aref.clone(), params.clone())
         })
         .restart_policy(RestartPolicy::Transient)
         .spawn()
@@ -543,9 +603,16 @@ impl kameo::Actor for DialerActor {
 impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
-            .await
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.dialer
+                .full_connect_next(&url, &self.env.keys.machine_keys),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(%url, "connecting to control timed out");
+            Err(ControlError::NetworkError(Operation::ConnectToControlServer))
+        })
     }
 
     #[message]
