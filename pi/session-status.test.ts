@@ -99,7 +99,7 @@ assert.equal(statuses.length,3);
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0", FAKE_LOG_STATE: state },
+			env: { ...process.env, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0", PI_BABYSIT_STATUS_INTERVAL: "1h", FAKE_LOG_STATE: state },
 			encoding: "utf8", timeout: 20_000,
 		});
 		expect(result.status, result.stdout + result.stderr).toBe(0);

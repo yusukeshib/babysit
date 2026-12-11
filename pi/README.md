@@ -245,7 +245,7 @@ reusable idle agents:
 
 `$` marks a process and `@` a subagent. Each item is the session's name as nursery shows it: its babysit
 title (the recorded description), or the babysit session id when there is none, on one line, truncated to 24
-columns with `…`; there is no elapsed time, so the line changes only when a session
+columns with `…`; there is no elapsed time, so the text changes only when a session
 starts or ends, and Pi truncates the whole line to the terminal width.
 Each name links to `babysit://open?host=<host>&session=<id>` (the session's
 host and babysit id, both percent-encoded): clicking it opens the session in
@@ -290,9 +290,11 @@ in full. Subagent crashes return structured errors plus the full log path, never
 a raw RPC JSON tail.
 
 The status line works the same in RPC mode, where Pi forwards it as a
-`setStatus` extension UI request. It is published only when its text changes,
-never on a timer, so headless RPC workers do not fill their logs with UI
-requests. In RPC mode the items always carry their OSC 8 links; clients that
+`setStatus` extension UI request. A change is published at once. Because RPC
+clients (for example nursery) see a status only when it passes through the
+output stream and cannot query the current one, a shown status is also re-sent
+every 5 seconds (`PI_BABYSIT_STATUS_INTERVAL`, e.g. `10s`); when nothing is
+active it is cleared once and re-sending stops. In RPC mode the items always carry their OSC 8 links; clients that
 render OSC 8 show them, others can strip the escape sequences. Background
 completion notifications and actionable warnings/errors remain enabled.
 
