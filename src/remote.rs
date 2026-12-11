@@ -58,39 +58,135 @@ fn remote_command_with_term(args: &[String], term: Option<&str>) -> String {
     }
 }
 
-/// The transport command for `host`: the `__tailnet-exec` helper for
-/// `ts://<name>`, ssh otherwise. Both relay stdio and exit with the remote
-/// babysit's code, or 255 on a transport failure.
-fn host_command(host: &str, args: &[String]) -> Result<Command> {
-    match host.strip_prefix("ts://") {
-        Some(name) => tailnet_command(name, args),
-        None => ssh_command(host, args),
+/// Whether a remote babysit command gets this process's stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteStdin {
+    /// Relay stdin to the remote command (ssh's default).
+    Forward,
+    /// Never read local stdin; the remote command sees EOF at once (`ssh -n`).
+    /// Reading a terminal from a background process group stops the process
+    /// with SIGTTIN, so a command that ignores its input must not touch it
+    /// (`out=$(timeout 60 babysit --host H list --json)` in a shell).
+    Closed,
+}
+
+/// Decide stdin forwarding from the remote babysit argv (the arguments after
+/// `babysit` on the remote host). Every transport call goes through this, so
+/// [`command_stdin`] is the one allowlist.
+pub fn remote_stdin(args: &[String]) -> RemoteStdin {
+    use clap::Parser;
+    let argv = std::iter::once("babysit".to_string()).chain(args.iter().cloned());
+    match crate::cli::Cli::try_parse_from(argv) {
+        Ok(cli) => command_stdin(&cli.command),
+        // Not a command this version knows: keep ssh's default.
+        Err(_) => RemoteStdin::Forward,
     }
 }
 
-fn tailnet_command(name: &str, args: &[String]) -> Result<Command> {
+/// The allowlist of babysit commands that read stdin when run on a remote
+/// host. The match is exhaustive on purpose: a new command must decide.
+pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
+    use crate::cli::Command as C;
+    use RemoteStdin::{Closed, Forward};
+    match command {
+        // Reads `{"sync":N}` requests line by line (nursery and pi-babysit
+        // send them) and ends at stdin EOF.
+        C::Events { .. } => Forward,
+        // The attach bridge protocol: the attach request, then keystroke and
+        // resize frames, all arrive on stdin.
+        C::RemoteBridge { .. } => Forward,
+        // Attaches the terminal and relays keystrokes. A local `attach --host`
+        // talks to `__remote-bridge` instead, but the remote form reads stdin.
+        C::Attach { .. } => Forward,
+        // A foreground run attaches (as above); `--detach` (what a local
+        // `run --host` sends to create the session) reads nothing.
+        C::Run { detach, .. } => {
+            if *detach {
+                Closed
+            } else {
+                Forward
+            }
+        }
+        // Read only their arguments and the session state; `send` and `key`
+        // take their input from arguments, not stdin.
+        C::RemoteInfo
+        | C::List { .. }
+        | C::Status { .. }
+        | C::Log { .. }
+        | C::Screenshot { .. }
+        | C::Wait { .. }
+        | C::Restart { .. }
+        | C::Kill { .. }
+        | C::Send { .. }
+        | C::Key { .. }
+        | C::Expect { .. }
+        | C::WaitIdle { .. }
+        | C::Resize { .. }
+        | C::Flag { .. }
+        | C::Unflag { .. }
+        | C::Title { .. }
+        | C::Detach { .. }
+        | C::Prune { .. }
+        | C::Upgrade => Closed,
+        // Never routed with `--host` (see main.rs); listed so the match stays
+        // exhaustive.
+        C::TailnetExec { .. }
+        | C::Hosts { .. }
+        | C::Serve { .. }
+        | C::Tailnet { .. }
+        | C::Pi { .. }
+        | C::Config { .. } => Closed,
+    }
+}
+
+/// The transport command for `host`: the `__tailnet-exec` helper for
+/// `ts://<name>`, ssh otherwise. Both relay stdio and exit with the remote
+/// babysit's code, or 255 on a transport failure. A command that does not
+/// read stdin ([`remote_stdin`]) gets it from /dev/null and the transport
+/// closes the remote stdin at once; otherwise stdin is inherited.
+fn host_command(host: &str, args: &[String]) -> Result<Command> {
+    let stdin = remote_stdin(args);
+    let mut command = match host.strip_prefix("ts://") {
+        Some(name) => tailnet_command(name, args, stdin)?,
+        None => ssh_command(host, args, stdin)?,
+    };
+    match stdin {
+        RemoteStdin::Forward => command.stdin(Stdio::inherit()),
+        RemoteStdin::Closed => command.stdin(Stdio::null()),
+    };
+    Ok(command)
+}
+
+fn tailnet_command(name: &str, args: &[String], stdin: RemoteStdin) -> Result<Command> {
     if name.is_empty() || name.contains('/') || name.starts_with('-') {
         bail!("tailnet host must be `ts://<name>`");
     }
     #[cfg(feature = "tailnet")]
     {
         let mut command = Command::new(crate::tailnet::stable_exe());
-        command.arg("__tailnet-exec").arg(name).arg("--").args(args);
+        command.arg("__tailnet-exec").arg(name);
+        if stdin == RemoteStdin::Closed {
+            command.arg("--no-stdin");
+        }
+        command.arg("--").args(args);
         Ok(command)
     }
     #[cfg(not(feature = "tailnet"))]
     {
-        let _ = args;
+        let _ = (args, stdin);
         bail!("`ts://` hosts need babysit built with the tailnet feature");
     }
 }
 
-fn ssh_command(host: &str, args: &[String]) -> Result<Command> {
+fn ssh_command(host: &str, args: &[String], stdin: RemoteStdin) -> Result<Command> {
     validate_host(host)?;
     let ssh = std::env::var_os("BABYSIT_SSH").unwrap_or_else(|| "ssh".into());
     let mut command = Command::new(ssh);
+    command.arg("-T");
+    if stdin == RemoteStdin::Closed {
+        command.arg("-n");
+    }
     command
-        .arg("-T")
         .arg("-o")
         .arg("ServerAliveInterval=3")
         .arg("-o")
@@ -138,7 +234,6 @@ pub async fn verify(host: &str) -> Result<RemoteInfo> {
 
 pub async fn proxy(host: &str, args: &[String]) -> Result<i32> {
     let status = host_command(host, args)?
-        .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
@@ -1027,7 +1122,7 @@ mod tests {
 
     #[test]
     fn ssh_commands_bound_silent_connections_and_connection_attempts() {
-        let command = ssh_command("devbox", &["status".into()]).unwrap();
+        let command = ssh_command("devbox", &["status".into()], RemoteStdin::Forward).unwrap();
         let args = command
             .as_std()
             .get_args()
@@ -1046,6 +1141,76 @@ mod tests {
                 "ConnectTimeout=5",
             ]
         );
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_commands_that_read_stdin_forward_it() {
+        use RemoteStdin::{Closed, Forward};
+        let cases: &[(&[&str], RemoteStdin)] = &[
+            (&["events"], Forward),
+            (
+                &["events", "--namespace", "ns", "--interval", "1s"],
+                Forward,
+            ),
+            (&["__remote-bridge", "--session", "s1"], Forward),
+            (&["attach", "-s", "s1"], Forward),
+            (&["a", "-s", "s1", "--from-now"], Forward),
+            (&["run", "--", "sh"], Forward),
+            (
+                &["run", "--id", "x", "--detach", "--json", "--", "sh"],
+                Closed,
+            ),
+            (&["run", "-d", "--", "cat"], Closed),
+            (&["__remote-info"], Closed),
+            (&["list", "--json"], Closed),
+            (&["ls"], Closed),
+            (&["list", "--watch"], Closed),
+            (&["status", "-s", "s1", "--json"], Closed),
+            (&["log", "-s", "s1", "-f"], Closed),
+            (&["screenshot", "-s", "s1"], Closed),
+            (&["wait", "-s", "s1"], Closed),
+            (&["send", "-s", "s1", "text"], Closed),
+            (&["key", "-s", "s1", "Enter"], Closed),
+            (&["expect", "-s", "s1", "re"], Closed),
+            (&["wait-idle", "-s", "s1"], Closed),
+            (&["kill", "-s", "s1"], Closed),
+            (&["title", "-s", "s1", "--", "-t"], Closed),
+            // Unknown to this version (or not parseable): ssh's default.
+            (&["future-command"], Forward),
+            (&[], Forward),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(remote_stdin(&argv(args)), *expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn closed_stdin_transports_never_read_local_input() {
+        let args = |command: &Command| {
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let list = host_command("devbox", &argv(&["list", "--json"])).unwrap();
+        assert_eq!(args(&list)[..2], ["-T", "-n"]);
+        let events = host_command("devbox", &argv(&["events"])).unwrap();
+        assert!(!args(&events).iter().any(|arg| arg == "-n"));
+        #[cfg(feature = "tailnet")]
+        {
+            let list = host_command("ts://box", &argv(&["list", "--json"])).unwrap();
+            assert_eq!(
+                args(&list)[..4],
+                ["__tailnet-exec", "box", "--no-stdin", "--"]
+            );
+            let events = host_command("ts://box", &argv(&["events"])).unwrap();
+            assert_eq!(args(&events)[..3], ["__tailnet-exec", "box", "--"]);
+        }
     }
 
     #[test]

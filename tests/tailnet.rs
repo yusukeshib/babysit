@@ -449,3 +449,123 @@ async fn unknown_peer_and_missing_serve_are_transport_failures() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A command that never reads stdin gets none over ts://: the helper does not
+/// read the caller's stdin (a terminal in a background process group would
+/// stop it with SIGTTIN) and the remote command sees EOF at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_commands_that_ignore_stdin_do_not_forward_it() {
+    use std::io::{Seek, Write};
+    use tokio::io::AsyncWriteExt;
+    let home = short_home("tsnoin");
+    let _seen = fake_serve(&home);
+    // This "remote" babysit first reads its whole stdin, so it finishes only
+    // once the transport closes the remote stdin.
+    let remote_stdin = home.join("remote-stdin");
+    std::fs::write(
+        home.join("remote-babysit"),
+        format!(
+            "#!/bin/sh\ncat >> '{}'\nHOME='{}' exec '{}' \"$@\" </dev/null\n",
+            remote_stdin.display(),
+            home.display(),
+            bin().display()
+        ),
+    )
+    .unwrap();
+    let command = || {
+        let mut command = Command::new(bin());
+        command
+            .env("HOME", &home)
+            .env_remove("BABYSIT_NAMESPACE")
+            .env_remove("BABYSIT_SESSION_ID")
+            .args(["--host", "ts://box", "list", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        command
+    };
+    let check = |output: &Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            serde_json::json!([])
+        );
+    };
+
+    // A caller stdin that is written to but never closed.
+    let mut child = command()
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"must not be forwarded\n").await.unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("`list` over ts:// waited for stdin")
+        .unwrap();
+    drop(input);
+    check(&output);
+
+    // A caller stdin that is a file: its shared offset shows nothing read it.
+    let path = home.join("caller-stdin");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(b"must not be forwarded\n").unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let output = command()
+        .stdin(file.try_clone().unwrap())
+        .output()
+        .await
+        .unwrap();
+    check(&output);
+    assert_eq!(file.stream_position().unwrap(), 0, "caller stdin was read");
+    assert_eq!(std::fs::read(&remote_stdin).unwrap(), b"");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `events` reads sync requests from stdin, so ts:// still relays it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_events_still_forwards_sync_requests() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = short_home("tsev");
+    let _seen = fake_serve(&home);
+    let mut child = Command::new(bin())
+        .env("HOME", &home)
+        .env_remove("BABYSIT_NAMESPACE")
+        .env_remove("BABYSIT_SESSION_ID")
+        .args(["--host", "ts://box", "events", "--interval", "1h"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"{\"sync\":7}\n").await.unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut types = Vec::new();
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            types.push(event["type"].as_str().unwrap().to_owned());
+            if event["type"] == "synced" {
+                return event["sync"].as_u64();
+            }
+        }
+        None
+    })
+    .await
+    .expect("events did not answer the sync request");
+    assert_eq!(answered, Some(7), "events: {types:?}");
+    assert_eq!(types[..2], ["hello", "snapshot"]);
+    // stdin EOF ends the stream.
+    drop(input);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait())
+        .await
+        .expect("events did not end at stdin EOF")
+        .unwrap();
+    assert!(status.success());
+    let _ = std::fs::remove_dir_all(&home);
+}
