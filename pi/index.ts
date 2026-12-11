@@ -3170,9 +3170,67 @@ function sessionCliCommand(id: string, command: "log" | "attach"): string {
 	return commandFor(meta?.host ?? LOCAL_HOST, command, meta ? babysitIdOf(id, meta) : id);
 }
 
-/** The babysit:// URL that names a session, for apps that handle the scheme. */
+// This machine as other machines address it (`ts://<name>`), from the `host`
+// field of `babysit tailnet status --json`. Links are opened on other machines
+// (nursery on the Mac), where `local` would name the wrong host. Looked up once
+// when the extension starts; retried at most every SELF_HOST_RETRY_MS while
+// unavailable (no serve, not logged in), never per link.
+let selfHost: string | undefined;
+let selfHostCheckedAt: number | undefined;
+let selfHostLookup: Promise<boolean> | undefined;
+let selfHostChanged: (() => void) | undefined;
+const SELF_HOST_RETRY_MS = 5 * 60_000;
+
+/** The `ts://` host in `babysit tailnet status --json` output, if listening. */
+export function parseSelfHost(stdout: string): string | undefined {
+	try {
+		const status = JSON.parse(stdout) as { listening?: unknown; host?: unknown };
+		return status.listening === true && typeof status.host === "string" && /^ts:\/\/[^\s/]+$/.test(status.host)
+			? status.host
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Look up this machine's tailnet host unless known, in flight or recently tried. Resolves true when it changed. */
+export function startSelfHostLookup(): Promise<boolean> {
+	if (selfHost) return Promise.resolve(false);
+	if (selfHostLookup) return selfHostLookup;
+	if (selfHostCheckedAt !== undefined && Date.now() - selfHostCheckedAt < SELF_HOST_RETRY_MS) return Promise.resolve(false);
+	selfHostCheckedAt = Date.now();
+	selfHostLookup = bs(["tailnet", "status", "--json"], { signal: AbortSignal.timeout(10_000) })
+		.then((r) => {
+			const host = r.code === 0 ? parseSelfHost(r.stdout) : undefined;
+			selfHostCheckedAt = Date.now();
+			if (!host) return false;
+			selfHost = host;
+			selfHostChanged?.();
+			return true;
+		})
+		.catch(() => false)
+		.finally(() => {
+			selfHostLookup = undefined;
+		});
+	return selfHostLookup;
+}
+
+/** The host a link names: `local` becomes this machine's `ts://` host when known. */
+export function linkHost(host: string): string {
+	if (host !== LOCAL_HOST) return host;
+	if (selfHost) return selfHost;
+	// Only after the extension started a lookup: importing the module stays pure.
+	if (selfHostCheckedAt !== undefined) void startSelfHostLookup();
+	return LOCAL_HOST;
+}
+
+/**
+ * The babysit:// URL that names a session, for apps that handle the scheme.
+ * The host is absolute when possible (see linkHost), so the link works on
+ * whichever machine opens it.
+ */
 export function sessionLink(host: string, babysitId: string): string {
-	return `babysit://open?host=${encodeURIComponent(host)}&session=${encodeURIComponent(babysitId)}`;
+	return `babysit://open?host=${encodeURIComponent(linkHost(host))}&session=${encodeURIComponent(babysitId)}`;
 }
 
 /**
@@ -4496,6 +4554,9 @@ export default function (pi: ExtensionAPI) {
 		closeRegistryChannels();
 		hostBackoff.clear();
 		armPolling();
+		// Republish links once this machine's tailnet host is known.
+		selfHostChanged = () => runPollTick();
+		void startSelfHostLookup();
 		// Report an invalid PI_BABYSIT_ON_QUIT now, while the user can still see it.
 		quitPolicy((message) => (ctx.hasUI ? ctx.ui.notify(message, "warning") : console.error(message)));
 		const retentionDays = Number(process.env.PI_BABYSIT_RETENTION_DAYS ?? "3");

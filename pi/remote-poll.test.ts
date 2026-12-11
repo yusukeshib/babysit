@@ -101,7 +101,7 @@ assert(connects('alpha') <= 1, 'alpha dialed ' + connects('alpha') + ' times');
 // third failure defers the next attempt by 5s and the fourth by 10s.
 assert(connects('beta') >= 3 && connects('beta') <= 4, 'beta dialed ' + connects('beta') + ' times');
 // Local status is read from disk, never through the CLI.
-assert(!lines.some(l => l.startsWith('local ') && l !== 'local --version'), lines.join('\\n'));
+assert(!lines.some(l => l.startsWith('local ') && l !== 'local --version' && l !== 'local tailnet status --json'), lines.join('\\n'));
 assert.equal(messages.length, 0, JSON.stringify(messages));
 // The unreachable session stays unknown; the finished one never reappears as running.
 assert(statusText.includes('lost'), statusText);

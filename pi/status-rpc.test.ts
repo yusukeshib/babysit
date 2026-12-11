@@ -82,8 +82,10 @@ try {
  await new Promise(resolve => setTimeout(resolve, 1000));
  assert.equal(uiRequests.length, idleCount, 'no re-send while idle');
  const spawned = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n').filter(Boolean);
- // One resident registry stream and one log read for the completion; nothing per tick.
- assert.deepEqual(spawned, ['--version', 'events --namespace pi/rpc-test', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
+ // One self-host lookup (unavailable here, so links stay local and it is not retried per tick),
+ // one resident registry stream and one log read for the completion; nothing per tick.
+ assert.equal(spawned.filter(c => c === 'tailnet status --json').length, 1, spawned.join(', '));
+ assert.deepEqual(spawned.filter(c => c !== 'tailnet status --json'), ['--version', 'events --namespace pi/rpc-test', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
  await hooks.get('session_shutdown')({reason:'reload'}, ctx);
  shutDown = true;
  assert.equal(uiRequests.length, idleCount, 'shutdown with no status shown must not publish');

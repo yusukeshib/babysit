@@ -190,7 +190,11 @@ dials the peer, so it must run on the client too.
 `babysit hosts` lists the babysit nodes you can reach (same owner, untagged)
 and probes each one; `babysit list --all-hosts` runs `list` locally and on all
 of them (`--json` rows gain a `host` field). `babysit serve status` and
-`babysit tailnet status` show the service and the node's state.
+`babysit tailnet status` show the service and the node's state. Once the node
+listens, `babysit tailnet status --json` also has `host`: this machine as other
+machines address it (`ts://<name>`, as `babysit hosts` lists it). pi-babysit
+uses it in `babysit://` links to sessions on this machine, so the links work
+wherever they are opened; without it they name `local`.
 
 ## pi extension
 
