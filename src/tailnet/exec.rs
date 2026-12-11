@@ -285,10 +285,11 @@ async fn hang_up(pgid: Option<nix::unistd::Pid>) {
 
 /// Client side: send the header, relay stdio, and return the remote exit code
 /// (or [`TRANSPORT_FAILURE`] when the connection fails or the server refuses).
+/// With no `stdin`, the remote stdin is closed at once (like `ssh -n`).
 pub async fn client<S, I, O, E>(
     stream: S,
     header: &ExecHeader,
-    stdin: I,
+    stdin: Option<I>,
     mut stdout: O,
     mut stderr: E,
     keepalive: Keepalive,
@@ -305,11 +306,18 @@ where
         return TRANSPORT_FAILURE;
     }
     let (out, _writer) = spawn_frame_writer(write_half);
-    let stdin_out = out.clone();
-    tokio::spawn(async move {
-        pump(stdin, STDIN, None, stdin_out.clone()).await;
-        let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new()));
-    });
+    match stdin {
+        Some(stdin) => {
+            let stdin_out = out.clone();
+            tokio::spawn(async move {
+                pump(stdin, STDIN, None, stdin_out.clone()).await;
+                let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new()));
+            });
+        }
+        None => {
+            let _ = out.send(Frame::new(STDIN_EOF, Vec::new()));
+        }
+    }
 
     let mut incoming = spawn_frame_reader(read_half);
     let mut ticker = tokio::time::interval(keepalive.interval);
@@ -424,6 +432,13 @@ mod tests {
     }
 
     async fn run_with(header: &ExecHeader, stdin: &'static [u8]) -> (i32, Vec<u8>, Vec<u8>) {
+        run_input(header, Some(stdin)).await
+    }
+
+    async fn run_input(
+        header: &ExecHeader,
+        stdin: Option<&'static [u8]>,
+    ) -> (i32, Vec<u8>, Vec<u8>) {
         let (server, client_end) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
@@ -452,6 +467,18 @@ mod tests {
             assert_eq!(out, b"in\nxterm-test\n");
             assert_eq!(err, b"oops\n");
         }
+    }
+
+    /// Without stdin the remote command reads EOF at once, as with `ssh -n`.
+    #[tokio::test]
+    async fn no_stdin_closes_the_remote_stdin_at_once() {
+        let header = header("cat; echo done");
+        let (code, out, err) =
+            tokio::time::timeout(Duration::from_secs(10), run_input(&header, None))
+                .await
+                .expect("the remote command never saw stdin EOF");
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(out, b"done\n");
     }
 
     /// Mixed compressible text and noise, so both zstd paths are exercised.
@@ -614,7 +641,7 @@ mod tests {
         let code = client(
             client_end,
             &header("exit 9"),
-            tokio::io::empty(),
+            Some(tokio::io::empty()),
             &mut out,
             &mut err,
             Keepalive::default(),
@@ -643,7 +670,7 @@ mod tests {
         let code = client(
             client_end,
             &header("exit 0"),
-            tokio::io::empty(),
+            Some(tokio::io::empty()),
             Vec::new(),
             &mut err,
             Keepalive::default(),
@@ -673,7 +700,7 @@ mod tests {
                 client(
                     client_end,
                     &header,
-                    stdin_r,
+                    Some(stdin_r),
                     out_w,
                     err_w,
                     Keepalive::default(),
@@ -723,7 +750,7 @@ mod tests {
         let code = client(
             client_end,
             &bad,
-            tokio::io::empty(),
+            Some(tokio::io::empty()),
             Vec::new(),
             &mut err,
             Keepalive::default(),
@@ -778,7 +805,7 @@ mod tests {
         let code = client(
             client_end,
             &header("exit 0"),
-            tokio::io::empty(),
+            Some(tokio::io::empty()),
             Vec::new(),
             &mut err,
             fast,

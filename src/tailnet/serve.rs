@@ -698,8 +698,10 @@ async fn connect_local(bs: &Babysit) -> Result<UnixStream> {
 }
 
 /// `__tailnet-exec <name> -- <args>`: the ssh stand-in for `ts://<name>`.
-/// Returns the remote exit code, or 255 on any transport failure.
-pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>) -> i32 {
+/// Returns the remote exit code, or 255 on any transport failure. Without
+/// `forward_stdin`, stdin is never read and the remote command gets EOF at
+/// once (see `remote::RemoteStdin`).
+pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_stdin: bool) -> i32 {
     let peer = super::node_name(name);
     let stream = match open_exec(bs, &peer).await {
         Ok(stream) => stream,
@@ -717,7 +719,7 @@ pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>) -> i32 {
     exec::client(
         stream,
         &header,
-        tokio::io::stdin(),
+        forward_stdin.then(tokio::io::stdin),
         tokio::io::stdout(),
         tokio::io::stderr(),
         Keepalive::default(),

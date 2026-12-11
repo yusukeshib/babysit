@@ -460,15 +460,19 @@ async fn run() -> Result<()> {
             Ok(())
         }
         cli::Command::RemoteBridge { sel } => remote::bridge(&bs, sel.session).await,
-        cli::Command::TailnetExec { name, args } => {
+        cli::Command::TailnetExec {
+            name,
+            no_stdin,
+            args,
+        } => {
             #[cfg(feature = "tailnet")]
             {
-                let code = babysit::tailnet::serve::exec_helper(&bs, &name, args).await;
+                let code = babysit::tailnet::serve::exec_helper(&bs, &name, args, !no_stdin).await;
                 std::process::exit(code);
             }
             #[cfg(not(feature = "tailnet"))]
             {
-                let _ = (name, args);
+                let _ = (name, no_stdin, args);
                 eprintln!("babysit: built without the tailnet feature");
                 std::process::exit(255);
             }

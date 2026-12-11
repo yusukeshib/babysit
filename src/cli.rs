@@ -125,6 +125,9 @@ pub enum Command {
     #[command(name = "__tailnet-exec", hide = true)]
     TailnetExec {
         name: String,
+        /// Do not read stdin; the remote command sees EOF at once (`ssh -n`)
+        #[arg(long)]
+        no_stdin: bool,
         #[arg(last = true)]
         args: Vec<String>,
     },

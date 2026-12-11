@@ -68,6 +68,7 @@ while True:
         .unwrap();
         r#"#!/bin/sh
 [ "$1" = "-T" ] && shift
+[ "$1" = "-n" ] && shift
 while [ "$1" = "-o" ]; do shift 2; done
 [ "$1" = "--" ] && shift
 shift
@@ -80,6 +81,7 @@ exec sh -c "$cmd"
     } else {
         r#"#!/bin/sh
 [ "$1" = "-T" ] && shift
+[ "$1" = "-n" ] && shift
 while [ "$1" = "-o" ]; do shift 2; done
 [ "$1" = "--" ] && shift
 shift
@@ -108,6 +110,7 @@ fn fake_ssh_creation_drop(root: &Path) -> PathBuf {
         &path,
         r#"#!/bin/sh
 [ "$1" = "-T" ] && shift
+[ "$1" = "-n" ] && shift
 while [ "$1" = "-o" ]; do shift 2; done
 [ "$1" = "--" ] && shift
 shift
@@ -561,5 +564,110 @@ fn no_reconnect_returns_on_transport_loss_and_leaves_session_running() {
         "transport loss must not kill the worker"
     );
     let _ = cli(&root, &ssh, &["--host", "user@fake", "wait", "-s", &id]);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// An ssh stand-in that records its arguments and, like a real ssh relaying
+/// input, reads all of its stdin before the remote command ends.
+fn fake_ssh_reading_stdin(root: &Path) -> PathBuf {
+    let path = root.join("fake-ssh-reading");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_ARGS"
+cat > "$FAKE_STDIN"
+[ "$1" = "-T" ] && shift
+[ "$1" = "-n" ] && shift
+while [ "$1" = "-o" ]; do shift 2; done
+[ "$1" = "--" ] && shift
+shift
+exec sh -c "$1" </dev/null
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+/// A command that never reads stdin gets none over ssh (`-n`, stdin from
+/// /dev/null): with a caller's stdin that never ends (a terminal in a
+/// background process group stops the reader with SIGTTIN instead), it still
+/// returns at once.
+#[test]
+fn commands_that_ignore_stdin_do_not_forward_it() {
+    let root = temp_root("no-stdin");
+    let ssh = fake_ssh_reading_stdin(&root);
+    let args = root.join("ssh-args");
+    let forwarded = root.join("ssh-stdin");
+    let mut child = cli_command(&root, &ssh)
+        .env("FAKE_ARGS", &args)
+        .env("FAKE_STDIN", &forwarded)
+        .args(["--host", "user@fake", "list", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Written but never closed while the command runs.
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"must not be forwarded\n").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("`list` over ssh waited for stdin");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    drop(input);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        serde_json::json!([])
+    );
+    let recorded = fs::read_to_string(&args).unwrap();
+    assert!(recorded.starts_with("-T -n "), "ssh arguments: {recorded}");
+    assert_eq!(fs::read(&forwarded).unwrap(), b"");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// `events` reads sync requests from stdin, so ssh still relays it.
+#[test]
+fn events_still_forwards_sync_requests_over_ssh() {
+    let root = temp_root("events-stdin");
+    let ssh = fake_ssh(&root, false);
+    let mut child = cli_command(&root, &ssh)
+        .args(["--host", "user@fake", "events", "--interval", "1h"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"{\"sync\":7}\n").unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut types = Vec::new();
+    loop {
+        let line = lines
+            .next()
+            .expect("events ended before answering the sync request")
+            .unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        types.push(event["type"].as_str().unwrap().to_owned());
+        if event["type"] == "synced" {
+            assert_eq!(event["sync"], 7);
+            break;
+        }
+    }
+    assert_eq!(types[..2], ["hello", "snapshot"]);
+    // stdin EOF ends the stream.
+    drop(input);
+    let status = child.wait().unwrap();
+    assert!(status.success());
     let _ = fs::remove_dir_all(root);
 }
