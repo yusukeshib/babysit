@@ -243,11 +243,11 @@ reusable idle agents:
 ⧉ $ Run regression tests · @ Review the authentication…
 ```
 
-`$` marks a process and `@` a subagent. Each item is the session's description
-(older sessions fall back to their command or task) on one line, truncated to 24
+`$` marks a process and `@` a subagent. Each item is the session's name as nursery shows it: its babysit
+title (the recorded description), or the babysit session id when there is none, on one line, truncated to 24
 columns with `…`; there is no elapsed time, so the line changes only when a session
 starts or ends, and Pi truncates the whole line to the terminal width.
-Each item links to `babysit://open?host=<host>&session=<id>` (the session's
+Each name links to `babysit://open?host=<host>&session=<id>` (the session's
 host and babysit id, both percent-encoded): clicking it opens the session in
 an app that handles the `babysit` URL scheme (for example nursery), on the
 machine running Pi. In the TUI the links are emitted only when the terminal

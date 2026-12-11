@@ -290,7 +290,7 @@ test("status items link to their session by percent-encoded babysit:// URL", () 
 	expect(sessionLink(LOCAL_HOST, "job")).toBe("babysit://open?host=local&session=job");
 	const link = sessionLink("ts://yusuke-t4", "review-1");
 	const text = sessionStatusText([{ kind: "subagent", title: "Review", link }, { kind: "process", title: "Build" }]);
-	expect(text).toBe(`⧉ \x1b]8;;${link}\x1b\\@ Review\x1b]8;;\x1b\\ · $ Build`);
+	expect(text).toBe(`⧉ @ \x1b]8;;${link}\x1b\\Review\x1b]8;;\x1b\\ · $ Build`);
 	expect(visibleWidth(text!)).toBe("⧉ @ Review · $ Build".length);
 });
 

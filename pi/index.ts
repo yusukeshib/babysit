@@ -3019,7 +3019,7 @@ export interface SessionStatusItem {
 /**
  * The status text for the active sessions: `⧉ $ build · @ review`, where `$`
  * marks a process and `@` a subagent. Each title is one line truncated to
- * SESSION_STATUS_TITLE_WIDTH columns; an item with a link is an OSC 8
+ * SESSION_STATUS_TITLE_WIDTH columns; with a link, the title is an OSC 8
  * hyperlink. Undefined when nothing is active, which clears the status.
  */
 export function sessionStatusText(items: SessionStatusItem[]): string | undefined {
@@ -3030,8 +3030,7 @@ export function sessionStatusText(items: SessionStatusItem[]): string | undefine
 		const shown = visibleWidth(title) <= SESSION_STATUS_TITLE_WIDTH
 			? title
 			: `${sliceByColumn(title, 0, SESSION_STATUS_TITLE_WIDTH - 1, true)}…`;
-		const text = `${item.kind === "subagent" ? "@" : "$"} ${shown}`;
-		return item.link ? hyperlink(text, item.link) : text;
+		return `${item.kind === "subagent" ? "@" : "$"} ${item.link ? hyperlink(shown, item.link) : shown}`;
 	});
 	return `⧉ ${rendered.join(" · ")}`;
 }
@@ -4142,7 +4141,9 @@ export default function (pi: ExtensionAPI) {
 		const items = activeSessions(all, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionStatusItem => {
 			const meta = readMeta(session.id);
 			const isSubagent = meta?.kind === "subagent";
-			const title = meta?.description?.trim() || (isSubagent ? meta?.task : meta?.command) || session.id;
+			// The name nursery shows: the babysit title (set from the recorded
+			// description), else the babysit session id.
+			const title = meta?.description?.trim() || (meta ? babysitIdOf(session.id, meta) : session.id);
 			return {
 				kind: isSubagent ? "subagent" : "process",
 				title,

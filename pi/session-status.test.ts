@@ -61,7 +61,7 @@ const until=async(predicate,what)=>{for(let i=0;i<100&&!predicate();i++) await n
 await hooks.get('session_start')({},ctx);
 // Newest first (none has a start time here, so by id); \`$\` is a process, \`@\` a subagent.
 await until(()=>statuses.length>0,'the poller must publish the status');
-assert.deepEqual(statuses,[['pi-babysit','⧉ $ Remote build · $ Build locally · @ Legacy agent task']]);
+assert.deepEqual(statuses,[['pi-babysit','⧉ $ Remote build · $ Build locally · @ local-agent']]);
 // Process logs are never read for the status.
 assert(!read().calls.some(c=>c.args.includes('log')&&!c.args.includes('--raw')),'status must not read process logs');
 // Ticks with the same sessions publish nothing more.
@@ -70,11 +70,12 @@ assert.equal(statuses.length,1);
 // With hyperlink support each item links to its session on its host.
 hyperlinks=true;
 await until(()=>statuses.length>1,'enabling links must republish');
-const link=(host,id,text)=>'\\x1b]8;;babysit://open?host='+host+'&session='+id+'\\x1b\\\\'+text+'\\x1b]8;;\\x1b\\\\';
+const link=(host,id,glyph,text)=>glyph+' \\x1b]8;;babysit://open?host='+host+'&session='+id+'\\x1b\\\\'+text+'\\x1b]8;;\\x1b\\\\';
 assert.deepEqual(statuses[1],['pi-babysit','⧉ '+[
- link('user%40server',"remote-it's",'$ Remote build'),
- link('local',"process'quoted",'$ Build locally'),
- link('local','local-agent','@ Legacy agent task'),
+ link('user%40server',"remote-it's",'$','Remote build'),
+ link('local',"process'quoted",'$','Build locally'),
+ // Without a description the name is the babysit session id.
+ link('local','local-agent','@','local-agent'),
 ].join(' · ')]);
 await new Promise(r=>setTimeout(r,500));
 assert.equal(statuses.length,2);
