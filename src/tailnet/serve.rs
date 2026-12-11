@@ -133,6 +133,9 @@ async fn supervise(
     socket: PathBuf,
 ) {
     let node = shared.status.lock().unwrap().node.clone();
+    if let Some(warning) = super::service::outdated_unit_warning() {
+        log(format!("warning: {warning}"));
+    }
     log(format!("starting node {node}"));
     match Device::new(&config, auth_key).await {
         Ok(device) => {

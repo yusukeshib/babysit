@@ -45,6 +45,9 @@ pub fn systemd_unit(exe: &Path, path: &str) -> String {
          Environment=\"PATH={path}\"\n\
          Restart=always\n\
          RestartSec=3\n\
+         # Sessions started through serve belong to their own workers: a\n\
+         # restart or stop ends serve only, never them.\n\
+         KillMode=process\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -96,6 +99,24 @@ fn launchd_path() -> Result<PathBuf> {
 
 fn launchd_domain() -> String {
     format!("gui/{}", nix::unistd::Uid::effective().as_raw())
+}
+
+/// Why the installed systemd unit would take sessions down with serve, if it
+/// would: a unit written before `KillMode=process` kills the whole cgroup on
+/// restart, including sessions started through serve.
+pub fn outdated_unit_warning() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let unit = systemd_path().ok()?;
+    let text = std::fs::read_to_string(&unit).ok()?;
+    (!text.lines().any(|l| l.trim() == "KillMode=process")).then(|| {
+        format!(
+            "{} has no KillMode=process: restarting serve also kills sessions started \
+             through it; run `babysit serve install` to update it",
+            unit.display()
+        )
+    })
 }
 
 pub fn install(bs: &Babysit) -> Result<()> {
@@ -195,6 +216,7 @@ mod tests {
         assert!(unit.contains("ExecStart=\"/home/u/.cargo/bin/babysit\" serve"));
         assert!(unit.contains("Environment=\"PATH=/a:/b\""));
         assert!(unit.contains("Restart=always"));
+        assert!(unit.lines().any(|l| l == "KillMode=process"));
         let plist = launchd_plist(
             Path::new("/opt/homebrew/bin/babysit"),
             "/x&y",
