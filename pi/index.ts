@@ -44,7 +44,7 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { copyToClipboard, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Box, Markdown, Text, truncateToWidth, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Box, getCapabilities, hyperlink, Markdown, Text, truncateToWidth, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents";
@@ -3062,7 +3062,10 @@ export interface WidgetSessionDisplay {
 	id: string;
 	header: string;
 	description?: string;
+	link?: string;
 }
+
+const linked = (text: string, url: string | undefined) => (url ? hyperlink(text, url) : text);
 
 /** Running-session list with an optional copy-log icon; never reads logs. */
 export function createWidgetComponent(
@@ -3122,9 +3125,9 @@ export function createWidgetComponent(
 				if (onCopy && renderedWidth >= 3) {
 					const content = truncateToWidth(text, renderedWidth - 2, "…");
 					copyTargets.set(lines.length, session.id);
-					lines.push(`${content}${" ".repeat(renderedWidth - 1 - visibleWidth(content))}${feedback.get(session.id)?.icon ?? "⧉"}`);
+					lines.push(`${linked(content, session.link)}${" ".repeat(renderedWidth - 1 - visibleWidth(content))}${feedback.get(session.id)?.icon ?? "⧉"}`);
 				} else {
-					lines.push(truncateToWidth(text, renderedWidth, "…"));
+					lines.push(linked(truncateToWidth(text, renderedWidth, "…"), session.link));
 				}
 			}
 			return lines;
@@ -3171,6 +3174,11 @@ export function widgetCopyCommand(id: string): string {
 	const meta = readMeta(id);
 	if (meta?.kind === "subagent") return `${sessionCliCommand(id, "log")} --raw --follow | pi-tail`;
 	return sessionCliCommand(id, "log");
+}
+
+/** The babysit:// URL that names a session, for apps that handle the scheme. */
+function sessionLink(host: string, babysitId: string): string {
+	return `babysit://open?host=${encodeURIComponent(host)}&session=${encodeURIComponent(babysitId)}`;
 }
 
 function attachCmd(id: string): string {
@@ -4285,6 +4293,10 @@ export default function (pi: ExtensionAPI) {
 					+ (host ? ` · host: ${host}` : "")
 					+ (session.transportError ? " · status unknown" : ""),
 				description: description ? theme.fg("warning", theme.bold(escapeCommandForDisplay(description))) : undefined,
+				// The link opens on the machine running pi, in whatever app handles babysit:// URLs.
+				link: meta && getCapabilities().hyperlinks
+					? sessionLink(host ?? LOCAL_HOST, babysitIdOf(id, meta))
+					: undefined,
 			};
 		});
 		if (!sessionWidget) {

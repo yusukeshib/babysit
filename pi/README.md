@@ -247,7 +247,10 @@ The command names the session's babysit id
 (plus `--host` for SSH hosts), without executing the command or changing
 the input buffer. The icon changes in place: `…` while copying, `✓` on success,
 or `!` on failure. The result stays visible for two seconds before returning to
-`⧉`, including across list refreshes. Only the icon is clickable; rows never expand.
+`⧉`, including across list refreshes. When the terminal supports hyperlinks, the
+row text links to `babysit://open?host=<host>&session=<id>` (both values
+percent-encoded); an app that handles the `babysit` URL scheme (e.g. nursery)
+opens the session. Rows never expand.
 There is no paging, all/running toggle, keyboard handling, or log fetching. Very narrow widgets omit the icon.
 Finished sessions disappear from the widget. Without mouse support, or for finished
 sessions, use the keyboard picker `/babysit`; its snapshot includes the log command
