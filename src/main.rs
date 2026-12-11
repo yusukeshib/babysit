@@ -322,7 +322,13 @@ async fn run() -> Result<()> {
                 bail!("built without the tailnet feature");
             }
         }
-        cli::Command::Events { ns, interval } => bs.events(&ns.filter()?, &interval).await,
+        cli::Command::Events { ns, interval } => {
+            bs.events(&ns.filter()?, &interval).await?;
+            // tokio's stdin reader is a blocking thread that would keep the
+            // process alive until the client closes stdin; a stream that ended
+            // on its own (babysit was upgraded) must exit now.
+            std::process::exit(0)
+        }
         cli::Command::Status { sel, json } => bs.status(sel.session, json).await,
         cli::Command::Log {
             sel,

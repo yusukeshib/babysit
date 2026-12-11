@@ -16,6 +16,7 @@ mod cache;
 pub mod cli;
 pub mod control;
 mod events;
+pub mod exe;
 pub mod pane;
 pub mod paths;
 pub mod pi;

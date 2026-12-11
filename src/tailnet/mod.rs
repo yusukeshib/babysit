@@ -10,8 +10,6 @@ pub mod serve;
 pub mod service;
 
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
 
 /// TCP port `babysit serve` listens on, on its tailnet address only.
 pub const PORT: u16 = 7447;
@@ -139,31 +137,7 @@ pub struct Status {
     pub listening: bool,
 }
 
-/// A path to the running babysit that survives upgrades: argv[0] resolved
-/// through `PATH` without following symlinks (a Homebrew symlink keeps
-/// pointing at the current version), else `current_exe()`.
-pub fn stable_exe() -> PathBuf {
-    let argv0 = std::env::args_os().next();
-    argv0
-        .and_then(|argv0| resolve_argv0(&argv0, std::env::var_os("PATH")))
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("babysit"))
-}
-
-fn resolve_argv0(argv0: &OsString, path: Option<OsString>) -> Option<PathBuf> {
-    let candidate = Path::new(argv0);
-    if candidate.components().count() > 1 {
-        let absolute = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            std::env::current_dir().ok()?.join(candidate)
-        };
-        return absolute.is_file().then_some(absolute);
-    }
-    std::env::split_paths(&path?)
-        .map(|dir| dir.join(candidate))
-        .find(|full| full.is_absolute() && full.is_file())
-}
+pub use crate::exe::stable_exe;
 
 #[cfg(test)]
 mod tests {
@@ -202,23 +176,5 @@ mod tests {
         assert!(authorize(&me, Some(&tagged)).is_err());
         assert!(authorize(&me, None).is_err());
         assert!(authorize(&tagged, Some(&tagged)).is_err());
-    }
-
-    #[test]
-    fn argv0_resolves_through_path_without_canonicalizing() {
-        let dir = std::env::temp_dir().join(format!("babysit-argv0-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("babysit-fake");
-        std::fs::write(&exe, "").unwrap();
-        let resolved = resolve_argv0(&"babysit-fake".into(), Some(dir.clone().into_os_string()));
-        assert_eq!(resolved, Some(exe.clone()));
-        assert_eq!(
-            resolve_argv0(&exe.clone().into_os_string(), None),
-            Some(exe)
-        );
-        assert_eq!(
-            resolve_argv0(&"missing".into(), Some(dir.into_os_string())),
-            None
-        );
     }
 }

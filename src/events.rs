@@ -37,9 +37,17 @@ impl Babysit {
         .await?;
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A stream outlives upgrades; once babysit is replaced on disk, end it
+        // so the client reconnects to the new version (and its new fields).
+        let exe = crate::exe::ExeWatch::new();
         loop {
             let sync = tokio::select! {
-                _ = ticker.tick() => None,
+                _ = ticker.tick() => {
+                    if exe.replaced() {
+                        return Ok(());
+                    }
+                    None
+                }
                 line = input.next_line() => {
                     let Some(line) = line? else { return Ok(()); };
                     match serde_json::from_str::<SyncRequest>(&line) {
