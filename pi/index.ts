@@ -860,7 +860,54 @@ export function shouldTerminateSessionsOnShutdown(reason: string | undefined): b
 	return reason === "quit";
 }
 
-async function terminateRunningSessions(): Promise<void> {
+/**
+ * What a real Pi quit does with this Pi session's workers
+ * (`PI_BABYSIT_ON_QUIT`): `keep` (default) terminates only workers that would
+ * otherwise never end; `terminate` terminates every worker in the namespace.
+ */
+export type QuitPolicy = "keep" | "terminate";
+
+export function parseQuitPolicy(raw: string | undefined): { policy: QuitPolicy; warning?: string } {
+	const value = raw?.trim().toLowerCase() ?? "";
+	if (value === "" || value === "keep") return { policy: "keep" };
+	if (value === "terminate") return { policy: "terminate" };
+	return {
+		policy: "keep",
+		warning: `pi-babysit: ignoring PI_BABYSIT_ON_QUIT=${JSON.stringify(raw)} (expected "keep" or "terminate"); using "keep".`,
+	};
+}
+
+let quitPolicyWarned = false;
+
+/** The configured quit policy; an invalid value is reported once per process. */
+function quitPolicy(warn: (message: string) => void): QuitPolicy {
+	const { policy, warning } = parseQuitPolicy(process.env.PI_BABYSIT_ON_QUIT);
+	if (warning && !quitPolicyWarned) {
+		quitPolicyWarned = true;
+		warn(warning);
+	}
+	return policy;
+}
+
+/**
+ * Whether a running worker is terminated when Pi quits. Under `keep`, a worker
+ * that ends on its own is left running: a process with an absolute timeout,
+ * and a subagent that finishes its task and then self-reaps after its idle
+ * grace or stops at its absolute timeout. A process started with
+ * `timeout: "none"` (or metadata from versions that did not record the
+ * timeout), a subagent with neither a timeout nor idle reaping, and a worker
+ * without pi-babysit metadata are terminated so nothing unbounded outlives Pi.
+ */
+export function terminatedOnQuit(
+	meta: Pick<Meta, "kind" | "timeoutMs" | "reapAfter"> | undefined,
+	policy: QuitPolicy,
+): boolean {
+	if (policy === "terminate" || !meta) return true;
+	if (meta.timeoutMs !== undefined) return false;
+	return meta.kind !== "subagent" || parseDurMs(meta.reapAfter) === null;
+}
+
+async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
 	let listed: Awaited<ReturnType<typeof listSessions>>;
 	try {
 		listed = await listSessions();
@@ -884,9 +931,10 @@ async function terminateRunningSessions(): Promise<void> {
 	// A namespace may contain many independent commands and agents. Terminate
 	// them concurrently so quitting Pi does not wait for serial kill timeouts.
 	// allSettled ensures one unreachable worker cannot skip cleanup for others.
+	const metadata = new Map(trackedMetadata().map(({ id, meta }) => [id, meta]));
 	await Promise.allSettled(
 		listed.sessions
-			.filter((session) => session.state === "running")
+			.filter((session) => session.state === "running" && terminatedOnQuit(metadata.get(session.id), policy))
 			.map(async (session) => {
 				if (session.transportError) {
 					console.error(`Babysit shutdown cleanup unknown for ${session.id}: ${session.transportError}`);
@@ -4382,6 +4430,8 @@ export default function (pi: ExtensionAPI) {
 		closeRegistryChannels();
 		hostBackoff.clear();
 		armPolling();
+		// Report an invalid PI_BABYSIT_ON_QUIT now, while the user can still see it.
+		quitPolicy((message) => (ctx.hasUI ? ctx.ui.notify(message, "warning") : console.error(message)));
 		const retentionDays = Number(process.env.PI_BABYSIT_RETENTION_DAYS ?? "3");
 		if (
 			!automaticGcRan &&
@@ -4491,9 +4541,11 @@ export default function (pi: ExtensionAPI) {
 		pollCtx = undefined;
 		// Pi also emits session_shutdown while hot-reloading and switching sessions.
 		// Preserve detached work for those lifecycle transitions; only a real Pi
-		// quit owns and terminates every worker in the current session namespace.
+		// quit terminates workers in the current session namespace: by default only
+		// the ones that would never end, or all of them with
+		// PI_BABYSIT_ON_QUIT=terminate.
 		if (shouldTerminateSessionsOnShutdown(event?.reason)) {
-			await terminateRunningSessions();
+			await terminateSessionsOnQuit(quitPolicy((message) => console.error(message)));
 		}
 		clearTaskProgress();
 		closeRegistryChannels();

@@ -124,7 +124,8 @@ const recovered=read(); recovered.offline=false; Object.assign(recovered.session
 await new Promise(r=>setTimeout(r,8200)); assert.equal(messages.length,1,JSON.stringify(messages)); assert(JSON.stringify(messages).includes('uncertain')); assert(JSON.stringify(messages).includes('alpha'));
 await hooks.get('session_shutdown')({reason:'reload'});
 // A failed local registry must not skip reachable tracked remote cleanup.
-set({finish:false}); const shutdown=await call('run',{host:'beta',name:'shutdown-remote',command:'sleep 10',continueAfterStart:true}); assert(!shutdown.isError,JSON.stringify(shutdown)); const shutdownMeta=JSON.parse(fs.readFileSync(root+'/fake/meta/shutdown-remote.json','utf8')); set({localBroken:true}); const cleanupErrors=[]; const originalError=console.error; console.error=(...args)=>cleanupErrors.push(args.join(' ')); try {await hooks.get('session_shutdown')({reason:'quit'});} finally {console.error=originalError;}
+// Only an unbounded worker is terminated on quit by default.
+set({finish:false}); const shutdown=await call('run',{host:'beta',name:'shutdown-remote',command:'sleep 10',timeout:'none',continueAfterStart:true}); assert(!shutdown.isError,JSON.stringify(shutdown)); const shutdownMeta=JSON.parse(fs.readFileSync(root+'/fake/meta/shutdown-remote.json','utf8')); set({localBroken:true}); const cleanupErrors=[]; const originalError=console.error; console.error=(...args)=>cleanupErrors.push(args.join(' ')); try {await hooks.get('session_shutdown')({reason:'quit'});} finally {console.error=originalError;}
 assert.equal(read().sessions.beta[shutdownMeta.babysitId].state,'killed'); assert(cleanupErrors.some(text=>text.includes('Babysit shutdown cleanup unknown on this machine')&&text.includes('cannot read babysit registry')),JSON.stringify(cleanupErrors)); assert(!read().calls.some(c=>c.args.includes('-s')&&c.args[c.args.indexOf('-s')+1]==='manual')); console.log('remote scenarios passed');
 `);
  try {
