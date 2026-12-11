@@ -29,6 +29,7 @@ pub mod sub;
 pub mod tailnet;
 #[cfg(feature = "upgrade")]
 pub mod upgrade;
+mod watch;
 
 pub use paths::Babysit;
 pub use session::SessionInfo;

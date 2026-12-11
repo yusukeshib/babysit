@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Static metadata, written once at session start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,6 +625,19 @@ pub async fn clear_note(bs: &Babysit, id: &str) -> Result<()> {
 /// marker's contents change, so each write stores unique contents. Call it
 /// after the change itself.
 pub(crate) async fn mark_registry_changed(bs: &Babysit) -> Result<()> {
+    write_marker(&bs.registry_marker_path()).await
+}
+
+/// Like [`mark_registry_changed`], after removing sessions: streams then also
+/// re-check sessions outside their namespace, one of which a new session may
+/// have replaced under the same id (and inode number) in the meantime.
+pub(crate) async fn mark_registry_removed(bs: &Babysit) -> Result<()> {
+    write_marker(&bs.registry_removal_marker_path()).await?;
+    mark_registry_changed(bs).await
+}
+
+/// Store unique contents in a marker file.
+async fn write_marker(path: &Path) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -631,8 +645,7 @@ pub(crate) async fn mark_registry_changed(bs: &Babysit) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let count = WRITES.fetch_add(1, Ordering::Relaxed);
-    let path = bs.registry_marker_path();
-    tokio::fs::write(&path, format!("{} {nanos} {count}\n", std::process::id()))
+    tokio::fs::write(path, format!("{} {nanos} {count}\n", std::process::id()))
         .await
         .with_context(|| format!("writing {}", path.display()))
 }

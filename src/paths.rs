@@ -114,6 +114,13 @@ impl Babysit {
         self.root.join("registry.changed")
     }
 
+    /// `<root>/registry.removed` — rewritten after sessions are removed, so
+    /// streams re-check out-of-scope sessions (whose ids a new session may
+    /// reuse) only then, not on every note or title.
+    pub(crate) fn registry_removal_marker_path(&self) -> PathBuf {
+        self.root.join("registry.removed")
+    }
+
     /// `<root>/list-cache.json` — parsed files of finished sessions, each
     /// valid while its files' stamps match (see `cache.rs`).
     pub(crate) fn list_cache_path(&self) -> PathBuf {
