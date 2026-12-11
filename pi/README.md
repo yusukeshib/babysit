@@ -298,6 +298,20 @@ active it is cleared once and re-sending stops. In RPC mode the items always car
 render OSC 8 show them, others can strip the escape sequences. Background
 completion notifications and actionable warnings/errors remain enabled.
 
+Every result of `babysit_run`, `babysit_check`, `babysit_wait`, `babysit_send`,
+and `babysit_kill`, partial updates included, carries `details.links`: an array
+of `{ "text": "<session id>", "url": "babysit://open?host=…&session=…" }`, one
+entry per session the call concerns. That is the started session for
+`babysit_run`, the sessions named by `id` / `ids` for the other tools, and the
+listed sessions (at most 20) for `babysit_check` without an id. `text` is the
+session id the tools use; `url` is the same link the status line uses, with the
+session's host. A call that names known sessions publishes them at once as a
+partial update with empty content, and a started session is announced the same
+way, so a client can link a long wait or a foreground run while it is still running.
+`links` is absent when no session is known (for example when validation fails
+before a session starts). RPC clients may show these links; they are not part
+of the tool content the model sees, and the TUI does not render them.
+
 Subagents run in RPC mode with normal Pi session persistence enabled, using
 Pi's configured session storage (by default `~/.pi/agent/sessions/`). Each worker
 has its own Pi session, separate from the parent and from babysit's output log.
