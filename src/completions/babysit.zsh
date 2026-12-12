@@ -99,6 +99,7 @@ _babysit() {
                 'log:Show recent output from the wrapped command'
                 'screenshot:Capture the current visible screen'
                 'cat:Print a file on the host'
+                'put:Write stdin to a new file for a session'
                 'restart:Restart the wrapped command'
                 'kill:Terminate the wrapped command'
                 'send:Send text to the wrapped command stdin'
@@ -179,6 +180,11 @@ _babysit() {
                     _arguments \
                         '--session[Resolve a relative path in this session directory]:session:__babysit_sessions' \
                         ':file:_files'
+                    ;;
+                put)
+                    _arguments \
+                        '--session[The session the file is for]:session:__babysit_sessions' \
+                        ':name: '
                     ;;
                 send|type)
                     _arguments \
@@ -290,7 +296,7 @@ _babysit() {
                         local -a helpcmds
                         # shellcheck disable=SC2034  # used by _describe below
                         helpcmds=(
-                            run list status log screenshot cat send key expect
+                            run list status log screenshot cat put send key expect
                             wait-idle wait resize flag unflag title restart kill
                             attach detach prune upgrade hosts serve tailnet pi config
                         )

@@ -184,6 +184,59 @@ fn direct_ssh_destination_runs_remote_commands() {
 }
 
 #[test]
+fn put_over_ssh_forwards_stdin_to_the_remote_file() {
+    let root = temp_root("put-host");
+    let ssh = fake_ssh(&root, false);
+    let started = cli(
+        &root,
+        &ssh,
+        &[
+            "--host",
+            "user@fake",
+            "run",
+            "-d",
+            "--json",
+            "--",
+            "sleep",
+            "30",
+        ],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let id = serde_json::from_slice::<Value>(&started.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bytes: Vec<u8> = (0..=255u8).collect();
+    let mut child = cli_command(&root, &ssh)
+        .args(["--host", "user@fake", "put", "-s", &id, "--", "up.bin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let path = PathBuf::from(printed.trim_end_matches('\n'));
+    assert!(path.ends_with(format!(".babysit/uploads/{id}/up.bin")));
+    assert!(path.starts_with(root.join("remote-home")));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    let _ = cli(&root, &ssh, &["--host", "user@fake", "kill", "-s", &id]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn remote_run_forwards_the_title_and_title_command_is_proxied() {
     let root = temp_root("title");
     let ssh = fake_ssh(&root, false);

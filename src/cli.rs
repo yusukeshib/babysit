@@ -320,6 +320,19 @@ pub enum Command {
         /// The file to print
         path: String,
     },
+    /// Write stdin to a new file for a session on this host (with `--host`,
+    /// on that host) and print its absolute path
+    ///
+    /// The file is `~/.babysit/uploads/<session id>/NAME`. An existing file
+    /// is never replaced: the new one is named "NAME 2.ext", "NAME 3.ext", …
+    /// like the Finder does. NAME is a plain file name (no `/`).
+    Put {
+        /// The session the file is for
+        #[arg(short = 's', long = "session", value_name = "ID")]
+        session: String,
+        /// The file name to write
+        name: String,
+    },
     /// Block until the wrapped command exits, then return its exit code
     Wait {
         #[command(flatten)]

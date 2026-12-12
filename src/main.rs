@@ -379,6 +379,7 @@ async fn run() -> Result<()> {
             bs.screenshot(sel.session, format, trim).await
         }
         cli::Command::Cat { session, path } => babysit::cat::cat(&bs, session, &path).await,
+        cli::Command::Put { session, name } => babysit::put::put(&bs, &session, &name).await,
         cli::Command::Restart { sel, json } => bs.restart(sel.session, json).await,
         cli::Command::Kill { sel, ns, json } => bs.kill(sel.session, &ns.filter()?, json).await,
         cli::Command::Send {

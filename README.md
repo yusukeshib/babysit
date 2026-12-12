@@ -61,6 +61,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `log` | Show output; `--tail`, `--grep`, `--follow`, `--since` |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
 | `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory |
+| `put` | Write stdin to a new file for a session: `put -s ID NAME` writes `~/.babysit/uploads/ID/NAME` ("NAME 2.ext" if taken) and prints its path |
 | `send` | Send text to stdin (`-n` no newline; `--json`) |
 | `key` | Send named keys (`Enter`, `Up`, `Esc`, `C-c`, `F1`, …) |
 | `expect` | Block until a regex appears (`--screen` matches the rendered TUI) |

@@ -127,6 +127,11 @@ impl Babysit {
         self.root.join("list-cache.json")
     }
 
+    /// `<root>/uploads/<id>` — files `babysit put` received for session `id`.
+    pub fn uploads_dir(&self, id: &str) -> PathBuf {
+        self.root.join("uploads").join(id)
+    }
+
     /// `<root>/sessions/<id>`.
     pub fn session_dir(&self, id: &str) -> PathBuf {
         self.sessions_dir().join(id)
