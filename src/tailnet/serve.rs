@@ -688,12 +688,19 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
     let device = shared
         .device()
         .context("the tailnet node is restarting; try again")?;
-    let node = tokio::time::timeout(Duration::from_secs(10), device.peer_by_name(peer))
-        .await
-        .context("timed out looking up the peer")??
-        .with_context(|| {
-            format!("no tailnet node named {peer}; is `babysit serve` running and logged in there?")
-        })?;
+    let (this, peers) = tokio::time::timeout(Duration::from_secs(10), async {
+        Ok::<_, tailscale::Error>((device.self_node().await?, device.peers().await?))
+    })
+    .await
+    .context("timed out looking up the peer")??;
+    let node = select_peer(
+        &identity(&this),
+        peer,
+        &peers,
+        |node| node.matches_name(peer),
+        identity,
+    )?
+    .clone();
     let ip = node.tailnet_address.ipv4.addr();
     match tokio::time::timeout(CONNECT_TIMEOUT, device.tcp_connect((ip, PORT).into())).await {
         Ok(Ok(stream)) => {
@@ -708,6 +715,45 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
             Err(anyhow::Error::new(elapsed)
                 .context(format!("timed out connecting to {peer} ({ip}:{PORT})")))
         }
+    }
+}
+
+/// The node `name` resolves to: the only peer with that name that passes the
+/// owner-only rule ([`super::authorize`]) against this node. Hostnames are not
+/// unique on a tailnet (another user's node, or a node shared in, can carry
+/// the same name), so a name lookup alone could hand the exec request and
+/// everything typed into it to a node this user does not own.
+fn select_peer<'a, T>(
+    this: &Identity,
+    name: &str,
+    peers: &'a [T],
+    matches: impl Fn(&T) -> bool,
+    identity_of: impl Fn(&T) -> Identity,
+) -> Result<&'a T> {
+    let named: Vec<&T> = peers.iter().filter(|peer| matches(peer)).collect();
+    if named.is_empty() {
+        bail!("no tailnet node named {name}; is `babysit serve` running and logged in there?");
+    }
+    let mut refusal = None;
+    let mut owned = Vec::new();
+    for peer in named {
+        match super::authorize(this, Some(&identity_of(peer))) {
+            Ok(()) => owned.push(peer),
+            Err(reason) => {
+                refusal.get_or_insert(reason);
+            }
+        }
+    }
+    match owned.as_slice() {
+        [peer] => Ok(peer),
+        [] => bail!(
+            "refusing to connect to {name}: {}; babysit only connects to untagged nodes of the same Tailscale user",
+            refusal.unwrap_or_default()
+        ),
+        several => bail!(
+            "{} of your tailnet nodes are named {name}; remove the stale one from the tailnet or give one another name (`babysit serve --hostname`)",
+            several.len()
+        ),
     }
 }
 
@@ -882,6 +928,75 @@ fn raise_open_file_limit() {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn node(name: &str, user: i64, tagged: bool) -> (String, Identity) {
+        (name.to_string(), Identity { user, tagged })
+    }
+
+    fn pick<'a>(
+        this: &Identity,
+        name: &str,
+        peers: &'a [(String, Identity)],
+    ) -> Result<&'a (String, Identity)> {
+        select_peer(
+            this,
+            name,
+            peers,
+            |peer| peer.0 == name,
+            |peer| peer.1.clone(),
+        )
+    }
+
+    /// `ts://` names resolve only to nodes this node may talk to: another
+    /// user's (or a tagged) node with the same name is never dialed, and two
+    /// owned nodes with one name are an error rather than a guess.
+    #[test]
+    fn dial_resolves_names_among_owned_peers_only() {
+        let me = Identity {
+            user: 1,
+            tagged: false,
+        };
+        // Another user's node first (as the name index would return it).
+        let peers = [
+            node("babysit-devbox", 2, false),
+            node("babysit-devbox", 1, false),
+            node("babysit-other", 1, false),
+        ];
+        let chosen = pick(&me, "babysit-devbox", &peers).unwrap();
+        assert!(std::ptr::eq(chosen, &peers[1]));
+
+        let foreign = [node("babysit-devbox", 2, false)];
+        let error = format!("{:#}", pick(&me, "babysit-devbox", &foreign).unwrap_err());
+        assert!(error.contains("different user"), "{error}");
+        assert!(error.contains("same Tailscale user"), "{error}");
+
+        let tagged = [node("babysit-devbox", 1, true)];
+        let error = format!("{:#}", pick(&me, "babysit-devbox", &tagged).unwrap_err());
+        assert!(error.contains("tagged"), "{error}");
+
+        let twice = [
+            node("babysit-devbox", 1, false),
+            node("babysit-devbox", 1, false),
+        ];
+        let error = format!("{:#}", pick(&me, "babysit-devbox", &twice).unwrap_err());
+        assert!(error.contains("2 of your tailnet nodes"), "{error}");
+
+        let error = format!("{:#}", pick(&me, "babysit-none", &peers).unwrap_err());
+        assert!(
+            error.contains("no tailnet node named babysit-none"),
+            "{error}"
+        );
+
+        let tagged_me = Identity {
+            user: 1,
+            tagged: true,
+        };
+        let error = format!(
+            "{:#}",
+            pick(&tagged_me, "babysit-devbox", &peers).unwrap_err()
+        );
+        assert!(error.contains("this node is tagged"), "{error}");
+    }
 
     /// The local helper exits while the peer never sends EOF (as a tailnet
     /// stream can): the relay must end and drop both sides anyway.

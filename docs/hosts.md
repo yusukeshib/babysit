@@ -64,9 +64,12 @@ $ babysit --host ts://devbox list
 the same as over SSH, including attach reconnects. The local `babysit serve`
 dials the peer, so it must run on the client too.
 
-- **Authorization:** serve only accepts connections from nodes owned by the
-  same Tailscale user, and neither node may be tagged. Tailnet ACLs still
-  apply.
+- **Authorization:** both ends check ownership. serve only accepts
+  connections from nodes owned by the same Tailscale user, and neither node
+  may be tagged; the dialing side resolves `ts://<name>` only among such
+  nodes, so a node of another user (or one shared into the tailnet) with the
+  same name is never contacted. Two of your own nodes with the same name are
+  an error. Tailnet ACLs still apply.
 - **Environment:** remote commands inherit serve's environment, not a login
   shell. `serve install` records the current `PATH` in the service. They
   start in the home directory, as over SSH, whatever serve's own working
