@@ -111,6 +111,8 @@ impl NamespaceSel {
 }
 
 #[derive(Subcommand, Debug)]
+// Parsed once per invocation: the size of `Run` costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Internal: report remote transport compatibility
     #[command(name = "__remote-info", hide = true)]
@@ -142,6 +144,12 @@ pub enum Command {
         /// $BABYSIT_NAMESPACE, so sessions they start join the same namespace.
         #[arg(long, value_name = "NS")]
         namespace: Option<String>,
+        /// Internal: the session this one is started from, handed on to a
+        /// remote host or the detached worker (default: $BABYSIT_SESSION_ID,
+        /// which babysit gives every command it wraps). Recorded as the
+        /// session's `parent`.
+        #[arg(long, value_name = "ID", hide = true)]
+        parent: Option<String>,
         /// Human-readable title for the session, shown by `ls` instead of the
         /// command (change it later with `babysit title`). Control characters
         /// become spaces, whitespace runs collapse, and it is cut to 200

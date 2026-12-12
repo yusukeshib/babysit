@@ -151,6 +151,7 @@ dependencies = [
  "clap",
  "crossterm",
  "directories",
+ "getrandom 0.3.4",
  "nix 0.29.0",
  "portable-pty",
  "regex",

@@ -534,6 +534,7 @@ mod tests {
             babysit_pid: owner.id(),
             started_at: Utc::now(),
             namespace: None,
+            parent: None,
         };
         session::write_meta(&bs, &meta).await?;
         let mut status = Status::starting();
@@ -617,6 +618,7 @@ mod tests {
                 babysit_pid: 1,
                 started_at: Utc::now(),
                 namespace: namespace.map(Into::into),
+                parent: None,
             };
             let bs = bs.clone();
             async move { session::write_meta(&bs, &meta).await }
@@ -671,6 +673,7 @@ mod tests {
             babysit_pid: owner,
             started_at: Utc::now(),
             namespace: None,
+            parent: None,
         };
         session::write_meta(bs, &meta).await?;
         let status = Status {
@@ -841,6 +844,7 @@ mod tests {
                 babysit_pid: 1,
                 started_at: Utc::now(),
                 namespace: Some(namespace.into()),
+                parent: None,
             };
             let status = Status {
                 state,

@@ -69,6 +69,7 @@ async fn run() -> Result<()> {
                 None,
                 Vec::new(),
                 env_namespace(),
+                env_parent(),
                 None,
             )
             .await?;
@@ -89,6 +90,7 @@ async fn run() -> Result<()> {
             cli::Command::Run {
                 id,
                 namespace,
+                parent,
                 title,
                 detach,
                 detached_id,
@@ -110,8 +112,7 @@ async fn run() -> Result<()> {
                     remote::verify(&host).await?;
                 }
                 let generated = id.is_none();
-                let id =
-                    id.unwrap_or_else(|| format!("{}{}", session::new_id(), session::new_id()));
+                let id = id.unwrap_or_else(session::new_id);
                 let mut args = vec![
                     "run".into(),
                     "--id".into(),
@@ -124,6 +125,11 @@ async fn run() -> Result<()> {
                 if let Some(namespace) = namespace.or_else(env_namespace) {
                     babysit::session::validate_namespace(&namespace)?;
                     args.extend(["--namespace".into(), namespace]);
+                }
+                // So is the session it is started from.
+                if let Some(parent) = parent.or_else(env_parent) {
+                    session::validate_id(&parent)?;
+                    args.extend(["--parent".into(), parent]);
                 }
                 // Titles are not inherited, so only an explicit --title is
                 // forwarded (`=` form: a title may start with `-`).
@@ -247,6 +253,7 @@ async fn run() -> Result<()> {
         cli::Command::Run {
             id,
             namespace,
+            parent,
             title,
             detach,
             detached_id,
@@ -276,6 +283,7 @@ async fn run() -> Result<()> {
                     cwd,
                     env,
                     namespace.or_else(env_namespace),
+                    parent.or_else(env_parent),
                     title,
                 )
                 .await?;
@@ -516,6 +524,15 @@ async fn run() -> Result<()> {
 /// The inherited `$BABYSIT_NAMESPACE`, if set and non-empty. `run` uses it
 /// when `--namespace` is absent, so sessions started inside a namespaced
 /// session join the same namespace.
+/// The session `run` is started from: the inherited `$BABYSIT_SESSION_ID`
+/// (babysit gives it to every command it wraps, and their children keep
+/// it), if set and a valid id. Recorded as the new session's `parent`.
+fn env_parent() -> Option<String> {
+    std::env::var("BABYSIT_SESSION_ID")
+        .ok()
+        .filter(|id| session::validate_id(id).is_ok())
+}
+
 fn env_namespace() -> Option<String> {
     std::env::var("BABYSIT_NAMESPACE")
         .ok()
