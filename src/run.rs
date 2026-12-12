@@ -1053,9 +1053,35 @@ pub fn parse_timeout(s: &str) -> Result<Option<Duration>> {
     Ok(if d.is_zero() { None } else { Some(d) })
 }
 
+/// The longest duration [`parse_duration`] accepts: 100 years. Longer values
+/// are not meaningful as timeouts or ages, and adding them to `Instant::now()`
+/// or `Utc::now()` can overflow.
+const MAX_DURATION: Duration = Duration::from_secs(100 * 366 * 86_400);
+
 /// Parse a human duration like `500ms`, `30s`, `10m`, `2h`, `1d`, or a bare
-/// number of seconds, into a `Duration`.
+/// number of seconds, into a `Duration`. Values above 100 years are rejected.
 pub fn parse_duration(s: &str) -> Result<Duration> {
+    let d = parse_duration_unbounded(s)?;
+    if d > MAX_DURATION {
+        return Err(anyhow!(
+            "duration `{}` is too long (max 100 years)",
+            s.trim()
+        ));
+    }
+    Ok(d)
+}
+
+/// Parse a polling interval (`list --watch --interval`, `events --interval`):
+/// a [`parse_duration`] that must not be zero.
+pub fn parse_interval(s: &str) -> Result<Duration> {
+    let d = parse_duration(s)?;
+    if d.is_zero() {
+        return Err(anyhow!("interval must be greater than zero"));
+    }
+    Ok(d)
+}
+
+fn parse_duration_unbounded(s: &str) -> Result<Duration> {
     let s = s.trim();
     if s.is_empty() {
         return Err(anyhow!("empty duration"));
@@ -1080,7 +1106,10 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
         .trim()
         .parse()
         .map_err(|_| anyhow!("invalid duration `{s}` (use e.g. 500ms, 30s, 10m, 2h)"))?;
-    Ok(Duration::from_secs(n * unit_secs))
+    let secs = n
+        .checked_mul(unit_secs)
+        .ok_or_else(|| anyhow!("duration `{s}` is too long (max 100 years)"))?;
+    Ok(Duration::from_secs(secs))
 }
 
 /// Parse a `COLSxROWS` geometry string like `120x40` into `(cols, rows)`.
@@ -1152,6 +1181,31 @@ mod tests {
         // `ms` must win over the `s`-suffix branch.
         assert_ne!(parse_duration("500ms").unwrap(), Duration::from_secs(500));
         assert!(parse_duration("ms").is_err());
+    }
+
+    #[test]
+    fn rejects_overflowing_and_absurd_durations() {
+        // `n * 86400` wraps in release builds (and panics in debug builds).
+        assert!(parse_duration("300000000000000000d").is_err());
+        assert!(parse_duration("213503982334602d").is_err());
+        // Fits in a Duration, but `Instant::now() + d` or `Utc::now() - d`
+        // would overflow.
+        assert!(parse_duration("300000d").is_err());
+        assert!(parse_duration("18446744073709551615ms").is_err());
+        assert!(parse_timeout("300000d").is_err());
+        assert!(crate::session::parse_age("300000000d").is_err());
+        assert_eq!(
+            parse_duration("36500d").unwrap(),
+            Duration::from_secs(36500 * 86400)
+        );
+    }
+
+    #[test]
+    fn intervals_must_be_positive() {
+        use super::parse_interval;
+        assert!(parse_interval("0").is_err());
+        assert!(parse_interval("0ms").is_err());
+        assert_eq!(parse_interval("500ms").unwrap(), Duration::from_millis(500));
     }
 
     #[test]

@@ -69,8 +69,9 @@ impl Babysit {
             return Ok(());
         }
 
-        // --watch: redraw the list in place until interrupted.
-        let period = crate::run::parse_duration(&interval)?;
+        // --watch: redraw the list in place until interrupted. A zero period
+        // would make `tokio::time::interval` panic.
+        let period = crate::run::parse_interval(&interval)?;
         use std::io::Write as _;
         let color = is_tty;
         let mut ticker = tokio::time::interval(period);
