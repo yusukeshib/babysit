@@ -98,6 +98,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     }
 
     raise_open_file_limit();
+    reap_inherited_children();
     let dir = state_dir(bs);
     crate::control::ensure_private_dir(&dir)?;
     let key_file = dir.join("keys.json");
@@ -217,7 +218,14 @@ async fn supervise(
         0 => log(format!("node stopped: {error:#}")),
         panics => log(format!("node stopped: {error:#} ({panics} panics)")),
     }
+    // Remote commands still running are children of this process; the new
+    // image would not know them. Their connections went with the node, so
+    // end them as a disconnect would (SIGHUP, then SIGKILL), and leave a
+    // moment for their exec tasks to reap them.
+    exec::RUNNING.signal_all(nix::sys::signal::Signal::SIGHUP);
     tokio::time::sleep(RESTART_DELAY).await;
+    exec::RUNNING.signal_all(nix::sys::signal::Signal::SIGKILL);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     restart_process(&socket);
 }
 
@@ -255,6 +263,19 @@ fn restart_process(socket: &Path) -> ! {
         .exec();
     log(format!("restarting serve failed: {error}; exiting"));
     std::process::exit(1);
+}
+
+/// Reap the children a previous image of this process left exited (see
+/// `supervise`): a restart keeps the pid, so a command that died just before
+/// the exec is a child of this image and would stay a zombie. Runs before
+/// this image starts any child of its own.
+fn reap_inherited_children() {
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    while let Ok(status) = waitpid(nix::unistd::Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
+        if status == WaitStatus::StillAlive {
+            break;
+        }
+    }
 }
 
 fn bind_local(socket: &Path) -> Result<UnixListener> {

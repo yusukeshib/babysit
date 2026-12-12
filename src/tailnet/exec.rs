@@ -289,6 +289,7 @@ where
         }
     };
     let pgid = child.id().map(|pid| nix::unistd::Pid::from_raw(pid as i32));
+    let mut registered = pgid.map(|pgid| RUNNING.register(pgid));
 
     let (stdout_kind, stdout_compressor) = output_encoding(&header, STDOUT, STDOUT_ZSTD);
     let (stderr_kind, stderr_compressor) = output_encoding(&header, STDERR, STDERR_ZSTD);
@@ -346,6 +347,7 @@ where
                 exit = Some(Frame::exit(code));
                 stdin_tx = None;
                 stdin_pending = None;
+                registered = None;
             }
             permit = reserve(out.clone()), if exit.is_some() => {
                 if let (Some(permit), Some(frame)) = (permit, exit.take()) {
@@ -390,11 +392,11 @@ where
                 // the EXIT frame: nothing is left to deliver then.
                 _ if exited => return Ok(()),
                 Some(Err(error)) => {
-                    hang_up(pgid).await;
+                    hang_up(registered.take());
                     return Err(error.context("reading from the client"));
                 }
                 None => {
-                    hang_up(pgid).await;
+                    hang_up(registered.take());
                     bail!("client disconnected before the command exited");
                 }
             },
@@ -408,7 +410,7 @@ where
                     if exited {
                         bail!("client keepalive timed out after the command exited");
                     }
-                    hang_up(pgid).await;
+                    hang_up(registered.take());
                     bail!("client keepalive timed out");
                 }
             }
@@ -424,16 +426,65 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or(TRANSPORT_FAILURE)
 }
 
-async fn hang_up(pgid: Option<nix::unistd::Pid>) {
+/// SIGHUP to the command's process group, SIGKILL two seconds later. The
+/// group stays registered until then, so a restart in between still ends it.
+fn hang_up(registered: Option<Registered<'static>>) {
     use nix::sys::signal::{Signal, killpg};
-    let Some(pgid) = pgid else { return };
-    if killpg(pgid, Signal::SIGHUP).is_err() {
+    let Some(registered) = registered else { return };
+    if killpg(registered.pgid, Signal::SIGHUP).is_err() {
         return;
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let _ = killpg(pgid, Signal::SIGKILL);
+        let _ = killpg(registered.pgid, Signal::SIGKILL);
+        drop(registered);
     });
+}
+
+/// The process groups of the commands that exec servers in this process are
+/// running. serve restarts by exec'ing itself with the same pid, so these
+/// commands would stay behind as children nobody supervises (and as zombies
+/// once they exit); serve ends them before it restarts.
+pub(crate) static RUNNING: ProcessGroups = ProcessGroups::new();
+
+pub(crate) struct ProcessGroups(std::sync::Mutex<Vec<nix::unistd::Pid>>);
+
+impl ProcessGroups {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// Track `pgid` until the returned guard is dropped.
+    pub(crate) fn register(&self, pgid: nix::unistd::Pid) -> Registered<'_> {
+        self.0.lock().unwrap().push(pgid);
+        Registered { groups: self, pgid }
+    }
+
+    /// Send `signal` to every tracked process group.
+    pub(crate) fn signal_all(&self, signal: nix::sys::signal::Signal) {
+        for pgid in self.0.lock().unwrap().iter() {
+            let _ = nix::sys::signal::killpg(*pgid, signal);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, pgid: nix::unistd::Pid) -> bool {
+        self.0.lock().unwrap().contains(&pgid)
+    }
+}
+
+pub(crate) struct Registered<'a> {
+    groups: &'a ProcessGroups,
+    pgid: nix::unistd::Pid,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        let mut groups = self.groups.0.lock().unwrap();
+        if let Some(index) = groups.iter().position(|pgid| *pgid == self.pgid) {
+            groups.swap_remove(index);
+        }
+    }
 }
 
 /// Client side: send the header, relay stdio, and return the remote exit code
@@ -1310,6 +1361,65 @@ mod tests {
         assert_eq!(code, TRANSPORT_FAILURE);
         let err = String::from_utf8_lossy(&err);
         assert!(err.contains("frame payload too large"), "{err}");
+    }
+
+    /// What a restart relies on: every tracked group gets the signal, and a
+    /// dropped registration is no longer tracked.
+    #[test]
+    fn tracked_process_groups_can_be_signalled() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let groups = ProcessGroups::new();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = nix::unistd::Pid::from_raw(child.id() as i32);
+        let registered = groups.register(pgid);
+        assert!(groups.contains(pgid));
+        groups.signal_all(nix::sys::signal::Signal::SIGKILL);
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        drop(registered);
+        assert!(!groups.contains(pgid));
+    }
+
+    /// serve tracks the command it runs until the command is gone: through
+    /// the SIGKILL that follows a disconnect.
+    #[tokio::test]
+    async fn serve_tracks_the_running_command() {
+        let dir = tempfile_dir();
+        let pidfile = dir.join("pid");
+        let (server, mut client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+        });
+        // Ignores SIGHUP, so only the SIGKILL ends it.
+        let script = format!(
+            "trap '' HUP; echo $$ > {}; while :; do sleep 1; done",
+            pidfile.display()
+        );
+        frame::write_line(&mut client_end, &header(&script))
+            .await
+            .unwrap();
+        let pgid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break nix::unistd::Pid::from_raw(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(RUNNING.contains(pgid));
+        drop(client_end);
+        assert!(server.await.unwrap().is_err());
+        assert!(RUNNING.contains(pgid), "untracked before the SIGKILL");
+        for _ in 0..100 {
+            if !RUNNING.contains(pgid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the killed command stayed tracked");
     }
 
     fn tempfile_dir() -> PathBuf {
