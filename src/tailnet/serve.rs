@@ -783,8 +783,21 @@ pub async fn status(bs: &Babysit) -> Result<Status> {
     Ok(serde_json::from_str(&line)?)
 }
 
+/// This machine as other babysit machines address it (`ts://<name>`, the
+/// form `babysit hosts` lists), once its node listens on the tailnet.
+/// Derived from the node name, which peers dial, so an older serve works too.
+pub fn self_host(status: &Status) -> Option<String> {
+    if !status.listening {
+        return None;
+    }
+    super::host_from_node(&status.node).map(|name| format!("{}{name}", super::HOST_SCHEME))
+}
+
 pub fn print_status(status: &Status) {
     println!("node:      {}", status.node);
+    if let Some(host) = self_host(status) {
+        println!("host:      {host}");
+    }
     println!("version:   {}", status.version);
     println!("auth:      {}", status.auth);
     if let Some(url) = &status.login_url {
@@ -800,7 +813,11 @@ pub fn print_status(status: &Status) {
 pub async fn status_command(bs: &Babysit, json: bool) -> Result<()> {
     let status = status(bs).await?;
     if json {
-        println!("{}", serde_json::to_string(&status)?);
+        let mut value = serde_json::to_value(&status)?;
+        if let Some(host) = self_host(&status) {
+            value["host"] = serde_json::Value::String(host);
+        }
+        println!("{}", serde_json::to_string(&value)?);
     } else {
         print_status(&status);
     }

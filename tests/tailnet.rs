@@ -318,6 +318,54 @@ async fn hosts_are_probed_and_list_all_hosts_merges_them() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `tailnet status --json` names this machine's `ts://` host only while the
+/// node listens.
+#[tokio::test(flavor = "multi_thread")]
+async fn tailnet_status_reports_the_self_host_once_listening() {
+    use babysit::tailnet::Status;
+    for listening in [true, false] {
+        let home = short_home(if listening { "tsself" } else { "tsselfno" });
+        let listener = UnixListener::bind(home.join(".babysit-sockets/serve.sock")).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let line = frame::read_line(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_str(&line).unwrap(),
+                LocalRequest::Status
+            ));
+            let status = Status {
+                node: "babysit-yusuke-t4".into(),
+                version: "0.24.1".into(),
+                auth: if listening {
+                    "authorized"
+                } else {
+                    "needs_login"
+                }
+                .into(),
+                login_url: None,
+                ipv4: listening.then(|| "100.64.0.9".into()),
+                listening,
+            };
+            frame::write_line(&mut stream, &status).await.unwrap();
+        });
+        let out = cli(&home, &["tailnet", "status", "--json"]).await;
+        server.await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["node"], "babysit-yusuke-t4");
+        if listening {
+            assert_eq!(value["host"], "ts://yusuke-t4");
+        } else {
+            assert!(value.get("host").is_none(), "{value}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
 async fn cli_stdin(home: &Path, args: &[&str], stdin: &'static [u8]) -> Output {
     use tokio::io::AsyncWriteExt;
     let mut child = Command::new(bin())
