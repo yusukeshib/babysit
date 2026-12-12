@@ -106,8 +106,11 @@ reconnecting, or whose send failed when the connection broke is delivered
 once connected. Input that a dying connection had already accepted before the
 loss was detected (up to about 10 seconds over either transport) can be lost,
 so a protocol that must not lose requests needs its own acknowledgement and
-retry. The child's stderr shares the stream with stdout, and closing stdin
-does not close the child's stdin.
+retry. A local `attach` forwards piped stdin byte for byte (the Ctrl-\
+Ctrl-\ detach hotkey is read only from a terminal) and writes only session
+output to piped stdout (no terminal cleanup sequences). The child's stderr
+shares the stream with stdout, and closing stdin does not close the child's
+stdin.
 
 `babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit. With `--recent DUR`, the snapshot and later `changed` events leave out sessions outside the window until they become recent again; a session once reported keeps streaming its changes and its `removed` after it ages out (aging out is not a removal).
 

@@ -5,6 +5,7 @@
 //! disk; the others open a short-lived connection to the session's control
 //! socket and forward the request as a JSON line.
 
+use crate::attach;
 use crate::cli::ShotFormat;
 use crate::control::{Request, Response};
 use crate::logfile::{decode, grep_filter};
@@ -14,8 +15,8 @@ use crate::session::{self, Meta, NamespaceFilter, State, Status};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 impl Babysit {
     /// List sessions matching `filter`. With `recent` (an age such as `1d`),
@@ -1256,8 +1257,12 @@ async fn current_screen_text(bs: &Babysit, id: &str) -> String {
 
 /// Open a short-lived connection to the session's control socket, send a single
 /// JSON request, and parse the JSON response.
-async fn request(bs: &Babysit, id: &str, req: &Request) -> Result<Response> {
-    let mut stream = connect_with_retry(bs, id).await?;
+pub(crate) async fn request(bs: &Babysit, id: &str, req: &Request) -> Result<Response> {
+    // ~1s: covers fork+exec+tokio+PTY spawn before the worker binds, without
+    // hanging on a truly absent worker.
+    let mut stream = attach::connect_session(bs, id, Duration::from_secs(1))
+        .await?
+        .stream(id)?;
     let mut bytes = serde_json::to_vec(req)?;
     bytes.push(b'\n');
     stream.write_all(&bytes).await?;
@@ -1265,52 +1270,14 @@ async fn request(bs: &Babysit, id: &str, req: &Request) -> Result<Response> {
 
     let mut br = BufReader::new(stream);
     let mut line = String::new();
-    br.read_line(&mut line).await?;
-    let resp: Response = serde_json::from_str(line.trim())?;
-    Ok(resp)
-}
-
-/// Connect to a session's control socket, retrying for up to ~1s while the
-/// worker is still binding it. Bails immediately if the session is already in a
-/// terminal state or its owner process has died (no socket is coming).
-async fn connect_with_retry(bs: &Babysit, id: &str) -> Result<UnixStream> {
-    let paths = [
-        bs.control_socket_path(id),
-        bs.legacy_control_socket_path(id),
-    ];
-    let mut last_error = None;
-    // ~1s total: 25 attempts × 40ms. Covers fork+exec+tokio+PTY spawn before
-    // the worker binds, without hanging on a truly absent worker. Probe the
-    // legacy location too so upgraded clients can control older workers.
-    for attempt in 0..25 {
-        for path in &paths {
-            match UnixStream::connect(path).await {
-                Ok(s) => return Ok(s),
-                Err(e) => last_error = Some(e),
-            }
-        }
-        // Don't keep retrying a session that will never bind.
-        if let Ok(status) = session::read_status(bs, id).await {
-            if status.state.is_terminal() {
-                return Err(anyhow!("session {id} is no longer running"));
-            }
-            if let Ok(meta) = session::read_meta(bs, id).await
-                && !session::is_pid_alive(meta.babysit_pid)
-            {
-                return Err(anyhow!("session {id} supervisor is not running"));
-            }
-        }
-        if attempt < 24 {
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
+    if br.read_line(&mut line).await? == 0 {
+        return Err(anyhow!(
+            "session {id} closed the connection without a response"
+        ));
     }
-    Err(last_error.unwrap()).with_context(|| {
-        format!(
-            "connecting to control sockets {} or {}",
-            paths[0].display(),
-            paths[1].display()
-        )
-    })
+    let resp: Response = serde_json::from_str(line.trim())
+        .with_context(|| format!("invalid response from session {id}"))?;
+    Ok(resp)
 }
 
 /// Map a key name to the bytes a terminal sends for it. Names are

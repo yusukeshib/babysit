@@ -344,7 +344,13 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
         _ => bail!("remote bridge accepts only attach requests"),
     };
 
-    let connection = match attach::connect_retry(bs, &id).await {
+    let connection = match attach::connect_session(bs, &id, attach::ATTACH_CONNECT_PATIENCE).await {
+        Ok(attach::Connection::Connected(stream)) => Ok(Some(stream)),
+        Ok(attach::Connection::Finished) => Ok(None),
+        Ok(attach::Connection::SupervisorGone) => Err(attach::supervisor_gone(&id)),
+        Err(error) => Err(error),
+    };
+    let connection = match connection {
         Ok(connection) => connection,
         Err(error) if protocol >= 1 => {
             let mut stdout = tokio::io::stdout();
