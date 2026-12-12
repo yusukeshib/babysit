@@ -282,6 +282,10 @@ pub(crate) fn secure_socket(path: &Path) -> Result<()> {
         .with_context(|| format!("securing control socket at {}", path.display()))
 }
 
+/// How long a connection may take to send its request line before it is
+/// dropped, so a client that never sends one does not hold a descriptor.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long `send` waits for the command to take its input.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -290,7 +294,12 @@ fn spawn_listener(listener: UnixListener, handle: Handle) {
         loop {
             let stream = match listener.accept().await {
                 Ok((s, _)) => s,
-                Err(_) => break,
+                // Accept errors (EMFILE, ENFILE, ENOMEM, ECONNABORTED) are
+                // transient: back off and keep serving the session.
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             let h = handle.clone();
             tokio::spawn(async move {
@@ -304,7 +313,10 @@ async fn handle_conn(stream: UnixStream, handle: Handle) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
     let mut br = BufReader::new(rd);
     let mut line = String::new();
-    let n = br.read_line(&mut line).await?;
+    let n = match tokio::time::timeout(REQUEST_READ_TIMEOUT, br.read_line(&mut line)).await {
+        Ok(read) => read?,
+        Err(_) => return Ok(()),
+    };
     if n == 0 {
         return Ok(());
     }

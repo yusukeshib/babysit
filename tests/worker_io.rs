@@ -1,7 +1,11 @@
 #![cfg(unix)]
-//! The worker's I/O path seen from the CLI.
+//! The worker's I/O path seen from the CLI: input that cannot be delivered is
+//! reported, pipe output renders like terminal output, and a client that never
+//! sends a request does not hold a connection.
 
 use serde_json::Value;
+use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -150,4 +154,28 @@ fn no_tty_screenshots_render_lines_at_column_zero() {
     let shot = cli(&root, &["screenshot", "-s", &finished]);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(String::from_utf8_lossy(&shot.stdout).trim_end(), "a\nb\nc");
+}
+
+/// A connection that never sends its request line is closed by the worker
+/// instead of holding a descriptor for the session's lifetime.
+#[test]
+fn a_connection_without_a_request_is_closed() {
+    let root = temp_root("idle-conn");
+    let id = start(&root, &["--", "sleep", "30"]);
+    let socket = session_dir(&root, &id).join("control.sock");
+    wait_until(Duration::from_secs(5), "the control socket", || {
+        socket.exists()
+    });
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let started = Instant::now();
+    let mut buf = [0u8; 1];
+    let read = stream.read(&mut buf);
+    let elapsed = started.elapsed();
+    let _ = cli(&root, &["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(matches!(read, Ok(0)), "{read:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }
