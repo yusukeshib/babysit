@@ -36,6 +36,10 @@ pub fn print_info() -> Result<()> {
     Ok(())
 }
 
+/// Single-quote `value` for a POSIX shell. sshd runs the remote command line
+/// through the user's login shell, so the ssh transport requires a POSIX
+/// login shell (see docs/hosts.md): fish and csh/tcsh read backslashes and
+/// newlines inside single quotes differently.
 pub fn shell_quote(value: &str) -> String {
     if value.is_empty() {
         return "''".into();

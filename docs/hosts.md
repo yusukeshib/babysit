@@ -12,7 +12,12 @@ $ babysit --host user@devbox attach -s ab12
 
 SSH config aliases work too, so `--host dev` uses the `Host dev` entry from
 `~/.ssh/config` (including its user, port, ProxyJump, and keys). The remote host
-must already have a compatible `babysit` in its non-interactive PATH.
+must already have a compatible `babysit` in its non-interactive PATH, and the
+remote user's login shell must be a POSIX shell (sh, bash, dash, zsh, ksh):
+sshd runs the command line through it, and babysit quotes arguments for POSIX
+shells. fish and csh/tcsh treat backslashes and newlines inside single quotes
+differently and can mangle arguments; use the tailnet transport below for such
+hosts (it passes arguments without a shell).
 
 A foreground remote `run` starts one detached worker on the remote machine and
 then attaches to it. SSH server-alive probes detect a silent transport failure
