@@ -40,6 +40,10 @@ regex = "1"
 self_update = { version = "0.42", default-features = false, features = [
   "rustls",
 ], optional = true }
+# `upgrade` checks the release's SHA-256 (ring is already linked through
+# self_update's TLS stack) and compares versions (semver, as self_update).
+ring = { version = "0.17", default-features = false, optional = true }
+semver = { version = "1", optional = true }
 # Embedded tailnet node (`ts://` hosts). Patched; see patches/tailscale-rs.
 tailscale = { version = "=0.7.1", optional = true }
 # tailscale-rs (aws-lc-rs) and self_update (ring) both enable a rustls
@@ -58,7 +62,7 @@ tokio = { version = "1.54", features = ["test-util"] }
 # default for the CLI, but embedders (e.g. looop) depend with
 # default-features=false to avoid linking reqwest/hyper/rustls.
 default = ["upgrade", "tailnet"]
-upgrade = ["dep:self_update"]
+upgrade = ["dep:self_update", "dep:ring", "dep:semver"]
 # Join the tailnet as an embedded node (no OS-level Tailscale).
 tailnet = ["dep:tailscale", "dep:rustls", "dep:zstd"]
 

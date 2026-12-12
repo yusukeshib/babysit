@@ -133,18 +133,29 @@ fn put_rejects_bad_names_and_unknown_sessions() {
     let unknown = put(&root, "nope", "a.txt", b"x");
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("no session matching"));
-    // `-s` is required.
+    // Without `-s` or $BABYSIT_SESSION_ID there is no session.
     let missing = command(&root)
         .args(["put", "a.txt"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no session selected"));
 
     // Nothing was written anywhere.
     assert!(!root.join(".babysit/uploads").exists());
     assert!(!root.join("escape").exists());
     assert!(!root.join(".babysit/uploads/putbad/a").exists());
+
+    // Inside a session, $BABYSIT_SESSION_ID selects it, as for every other
+    // session command.
+    let nested = command(&root)
+        .env("BABYSIT_SESSION_ID", "putbad")
+        .args(["put", "a.txt"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(written(&nested), root.join(".babysit/uploads/putbad/a.txt"));
 
     let _ = cli(&root, &["kill", "-s", "putbad"]);
 }

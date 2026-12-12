@@ -103,6 +103,26 @@ struct StoredMeta<'a> {
     #[serde(flatten)]
     meta: &'a Meta,
     tty: bool,
+    /// The initial terminal size; a later resize is in the `size` file.
+    size: TermSize,
+}
+
+/// A terminal size, as stored in `meta.json` and the `size` file.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+struct TermSize {
+    cols: u16,
+    rows: u16,
+}
+
+impl TermSize {
+    fn valid(self) -> Option<(u16, u16)> {
+        (self.cols > 0 && self.rows > 0).then_some((self.cols, self.rows))
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredSize {
+    size: Option<TermSize>,
 }
 
 #[derive(Deserialize)]
@@ -271,10 +291,7 @@ fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
     let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> = sessions
         .into_iter()
         .map(|files| {
-            let status = files.status.unwrap_or(Status {
-                last_change: files.meta.started_at,
-                ..Status::starting()
-            });
+            let status = status_or_starting(files.status, &files.meta);
             (files.meta, status, files.note, files.title)
         })
         .collect();
@@ -283,6 +300,17 @@ fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
         .into_iter()
         .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
         .collect()
+}
+
+/// The status to report for a session whose `status.json` is `status`: a
+/// session without one (still starting, or its worker died before writing
+/// it) is `starting` as of its start time, so it neither sorts as the most
+/// recent session nor changes on every read. Shared by every listing.
+pub(crate) fn status_or_starting(status: Option<Status>, meta: &Meta) -> Status {
+    status.unwrap_or(Status {
+        last_change: meta.started_at,
+        ..Status::starting()
+    })
 }
 
 /// One session as read from disk.
@@ -595,9 +623,63 @@ pub async fn write_meta(bs: &Babysit, meta: &Meta) -> Result<()> {
     write_meta_json(bs, meta, serde_json::to_vec_pretty(meta)?).await
 }
 
-pub(crate) async fn write_meta_with_tty(bs: &Babysit, meta: &Meta, tty: bool) -> Result<()> {
-    let stored = StoredMeta { meta, tty };
+/// Write a worker's `meta.json`: `meta`, whether the command has a PTY, and
+/// its initial terminal size `(cols, rows)`.
+pub(crate) async fn write_meta_with_tty(
+    bs: &Babysit,
+    meta: &Meta,
+    tty: bool,
+    (cols, rows): (u16, u16),
+) -> Result<()> {
+    let stored = StoredMeta {
+        meta,
+        tty,
+        size: TermSize { cols, rows },
+    };
     write_meta_json(bs, meta, serde_json::to_vec_pretty(&stored)?).await
+}
+
+/// `<session_dir>/size`: the terminal size after the last resize.
+fn size_path(bs: &Babysit, id: &str) -> PathBuf {
+    bs.session_dir(id).join("size")
+}
+
+/// Record a resize of a session's terminal to `(cols, rows)`, so a screenshot
+/// rendered from the log after the worker is gone uses the size the command
+/// last drew at. Written atomically (temp file + rename).
+pub(crate) async fn write_size(bs: &Babysit, id: &str, (cols, rows): (u16, u16)) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let path = size_path(bs, id);
+    let tmp = bs.session_dir(id).join(format!(
+        ".size.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    tokio::fs::write(&tmp, serde_json::to_vec(&TermSize { cols, rows })?).await?;
+    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// A session's last terminal size `(cols, rows)`: the last recorded resize,
+/// else the initial size from `meta.json`. `None` when neither is recorded
+/// (sessions started by older versions).
+pub async fn read_size(bs: &Babysit, id: &str) -> Option<(u16, u16)> {
+    if let Ok(bytes) = tokio::fs::read(size_path(bs, id)).await
+        && let Some(size) = serde_json::from_slice::<TermSize>(&bytes)
+            .ok()
+            .and_then(TermSize::valid)
+    {
+        return Some(size);
+    }
+    let bytes = read_meta_bytes(bs, id).await.ok()?;
+    serde_json::from_slice::<StoredSize>(&bytes)
+        .ok()?
+        .size?
+        .valid()
 }
 
 async fn write_meta_json(bs: &Babysit, meta: &Meta, json: Vec<u8>) -> Result<()> {
@@ -853,9 +935,16 @@ pub async fn resolve(bs: &Babysit, session: Option<String>) -> Result<String> {
     ))
 }
 
+/// `s` if it names an existing session directory. One `lstat` of that
+/// directory, not a listing of the whole registry: this runs on every
+/// command. A string that is not a valid id never names a session (and must
+/// not be joined to the sessions path).
 async fn resolve_one(bs: &Babysit, s: &str) -> Result<String> {
-    let ids = list_ids(bs).await?;
-    if ids.iter().any(|i| i == s) {
+    if validate_id(s).is_ok()
+        && tokio::fs::symlink_metadata(bs.session_dir(s))
+            .await
+            .is_ok_and(|m| m.is_dir())
+    {
         return Ok(s.to_string());
     }
     Err(anyhow!("no session matching `{s}`"))
@@ -930,6 +1019,28 @@ mod tests {
         // Whitespace collapses before the length is measured.
         let spaced = format!("{}{}", " ".repeat(500), "x");
         assert_eq!(normalize_title(&spaced).as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn resolve_accepts_only_existing_session_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-session-resolve-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        tokio::fs::create_dir_all(bs.session_dir("live"))
+            .await
+            .unwrap();
+        tokio::fs::write(bs.sessions_dir().join("file"), b"x")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(bs.session_dir("live"), bs.sessions_dir().join("link")).unwrap();
+        assert_eq!(resolve(&bs, Some("live".into())).await.unwrap(), "live");
+        for bad in ["missing", "file", "link", "..", "../sessions/live", ""] {
+            assert!(resolve(&bs, Some(bad.into())).await.is_err(), "{bad}");
+        }
+        tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 
     #[tokio::test]
@@ -1027,8 +1138,14 @@ mod tests {
             .unwrap();
         assert!(!legacy_json.contains("\"tty\""));
 
-        write_meta_with_tty(&bs, &meta, false).await.unwrap();
+        assert_eq!(read_size(&bs, &meta.id).await, None);
+        write_meta_with_tty(&bs, &meta, false, (120, 40))
+            .await
+            .unwrap();
         assert!(!read_tty(&bs, &meta.id).await.unwrap());
+        assert_eq!(read_size(&bs, &meta.id).await, Some((120, 40)));
+        write_size(&bs, &meta.id, (200, 50)).await.unwrap();
+        assert_eq!(read_size(&bs, &meta.id).await, Some((200, 50)));
         let restored = read_meta(&bs, &meta.id).await.unwrap();
         assert_eq!(restored.id, meta.id);
         assert_eq!(restored.cmd, meta.cmd);

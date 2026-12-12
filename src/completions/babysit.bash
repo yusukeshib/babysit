@@ -17,21 +17,33 @@ _babysit() {
 	local cur prev words cword
 	_init_completion || return
 
-	local subcommands="run list status log screenshot cat put send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet pi config help"
+	local subcommands="run list hosts events status log screenshot cat put wait restart kill send key expect wait-idle resize flag unflag title attach detach prune upgrade serve tailnet pi config help"
+	local keys="Enter Tab Esc Space Backspace Up Down Left Right Home End Insert Delete PageUp PageDown F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 C-c C-d C-z C-l"
+
+	# The subcommand follows an optional `--host H` (or `--host=H`, which
+	# bash may split into `--host`, `=`, `H`).
 	local subcmd_index=1
 	if [[ "${words[1]}" == "--host" ]]; then
-		subcmd_index=3
+		if [[ "${words[2]}" == "=" ]]; then
+			subcmd_index=4
+		else
+			subcmd_index=3
+		fi
 	elif [[ "${words[1]}" == --host=* ]]; then
 		subcmd_index=2
 	fi
 	local subcmd="${words[$subcmd_index]}"
 
-	if [[ $cword -eq 1 ]]; then
-		COMPREPLY=($(compgen -W "--host $subcommands" -- "$cur"))
+	if [[ "$prev" == "--host" || ("$prev" == "=" && "${words[cword - 2]}" == "--host") ]]; then
+		COMPREPLY=($(compgen -A hostname -- "$cur"))
 		return
 	fi
-	if [[ "$prev" == "--host" ]]; then
-		COMPREPLY=($(compgen -A hostname -- "$cur"))
+	if [[ $cword -le $subcmd_index ]]; then
+		if [[ $cword -eq 1 ]]; then
+			COMPREPLY=($(compgen -W "--host $subcommands" -- "$cur"))
+		else
+			COMPREPLY=($(compgen -W "$subcommands" -- "$cur"))
+		fi
 		return
 	fi
 
@@ -40,87 +52,124 @@ _babysit() {
 		COMPREPLY=($(compgen -W "$(__babysit_sessions)" -- "$cur"))
 		return
 	fi
+	# Values of other flags: offer what fits, never subcommand arguments.
+	case "$prev" in
+	--cwd)
+		COMPREPLY=($(compgen -d -- "$cur"))
+		return
+		;;
+	--format)
+		COMPREPLY=($(compgen -W "plain ansi json" -- "$cur"))
+		return
+		;;
+	--id | --namespace | --namespace-prefix | --title | --timeout | --idle-timeout | --size | --view-cmd | --env | --interval | --recent | --tail | --grep | --since | --settle | --older-than | --hostname)
+		return
+		;;
+	esac
+
+	# The action of a subcommand that has actions (serve, tailnet, pi, config).
+	local action="${words[subcmd_index + 1]}"
+	local first_arg=$((cword == subcmd_index + 1))
 
 	case "$subcmd" in
 	run)
 		case "$cur" in
-		-*) COMPREPLY=($(compgen -W "--id --namespace --title --detach --no-tty --timeout --idle-timeout --size --json" -- "$cur")) ;;
+		-*) COMPREPLY=($(compgen -W "--id --namespace --title -d --detach --no-tty --timeout --idle-timeout --size --view-cmd --json --cwd --env" -- "$cur")) ;;
 		*) COMPREPLY=($(compgen -c -- "$cur")) ;;
 		esac
 		;;
-	wait)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --timeout" -- "$cur"))
-		;;
-	wait-idle)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --settle --timeout" -- "$cur"))
-		;;
-	expect)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --timeout --since --from-now --raw --screen --json" -- "$cur"))
-		;;
-	key | resize | flag | unflag)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
-		;;
-	title)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --clear --json" -- "$cur"))
-		;;
 	list | ls)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --watch --all-hosts --interval --recent --namespace --namespace-prefix" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json -w --watch --interval --all-hosts --recent --namespace --namespace-prefix" -- "$cur"))
+		;;
+	hosts)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json" -- "$cur"))
+		;;
+	events)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --recent --interval" -- "$cur"))
 		;;
 	status | st | info)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --json" -- "$cur"))
 		;;
 	log | logs)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --tail --grep --raw --since --follow --json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --tail --grep --raw --since -f --follow --json --timestamps" -- "$cur"))
 		;;
 	screenshot | shot)
-		case "$prev" in
-		--format)
-			COMPREPLY=($(compgen -W "plain ansi json" -- "$cur"))
-			return
-			;;
-		esac
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --format --trim" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --format --trim" -- "$cur"))
 		;;
-	cat | put)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session" -- "$cur"))
+	cat)
+		if [[ "$cur" == -* ]]; then
+			COMPREPLY=($(compgen -W "-s --session" -- "$cur"))
+		else
+			COMPREPLY=($(compgen -f -- "$cur"))
+		fi
+		;;
+	put)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session" -- "$cur"))
+		;;
+	wait)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --timeout" -- "$cur"))
 		;;
 	send | type)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-newline --json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session -n --no-newline --json" -- "$cur"))
 		;;
-	restart | r | detach)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
+	key)
+		if [[ "$cur" == -* ]]; then
+			COMPREPLY=($(compgen -W "-s --session --json" -- "$cur"))
+		else
+			COMPREPLY=($(compgen -W "$keys" -- "$cur"))
+		fi
+		;;
+	expect)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --timeout --since --from-now --raw --screen --json" -- "$cur"))
+		;;
+	wait-idle)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --settle --timeout" -- "$cur"))
+		;;
+	restart | r | resize | flag | unflag | detach)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --json" -- "$cur"))
+		;;
+	title)
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --clear --json" -- "$cur"))
 		;;
 	kill | stop)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --namespace --namespace-prefix --json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --namespace --namespace-prefix --json" -- "$cur"))
 		;;
 	attach | a)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-reconnect --since --from-now" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --no-reconnect --since --from-now" -- "$cur"))
 		;;
 	prune)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --older-than --dry-run --json" -- "$cur"))
 		;;
 	serve)
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "install uninstall status --hostname" -- "$cur"))
+		if [[ "$cur" == -* ]]; then
+			COMPREPLY=($(compgen -W "--hostname" -- "$cur"))
+		else
+			COMPREPLY=($(compgen -W "install uninstall status" -- "$cur"))
+		fi
 		;;
 	tailnet)
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "status login" -- "$cur"))
+		if ((first_arg)); then
+			COMPREPLY=($(compgen -W "status login" -- "$cur"))
+		elif [[ "$action" == status && "$cur" == -* ]]; then
+			COMPREPLY=($(compgen -W "--json" -- "$cur"))
+		fi
 		;;
 	pi)
-		if [[ $cword -eq 2 ]]; then
+		if ((first_arg)); then
 			COMPREPLY=($(compgen -W "install uninstall path" -- "$cur"))
 		elif [[ "$cur" == -* ]]; then
-			case "${words[2]}" in
+			case "$action" in
 			install) COMPREPLY=($(compgen -W "--files-only --json" -- "$cur")) ;;
 			uninstall) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
 			esac
 		fi
 		;;
 	config)
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "zsh bash" -- "$cur"))
+		((first_arg)) && COMPREPLY=($(compgen -W "zsh bash" -- "$cur"))
 		;;
 	help)
 		# help takes a subcommand name as its argument.
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot cat put send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet pi config" -- "$cur"))
+		((first_arg)) && COMPREPLY=($(compgen -W "$subcommands" -- "$cur"))
 		;;
 	esac
 }

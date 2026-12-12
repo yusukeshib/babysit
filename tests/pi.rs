@@ -40,7 +40,10 @@ fn fake_pi(root: &Path, list: &str) -> PathBuf {
 
 fn babysit(root: &Path, pi: Option<&Path>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_babysit"));
-    command.env("HOME", root).args(args);
+    command
+        .env("HOME", root)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .args(args);
     match pi {
         Some(pi) => command.env("BABYSIT_PI", pi),
         None => command
@@ -148,5 +151,22 @@ fn install_without_pi_writes_files_and_prints_the_command() {
         String::from_utf8_lossy(&path.stdout).trim(),
         dir.to_string_lossy()
     );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn uninstall_unregisters_a_dir_that_no_longer_exists() {
+    let root = temp_root("gone");
+    let dir = root.join(".babysit/pi");
+    // Deleted by hand, but pi still lists it: as its source only, relative
+    // to pi's agent dir, without the resolved path of an existing dir.
+    let pi = fake_pi(&root, "User packages:\n  ../../.babysit/pi\n");
+    let result = json(&babysit(&root, Some(&pi), &["pi", "uninstall", "--json"]));
+    assert_eq!(result["unregistered"], true);
+    assert_eq!(
+        calls(&root),
+        vec!["list".to_string(), format!("remove {}", dir.display())]
+    );
+    assert!(!dir.exists());
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -139,11 +139,50 @@ pub struct Listed {
 
 /// Parse `pi list` output. Sources are indented two spaces, the resolved
 /// install path of each source four spaces, under a `User packages:` heading.
+/// A local source whose directory is missing has no resolved path; its
+/// source is relative to pi's agent directory.
 pub fn parse_list(output: &str, dir: &Path) -> Listed {
+    parse_list_in(output, dir, pi_agent_dir().as_deref())
+}
+
+/// pi's config directory, which relative user-scope sources are relative
+/// to: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
+fn pi_agent_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".pi/agent"))
+}
+
+/// `path` with `.` and `..` components resolved without touching the file
+/// system (the directory may not exist).
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parse_list_in(output: &str, dir: &Path, agent_dir: Option<&Path>) -> Listed {
     let canonical = std::fs::canonicalize(dir).ok();
     let is_dir = |text: &str| {
         let path = Path::new(text.trim_end_matches('/'));
-        path == dir || canonical.as_deref() == Some(path)
+        let resolved = match agent_dir {
+            Some(base) if path.is_relative() => normalize_lexically(&base.join(path)),
+            _ => path.to_path_buf(),
+        };
+        [path, resolved.as_path()]
+            .iter()
+            .any(|p| *p == dir || canonical.as_deref() == Some(*p))
     };
     let plain = String::from_utf8_lossy(&strip_ansi_escapes::strip(output)).into_owned();
     let mut listed = Listed::default();
@@ -175,9 +214,12 @@ pub fn parse_list(output: &str, dir: &Path) -> Listed {
 fn run_pi(pi: &Path, dir: &Path, args: &[OsString]) -> Result<std::process::Output> {
     // Run from the extension dir: it has no `.pi/` of its own, so pi never
     // consults (or asks to trust) project-local settings of the caller's cwd.
+    // Without the dir (deleted by hand, while pi still lists it), `/` has none
+    // either.
+    let cwd = if dir.is_dir() { dir } else { Path::new("/") };
     Command::new(pi)
         .args(args)
-        .current_dir(dir)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("running {}", pi.display()))
@@ -295,7 +337,9 @@ pub fn uninstall(bs: &Babysit, json: bool) -> Result<()> {
     let mut unregistered = false;
     let pi = pi_executable();
     match &pi {
-        Some(pi) if dir.is_dir() => {
+        // Also when the dir is gone: pi may still list it, and then warns
+        // about the missing package on every start.
+        Some(pi) => {
             if pi_list(pi, &dir)?.dir {
                 let output = run_pi(pi, &dir, &["remove".into(), dir.clone().into_os_string()])?;
                 if !output.status.success() {
@@ -310,7 +354,6 @@ pub fn uninstall(bs: &Babysit, json: bool) -> Result<()> {
                 human.push(format!("unregistered {} from pi", dir.display()));
             }
         }
-        Some(_) => {}
         None => human.push(format!(
             "`pi` was not found on PATH; if pi still lists the extension, run:\n  pi remove {}",
             shell_quote(&dir_text)
@@ -441,6 +484,22 @@ mod tests {
         let colored =
             "\u{1b}[1mUser packages:\u{1b}[22m\n  npm:@yusukeshib/pi-babysit (filtered)\n";
         assert!(parse_list(colored, dir).npm);
+    }
+
+    #[test]
+    fn parse_list_resolves_a_missing_relative_source_against_the_agent_dir() {
+        // pi lists a local source whose directory is gone without a resolved
+        // path line.
+        let dir = Path::new("/home/u/.babysit/pi");
+        let out = "User packages:\n  ../../.babysit/pi\n";
+        let agent = Path::new("/home/u/.pi/agent");
+        assert!(parse_list_in(out, dir, Some(agent)).dir);
+        assert!(!parse_list_in(out, dir, Some(Path::new("/other/.pi/agent"))).dir);
+        assert!(!parse_list_in(out, dir, None).dir);
+        assert_eq!(
+            normalize_lexically(Path::new("/a/b/./../../c/d")),
+            Path::new("/c/d")
+        );
     }
 
     #[test]

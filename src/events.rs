@@ -4,7 +4,7 @@ use crate::cache::{FileStamp, ListCache, Stamps, session_paths};
 use crate::session::{self, Meta, NamespaceFilter, Status};
 use crate::watch::{DirEvent, DirWatch};
 use crate::{Babysit, SessionInfo, run};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
@@ -33,8 +33,7 @@ impl Babysit {
         recent: Option<&str>,
         interval: &str,
     ) -> Result<()> {
-        let period = run::parse_duration(interval)?;
-        ensure!(!period.is_zero(), "events interval must be positive");
+        let period = run::parse_interval(interval)?;
         let recent = recent.map(session::parse_age).transpose()?;
         let mut input = BufReader::new(tokio::io::stdin()).lines();
         let mut output = tokio::io::stdout();

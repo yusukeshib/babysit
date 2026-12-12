@@ -175,3 +175,76 @@ fn namespaces_filter_list_kill_and_prune() {
     cli(&root, &["kill", "-s", &plain]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn kill_namespace_skips_the_calling_session() {
+    let root = temp_root("namespace-self");
+    let own = start(&root, None, &["--namespace", "ns"], &["sleep", "30"]);
+    let other = start(&root, None, &["--namespace", "ns"], &["sleep", "30"]);
+    // As if run from inside `own` (sessions export their id).
+    let output = Command::new(bin())
+        .env("HOME", &root)
+        .env("BABYSIT_SESSION_ID", &own)
+        .env_remove("BABYSIT_NAMESPACE")
+        .args(["kill", "--namespace", "ns", "--json"])
+        .output()
+        .unwrap();
+    let results = json(&output);
+    let result = |id: &str| {
+        results
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from {results}"))
+            .clone()
+    };
+    assert_eq!(result(&own)["skipped"], "self");
+    assert!(result(&other).get("result").is_some(), "{results}");
+    let state = |id: &str| {
+        json(&cli(&root, &["status", "-s", id, "--json"]))["status"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    wait_until(Duration::from_secs(5), || state(&other) == "killed");
+    assert_eq!(state(&own), "running");
+    cli(&root, &["kill", "-s", &own]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn prune_reports_and_fails_on_a_session_it_could_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("prune-fail");
+    let stuck = start(&root, None, &[], &["true"]);
+    let gone = start(&root, None, &[], &["true"]);
+    for id in [&stuck, &gone] {
+        wait_until(Duration::from_secs(5), || {
+            cli(&root, &["wait", "-s", id]).status.code() == Some(0)
+        });
+    }
+    // A directory whose entries cannot be removed.
+    let locked = root.join(".babysit/sessions").join(&stuck).join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("file"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = cli(&root, &["prune", "--json"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!output.status.success(), "a failed removal must fail prune");
+    let results: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |id: &str| {
+        results
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from {results}"))
+            .clone()
+    };
+    assert_eq!(row(&gone)["deleted"], true);
+    assert_eq!(row(&stuck)["deleted"], false);
+    assert!(row(&stuck)["error"].as_str().is_some_and(|e| !e.is_empty()));
+    std::fs::remove_dir_all(root).unwrap();
+}
