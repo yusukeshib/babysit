@@ -648,13 +648,27 @@ pub async fn write_note(bs: &Babysit, id: &str, message: &str) -> Result<()> {
     // inode, so a stamp comparison (`babysit events`, the list cache) always
     // sees it.
     let path = bs.note_path(id);
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = unique_temp_path(&bs.session_dir(id), "note");
     tokio::fs::write(&tmp, message.as_bytes()).await?;
     if let Err(error) = tokio::fs::rename(&tmp, &path).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(error.into());
     }
     mark_registry_changed(bs).await
+}
+
+/// A temp file name in `dir` for writing `name` by rename, unique across
+/// processes (pid) and across concurrent writers in one process (counter), so
+/// two writers never share, truncate, or rename away each other's temp file.
+fn unique_temp_path(dir: &Path, name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let count = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".{name}.{}.{nanos}.{count}.tmp",
+        std::process::id()
+    ))
 }
 
 /// Clear a session's attention note (`babysit unflag`). Missing note is fine.
@@ -752,10 +766,7 @@ pub fn require_title(title: &str) -> Result<String> {
 pub async fn write_title(bs: &Babysit, id: &str, title: &str) -> Result<String> {
     let title = require_title(title)?;
     let path = bs.title_path(id);
-    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
-    let tmp = bs
-        .session_dir(id)
-        .join(format!(".title.{}.{nanos}.tmp", std::process::id()));
+    let tmp = unique_temp_path(&bs.session_dir(id), "title");
     tokio::fs::write(&tmp, title.as_bytes())
         .await
         .with_context(|| format!("writing title for {id}"))?;
@@ -959,6 +970,35 @@ mod tests {
         // The session dir must exist; a title never creates one.
         assert!(write_title(&bs, "missing", "x").await.is_err());
         assert!(!bs.session_dir("missing").exists());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// Concurrent notes from one process (an embedder, or the worker racing a
+    /// `flag`) each write their own temp file, so every write succeeds whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_notes_in_one_process_do_not_collide() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-session-note-race-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        tokio::fs::create_dir_all(bs.session_dir("n"))
+            .await
+            .unwrap();
+        let messages: Vec<String> = (0..64)
+            .map(|i| format!("note {i} {}", "x".repeat(4096)))
+            .collect();
+        let writes = messages.iter().map(|message| {
+            let bs = bs.clone();
+            let message = message.clone();
+            tokio::spawn(async move { write_note(&bs, "n", &message).await })
+        });
+        for write in writes.collect::<Vec<_>>() {
+            write.await.unwrap().unwrap();
+        }
+        let note = read_note(&bs, "n").await.unwrap();
+        assert!(messages.contains(&note), "torn note");
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
