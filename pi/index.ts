@@ -1378,7 +1378,7 @@ async function sendRpc(
 	id: string,
 	cmd: Record<string, unknown>,
 ): Promise<{ offset: number } | { error: string }> {
-	const r = await bs(["send", "-s", id, "--json", JSON.stringify(cmd)]);
+	const r = await bs(["send", "-s", id, "--json", "--", JSON.stringify(cmd)]);
 	if (r.code !== 0) return { error: r.stderr || r.stdout || "send failed" };
 	try {
 		return { offset: JSON.parse(r.stdout).offset as number };
@@ -1564,6 +1564,7 @@ async function expectRpcResponse(
 			String(from),
 			"--timeout",
 			remainingMs === undefined ? timeout : `${remainingMs}ms`,
+			"--",
 			rpcResponsePattern(command),
 		],
 		{ signal },
@@ -1684,7 +1685,8 @@ async function searchLog(
 	signal?: AbortSignal,
 	maxBytes = TAIL_MAX_BYTES,
 ): Promise<{ text: string; error?: string }> {
-	const result = await bs(["log", "-s", id, "--grep", pattern, "--tail", String(maxLines)], { signal });
+	// `--grep=` keeps a pattern that starts with `-` from being read as an option.
+	const result = await bs(["log", "-s", id, `--grep=${pattern}`, "--tail", String(maxLines)], { signal });
 	if (signal?.aborted) return { text: "", error: "Log search was interrupted." };
 	return result.code === 0
 		? { text: clip(result.stdout.trimEnd(), maxBytes) }
@@ -3097,6 +3099,7 @@ async function spawnSubagent(
 		String(resp.offset),
 		"--timeout",
 		"500ms",
+		"--",
 		'(?m)^\\{"type":"(?:message_end|error|extension_error|agent_settled)"',
 	]);
 	if (startupProbe.code === 0) {
@@ -3314,7 +3317,8 @@ function attachCmd(id: string): string {
 
 interface WaitOutcome {
 	id: string;
-	kind: "done" | "exited" | "timeout" | "interrupted";
+	/** `error`: the wait itself failed (for example an invalid expect regex). */
+	kind: "done" | "exited" | "timeout" | "interrupted" | "error";
 	ok: boolean;
 	text: string;
 	status?: BsSession | null;
@@ -3799,9 +3803,12 @@ async function waitForExit(
 	// "0" (and any zero duration) means no limit to babysit, so a finite limit
 	// is at least 1ms, kept in milliseconds so sub-second limits stay exact.
 	const t = limitMs != null ? `${Math.max(1, Math.ceil(limitMs))}ms` : "0";
+	/** Why `babysit expect` failed, other than a timeout or the session ending. */
+	let expectFailure: string | undefined;
 
 	if (expectPattern) {
-		const e = await bs(["expect", "-s", id, "--timeout", t, expectPattern], { signal });
+		// `--`: a pattern such as "--- PASS" is a regex, not an option.
+		const e = await bs(["expect", "-s", id, "--timeout", t, "--", expectPattern], { signal });
 		if (signal?.aborted) {
 			return { id, kind: "interrupted", ok: false, text: `wait for ${id} was interrupted.` };
 		}
@@ -3826,6 +3833,22 @@ async function waitForExit(
 				kind: "timeout",
 				ok: false,
 				text: `⏱ wait timed out; /${expectPattern}/ not seen in ${id} output yet (still running).`,
+				status: st0,
+			};
+		}
+		// babysit expect exits 1 both when the session ends first and on errors
+		// (an invalid Rust regex, a rejected argument); only the latter say so.
+		if (e.code !== 124 && e.code !== 130 && !/ ended before matching /.test(e.stderr)) {
+			expectFailure = (e.stderr || e.stdout).trim() || `babysit expect exited ${e.code}`;
+		}
+		if (expectFailure && st0?.state === "running") {
+			return {
+				id,
+				kind: "error",
+				ok: false,
+				text:
+					`Waiting for /${expectPattern}/ in ${id} failed (the process is still running): ${expectFailure}\n` +
+					`The pattern is a Rust regex. Log: ${logPath(id)}`,
 				status: st0,
 			};
 		}
@@ -3910,6 +3933,7 @@ async function waitForExit(
 				? "worker-dead: the babysit supervisor disappeared without an exit status"
 				: ok ? "completed successfully" : `exited with code ${st.exit_code ?? "?"}`) +
 			`${runtime ? ` after ${runtime}` : ""}${expectPattern ? ` before /${expectPattern}/ appeared` : ""}.` +
+			(expectFailure ? ` Waiting for the pattern failed: ${expectFailure}` : "") +
 			(workerDead
 				? " The supervisor disappeared without recording an exit; possible causes include host process cleanup, endpoint security, or a supervisor crash. The command may have started, so retry only if it is safe and idempotent."
 				: "") +
@@ -5613,7 +5637,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 				if (params.keys?.length) {
-					const r = await bs(["key", "-s", params.id, ...params.keys]);
+					const r = await bs(["key", "-s", params.id, "--", ...params.keys]);
 					if (r.code !== 0) {
 						return {
 							content: [{ type: "text", text: r.stderr || "key send failed" }],
@@ -5625,7 +5649,8 @@ export default function (pi: ExtensionAPI) {
 				if (params.text != null) {
 					const args = ["send", "-s", params.id];
 					if (params.noNewline) args.push("--no-newline");
-					args.push(params.text);
+					// `--`: text such as "-h" or "--yes" is input, not an option.
+					args.push("--", params.text);
 					const r = await bs(args);
 					if (r.code !== 0) {
 						return {
