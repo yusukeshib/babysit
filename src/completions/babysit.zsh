@@ -1,7 +1,10 @@
 #compdef babysit
 
-# Return the host selected anywhere on the current command line. `words` is a
-# zsh completion-special array and is dynamically visible from helper functions.
+# Return the host selected on the current command line: a `--host` after the
+# subcommand (in `words`, a zsh completion-special array dynamically visible
+# from helper functions), else one before it (captured by `_babysit` in
+# `__bs_top_host`, because `*::` narrows `words` to the subcommand's
+# arguments), else local.
 __babysit_host() {
     local i
     for (( i = 1; i <= ${#words}; i++ )); do
@@ -18,7 +21,7 @@ __babysit_host() {
                 ;;
         esac
     done
-    print -r -- local
+    print -r -- "${__bs_top_host:-local}"
 }
 
 # Complete known session ids. Local completion reads ~/.babysit directly so it
@@ -82,10 +85,19 @@ _babysit() {
     # shellcheck disable=SC2034
     typeset -A opt_args
 
-    _arguments -C \
-        '--host=[Run on an SSH destination]:host:_hosts' \
+    # -A: options after the subcommand belong to it (a --host there stays in
+    # `words` for __babysit_host instead of being taken here).
+    _arguments -C -A '-*' \
+        '--host=[Run on another host (SSH destination or ts://NAME)]:host:_hosts' \
         '1: :->subcmd' \
         '*:: :->args'
+
+    # A --host given before the subcommand; read by __babysit_host. The inner
+    # _arguments calls below replace opt_args, so keep it now.
+    # shellcheck disable=SC2034
+    local __bs_top_host="${(Q)opt_args[--host]}"
+    # --host is global: it may also follow the subcommand.
+    local __bs_host_spec='--host=[Run on another host (SSH destination or ts://NAME)]:host:_hosts'
 
     case $state in
         subcmd)
@@ -95,18 +107,20 @@ _babysit() {
             subcmds=(
                 'run:Wrap a shell command in a PTY'
                 'list:List all babysit sessions'
+                'hosts:List babysit hosts on the tailnet'
+                'events:Stream session changes as JSON lines'
                 'status:Show status of a session'
                 'log:Show recent output from the wrapped command'
                 'screenshot:Capture the current visible screen'
                 'cat:Print a file on the host'
                 'put:Write stdin to a new file for a session'
+                'wait:Block until the command exits and return its code'
                 'restart:Restart the wrapped command'
                 'kill:Terminate the wrapped command'
                 'send:Send text to the wrapped command stdin'
                 'key:Send named keys (Enter, Up, Esc, C-c, F1, …)'
                 'expect:Block until a regex appears in the output'
                 'wait-idle:Block until output has been quiet for a while'
-                'wait:Block until the command exits and return its code'
                 'resize:Resize the wrapped command terminal (COLSxROWS)'
                 'flag:Flag a session for human attention'
                 'unflag:Clear a session attention flag'
@@ -115,7 +129,6 @@ _babysit() {
                 'detach:Detach any terminal attached to a session'
                 'prune:Delete finished or dead sessions'
                 'upgrade:Self-update to the latest version'
-                'hosts:List babysit hosts on the tailnet'
                 'serve:Tailnet gateway for --host ts://NAME (install/uninstall/status)'
                 'tailnet:Tailnet node status/login of the local serve'
                 'pi:Install the pi extension (install/uninstall/path)'
@@ -125,123 +138,157 @@ _babysit() {
             _describe 'subcommand' subcmds
             ;;
         args)
-            local subcmd_index=1
-            if [[ ${words[1]} == --host ]]; then
-                subcmd_index=3
-            elif [[ ${words[1]} == --host=* ]]; then
-                subcmd_index=2
-            fi
-            case ${words[$subcmd_index]} in
+            case ${words[1]} in
                 run)
                     _arguments \
+                        "$__bs_host_spec" \
                         '--id=[Session id to assign]:id:' \
                         '--namespace=[Group the session under this namespace]:namespace:' \
                         '--title=[Human-readable session title]:title:' \
-                        '--detach[Run detached in the background]' \
+                        '(-d --detach)'{-d,--detach}'[Run detached in the background]' \
                         '--no-tty[Use pipes instead of a PTY (clean line output)]' \
                         '--timeout=[Auto-terminate after e.g. 30s, 10m, 2h]:duration:' \
                         '--idle-timeout=[Auto-terminate after this long with no output]:duration:' \
                         '--size=[Initial terminal size COLSxROWS]:size:' \
+                        '--view-cmd=[Pipe the attach view through this shell command]:command:' \
                         '--json[Print the session id as JSON]' \
+                        '--cwd=[Working directory on the execution host]:directory:_directories' \
+                        '*--env=[Environment variable for the command]:NAME=VALUE:' \
                         '(-)1:command:_command_names -e' \
                         '*::arguments:_normal'
                     ;;
                 list|ls)
                     _arguments \
+                        "$__bs_host_spec" \
                         '--json[Output as JSON]' \
-                        '--watch[Refresh the list in place]' \
+                        '(-w --watch)'{-w,--watch}'[Refresh the list in place]' \
                         '--interval=[Refresh interval for --watch]:duration:' \
                         '--all-hosts[Also list every tailnet host]' \
                         '--recent=[Only unfinished sessions or ones changed this recently]:duration:' \
                         '--namespace=[Only sessions in this namespace]:namespace:' \
                         '--namespace-prefix=[Only namespaces with this prefix]:prefix:'
                     ;;
+                hosts)
+                    _arguments '--json[Output as JSON]'
+                    ;;
+                events)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '--namespace=[Only sessions in this namespace]:namespace:' \
+                        '--namespace-prefix=[Only namespaces with this prefix]:prefix:' \
+                        '--recent=[Only unfinished sessions or ones changed this recently]:duration:' \
+                        '--interval=[Registry scan interval]:duration:'
+                    ;;
                 status|st|info)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--json[Output as JSON]'
                     ;;
                 log|logs)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--tail=[Show only the last N lines]:lines:' \
                         '--grep=[Only show lines matching this regex]:regex:' \
                         '--raw[Include raw ANSI escapes]' \
                         '--since=[Only output bytes after this raw-log offset]:bytes:' \
-                        '--follow[Stream new output live until exit]' \
-                        '--json[Emit JSON {text, offset, done}]'
+                        '(-f --follow)'{-f,--follow}'[Stream new output live until exit]' \
+                        '--json[Emit JSON {text, offset, done}]' \
+                        '--timestamps[With --since --raw --json, add capture times]'
                     ;;
                 screenshot|shot)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--format=[Output format]:format:(plain ansi json)' \
                         '--trim[Drop trailing blank lines and whitespace]'
                     ;;
                 cat)
                     _arguments \
-                        '--session[Resolve a relative path in this session directory]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Resolve a relative path in this session directory]:session:__babysit_sessions' \
                         ':file:_files'
                     ;;
                 put)
                     _arguments \
-                        '--session[The session the file is for]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[The session the file is for]:session:__babysit_sessions' \
                         ':name: '
+                    ;;
+                wait)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
+                        '--timeout=[Give up after e.g. 30s, 10m]:duration:'
                     ;;
                 send|type)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
-                        '--no-newline[Do not append a trailing newline]' \
-                        '--json[Emit JSON {sent, offset}]'
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
+                        '(-n --no-newline)'{-n,--no-newline}'[Do not append a trailing newline]' \
+                        '--json[Emit JSON {sent, offset}]' \
+                        ':text: '
+                    ;;
+                key)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
+                        '--json[Emit JSON {sent, offset}]' \
+                        '*:key:(Enter Tab Esc Space Backspace Up Down Left Right Home End Insert Delete PageUp PageDown F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 C-c C-d C-z C-l)'
                     ;;
                 kill|stop)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--namespace=[Kill every live session in this namespace]:namespace:' \
                         '--namespace-prefix=[Kill every live session under this prefix]:prefix:' \
                         '--json[Emit a JSON result]'
                     ;;
                 title)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '(1)--clear[Remove the title]' \
                         '--json[Emit a JSON result]' \
                         '(--clear)1:title:'
                     ;;
-                restart|r|detach|key|resize|flag|unflag)
+                restart|r|detach|resize|flag|unflag)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--json[Emit a JSON result]'
                     ;;
                 attach|a)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--no-reconnect[Return instead of reconnecting after SSH loss]' \
-                        '--since=[Start at this raw-log byte offset]:bytes:' \
-                        '--from-now[Only output produced after attaching]'
+                        '(--from-now)--since=[Start at this raw-log byte offset]:bytes:' \
+                        '(--since)--from-now[Only output produced after attaching]'
                     ;;
                 expect)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--timeout=[Give up after e.g. 30s, 2m; exits 124]:duration:' \
-                        '--since=[Start scanning from this raw-log byte offset]:bytes:' \
-                        '--from-now[Only match output produced from now on]' \
-                        '--raw[Match against raw output incl. ANSI escapes]' \
-                        '--screen[Match against the rendered TUI screen]' \
-                        '--json[Emit JSON {matched, offset}]'
+                        '(--from-now --screen)--since=[Start scanning from this raw-log byte offset]:bytes:' \
+                        '(--since --screen)--from-now[Only match output produced from now on]' \
+                        '(--screen)--raw[Match against raw output incl. ANSI escapes]' \
+                        '(--since --from-now --raw)--screen[Match against the rendered TUI screen]' \
+                        '--json[Emit JSON {matched, offset}]' \
+                        ':regex: '
                     ;;
                 wait-idle)
                     _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--settle=[Required quiet period, e.g. 500ms, 2s]:duration:' \
                         '--timeout=[Give up after e.g. 30s; exits 124]:duration:'
                     ;;
-                wait)
-                    _arguments \
-                        '--session[Session id]:session:__babysit_sessions' \
-                        '--timeout=[Give up after e.g. 30s, 10m]:duration:'
-                    ;;
                 prune)
                     _arguments \
+                        "$__bs_host_spec" \
                         '--namespace=[Only sessions in this namespace]:namespace:' \
                         '--namespace-prefix=[Only namespaces with this prefix]:prefix:' \
                         '--older-than=[Only sessions unchanged for this long]:duration:' \
@@ -249,20 +296,14 @@ _babysit() {
                         '--json[Emit the deleted/would-delete sessions as JSON]'
                     ;;
                 serve)
-                    if (( CURRENT == 2 )); then
-                        local -a actions
-                        # shellcheck disable=SC2034  # used by _describe below
-                        actions=('install:Install the user service' 'uninstall:Remove the user service' 'status:Show service and node state')
-                        _describe 'action' actions
-                    fi
+                    _arguments \
+                        '--hostname=[Tailnet node name suffix]:name:' \
+                        '1:action:((install\:"Install the user service" uninstall\:"Remove the user service" status\:"Show service and node state"))'
                     ;;
                 tailnet)
-                    if (( CURRENT == 2 )); then
-                        local -a actions
-                        # shellcheck disable=SC2034  # used by _describe below
-                        actions=('status:Show node state' 'login:Log the node in')
-                        _describe 'action' actions
-                    fi
+                    _arguments \
+                        '1:action:((status\:"Show node state" login\:"Log the node in"))' \
+                        '--json[Output as JSON (status)]'
                     ;;
                 pi)
                     if (( CURRENT == 2 )); then
@@ -297,9 +338,10 @@ _babysit() {
                         local -a helpcmds
                         # shellcheck disable=SC2034  # used by _describe below
                         helpcmds=(
-                            run list status log screenshot cat put send key expect
-                            wait-idle wait resize flag unflag title restart kill
-                            attach detach prune upgrade hosts serve tailnet pi config
+                            run list hosts events status log screenshot cat put
+                            wait restart kill send key expect wait-idle resize
+                            flag unflag title attach detach prune upgrade serve
+                            tailnet pi config
                         )
                         _describe 'subcommand' helpcmds
                     fi
