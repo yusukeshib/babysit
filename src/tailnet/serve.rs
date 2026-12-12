@@ -7,7 +7,7 @@
 use super::exec::{self, Keepalive, TRANSPORT_FAILURE};
 use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
 use super::health::{self, ConnectTimeouts, Degraded, Startup};
-use super::{ExecReply, Host, Identity, LocalRequest, PORT, Status};
+use super::{AbortOnDrop, ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::PermissionsExt;
@@ -75,6 +75,9 @@ const MIN_UPTIME_BEFORE_REBUILD: Duration = Duration::from_secs(30);
 /// Connection timeouts rebuild the node at most once per this window.
 const CONNECT_TIMEOUT_REBUILD_WINDOW: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an accepted connection may wait for the peer lookup that
+/// authorizes it.
+const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// A started node that is not on the tailnet after this long (not counting
 /// time spent waiting for a login) is restarted; see `health::watch_startup`.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
@@ -235,16 +238,6 @@ async fn run_node(
     error
 }
 
-/// Aborts the task when dropped, including when the future holding it is
-/// dropped because the node was reported degraded.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Replaces this process with a fresh `babysit serve` (same executable,
 /// arguments and environment; same pid, so a service manager sees no exit).
 /// The local socket file is removed first: the new process must not mistake
@@ -351,7 +344,10 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
         let device = device.clone();
         tokio::spawn(async move {
             let remote = stream.remote_addr();
-            let verdict = check_peer(&device, remote.ip()).await;
+            let verdict =
+                tokio::time::timeout(PEER_CHECK_TIMEOUT, check_peer(&device, remote.ip()))
+                    .await
+                    .unwrap_or_else(|_| Err("timed out looking up the peer".into()));
             let peer_name = verdict
                 .as_ref()
                 .map(|(name, _)| name.clone())

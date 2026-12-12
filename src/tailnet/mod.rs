@@ -141,6 +141,16 @@ pub struct Status {
 
 pub use crate::exe::stable_exe;
 
+/// Aborts the task when dropped, including when the future holding it is
+/// dropped (a node reported degraded, a connection that ended).
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,16 @@
 //! The exec protocol: the `__tailnet-exec` helper (client) asks a remote
 //! `babysit serve` (server) to run `babysit <args>` and relays stdio, exit
 //! code, and connection loss with ssh-like semantics.
+//!
+//! Flow control: every queue between a producer (the remote command's
+//! output, the local stdin, the client's input for the remote command) and
+//! the connection is bounded, so a slow consumer stops the producer instead
+//! of letting either side buffer a whole stream. Liveness is kept apart from
+//! consumption: each side's writer sends `PING` frames by itself, and a side
+//! does not count the time it spends waiting for its own local consumer as
+//! silence from the peer.
 
+use super::AbortOnDrop;
 use super::compress::{self, Compressor, Decompressor};
 use super::frame::{
     self, ERROR, EXIT, ExecHeader, Frame, PING, PROTOCOL_VERSION, STDERR, STDERR_ZSTD, STDIN,
@@ -14,10 +23,26 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 /// Read buffer for the exec stream (see `serve`).
 const READ_BUFFER: usize = 64 * 1024;
+
+/// Frames queued between a producer and the writer, or between the reader
+/// and its consumer. Output frames carry at most 32 KiB of output each.
+const QUEUE_FRAMES: usize = 32;
+
+/// `STDIN` payloads queued for the remote command's stdin.
+const STDIN_QUEUE: usize = 16;
+
+/// While the remote command does not take its stdin, the server stops reading
+/// the connection (that is the backpressure on the client's input), so it
+/// cannot see the client's keepalive either. It then waits this many
+/// keepalive timeouts before it treats the client as gone.
+const STDIN_STALL_TIMEOUTS: u32 = 6;
+
+/// How long [`refuse`] may take to deliver its error.
+const REFUSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Exit code for any transport failure, like ssh.
 pub const TRANSPORT_FAILURE: i32 = 255;
@@ -40,51 +65,74 @@ impl Default for Keepalive {
     }
 }
 
-/// Spawn a task that reads frames into a channel. The channel closes when the
-/// stream ends or fails (cancel-safe consumption from `select!`).
-fn spawn_frame_reader<R>(mut reader: R) -> mpsc::Receiver<Frame>
+/// Spawn a task that reads frames into a bounded channel (cancel-safe
+/// consumption from `select!`). The channel ends after the stream ends; a
+/// read error (a broken connection or a protocol violation such as an
+/// oversized frame) is delivered as the last item. Dropping the returned
+/// guard stops the task and drops the reader, so a peer that never sends
+/// EOF cannot keep the connection alive.
+fn spawn_frame_reader<R>(mut reader: R) -> (mpsc::Receiver<Result<Frame>>, AbortOnDrop)
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        while let Ok(Some(frame)) = frame::read_frame(&mut reader).await {
-            if tx.send(frame).await.is_err() {
-                break;
+    let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+    let task = tokio::spawn(async move {
+        loop {
+            match frame::read_frame(&mut reader).await {
+                Ok(Some(frame)) => {
+                    if tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
             }
         }
     });
-    rx
+    (rx, AbortOnDrop(task))
 }
 
-/// Spawn the single owner of the write half. Dropping every sender flushes the
-/// queue and shuts the writer down.
-fn spawn_frame_writer<W>(
-    mut writer: W,
-) -> (mpsc::UnboundedSender<Frame>, tokio::task::JoinHandle<()>)
+/// Spawn the single owner of the write half. It writes the queued frames and,
+/// every `ping` interval, a `PING`, so keepalives never wait behind a queue
+/// of output or input. Dropping every sender flushes the queue and shuts the
+/// writer down; dropping the guard stops it at once.
+fn spawn_frame_writer<W>(mut writer: W, ping: Duration) -> (mpsc::Sender<Frame>, AbortOnDrop)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
+    let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
     let task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
+        let mut ticker = tokio::time::interval(ping);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let frame = tokio::select! {
+                frame = rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+                _ = ticker.tick() => Frame::new(PING, Vec::new()),
+            };
             if frame::write_frame(&mut writer, &frame).await.is_err() {
                 return;
             }
         }
         let _ = writer.shutdown().await;
     });
-    (tx, task)
+    (tx, AbortOnDrop(task))
 }
 
 /// Forward a byte stream as frames of `kind`, each read as one frame (so
 /// nothing waits for a buffer to fill). With a compressor, every read is
-/// compressed and flushed into its own frame.
+/// compressed and flushed into its own frame. Waits while the queue is full,
+/// so the source is read only as fast as the connection carries it.
 async fn pump<R: AsyncRead + Unpin>(
     mut reader: R,
     kind: u8,
     mut compressor: Option<Compressor>,
-    tx: mpsc::UnboundedSender<Frame>,
+    tx: mpsc::Sender<Frame>,
 ) {
     let mut buf = vec![0u8; 32 * 1024];
     loop {
@@ -97,12 +145,13 @@ async fn pump<R: AsyncRead + Unpin>(
             Some(compressor) => match compressor.compress(&buf[..n]) {
                 Ok(packed) => packed,
                 Err(error) => {
-                    let _ = tx.send(Frame::new(ERROR, format!("compressing output: {error}")));
+                    let message = format!("compressing output: {error}");
+                    let _ = tx.send(Frame::new(ERROR, message)).await;
                     return;
                 }
             },
         };
-        if tx.send(Frame::new(kind, payload)).is_err() {
+        if tx.send(Frame::new(kind, payload)).await.is_err() {
             return;
         }
     }
@@ -119,14 +168,53 @@ fn output_encoding(header: &ExecHeader, plain: u8, zstd: u8) -> (u8, Option<Comp
     (plain, None)
 }
 
-/// Send an ERROR frame and close, for requests refused before running anything.
+/// Send an ERROR frame and close, for requests refused before running
+/// anything. Gives up after a few seconds, so a peer that stops reading
+/// cannot hold the connection.
 pub async fn refuse<S>(stream: S, message: &str)
 where
     S: AsyncWrite + Unpin,
 {
-    let mut stream = stream;
-    let _ = frame::write_frame(&mut stream, &Frame::new(ERROR, message.as_bytes().to_vec())).await;
-    let _ = stream.shutdown().await;
+    refuse_within(stream, message, REFUSE_TIMEOUT).await;
+}
+
+async fn refuse_within<S>(mut stream: S, message: &str, limit: Duration)
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(limit, async {
+        let _ =
+            frame::write_frame(&mut stream, &Frame::new(ERROR, message.as_bytes().to_vec())).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
+}
+
+/// Queue an ERROR frame, close the queue, and wait (at most `limit`) for the
+/// writer to deliver it.
+async fn send_error(
+    out: mpsc::Sender<Frame>,
+    mut writer: AbortOnDrop,
+    message: &str,
+    limit: Duration,
+) {
+    let _ = tokio::time::timeout(limit, async {
+        let _ = out
+            .send(Frame::new(ERROR, message.as_bytes().to_vec()))
+            .await;
+        drop(out);
+        let _ = (&mut writer.0).await;
+    })
+    .await;
+}
+
+/// Wait for room in a queue that may already be closed (`None` never
+/// resolves).
+async fn reserve<T>(tx: Option<mpsc::Sender<T>>) -> Option<mpsc::OwnedPermit<T>> {
+    match tx {
+        Some(tx) => tx.reserve_owned().await.ok(),
+        None => std::future::pending().await,
+    }
 }
 
 /// The user's home directory, when it is one.
@@ -151,14 +239,13 @@ where
         .await
         .context("timed out waiting for the exec header")??
         .context("connection closed before the exec header")?;
-    let (out, writer) = spawn_frame_writer(write_half);
+    let (out, mut writer) = spawn_frame_writer(write_half, keepalive.interval);
     let header: ExecHeader = match serde_json::from_str(&header) {
         Ok(header) => header,
         Err(error) => {
-            let _ = out.send(Frame::new(ERROR, format!("invalid exec header: {error}")));
-            drop(out);
-            let _ = writer.await;
-            bail!("invalid exec header: {error}");
+            let message = format!("invalid exec header: {error}");
+            send_error(out, writer, &message, keepalive.timeout).await;
+            bail!(message);
         }
     };
     if header.version != PROTOCOL_VERSION {
@@ -166,9 +253,7 @@ where
             "remote babysit speaks tailnet protocol {PROTOCOL_VERSION}, client sent {}; upgrade babysit on both hosts",
             header.version
         );
-        let _ = out.send(Frame::new(ERROR, message.clone()));
-        drop(out);
-        let _ = writer.await;
+        send_error(out, writer, &message, keepalive.timeout).await;
         bail!(message);
     }
 
@@ -198,12 +283,8 @@ where
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let _ = out.send(Frame::new(
-                ERROR,
-                format!("starting remote babysit: {error}"),
-            ));
-            drop(out);
-            let _ = writer.await;
+            let message = format!("starting remote babysit: {error}");
+            send_error(out, writer, &message, keepalive.timeout).await;
             return Err(error).context("starting remote babysit");
         }
     };
@@ -223,7 +304,7 @@ where
         stderr_compressor,
         out.clone(),
     ));
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
     let mut child_stdin = child.stdin.take().unwrap();
     tokio::spawn(async move {
         while let Some(bytes) = stdin_rx.recv().await {
@@ -234,6 +315,9 @@ where
         // Sender dropped (STDIN_EOF or connection end): close the pipe.
     });
     let mut stdin_tx = Some(stdin_tx);
+    // A STDIN payload waiting for room in the stdin queue. While one waits,
+    // the connection is not read: that is the backpressure on the client.
+    let mut stdin_pending: Option<Vec<u8>> = None;
 
     let done = async move {
         let status = child.wait().await;
@@ -243,33 +327,71 @@ where
     };
     tokio::pin!(done);
 
-    let mut incoming = spawn_frame_reader(read_half);
+    let (mut incoming, _reader) = spawn_frame_reader(read_half);
     let mut ticker = tokio::time::interval(keepalive.interval);
     let mut last_seen = Instant::now();
+    let mut out = Some(out);
+    // The command has exited: its EXIT frame waits for room in the queue,
+    // then the writer drains the queue while the client stays alive.
+    let mut exited = false;
+    let mut exit: Option<Frame> = None;
     loop {
         tokio::select! {
-            status = &mut done => {
+            status = &mut done, if !exited => {
+                exited = true;
                 let code = match status {
                     Ok(status) => exit_code(status),
                     Err(_) => TRANSPORT_FAILURE,
                 };
-                let _ = out.send(Frame::exit(code));
-                drop(out);
-                let _ = writer.await;
-                return Ok(());
+                exit = Some(Frame::exit(code));
+                stdin_tx = None;
+                stdin_pending = None;
             }
-            frame = incoming.recv() => match frame {
-                Some(frame) => {
+            permit = reserve(out.clone()), if exit.is_some() => {
+                if let (Some(permit), Some(frame)) = (permit, exit.take()) {
+                    permit.send(frame);
+                }
+                exit = None;
+                // Closing the queue lets the writer finish and shut down.
+                out = None;
+            }
+            _ = &mut writer.0, if exited && out.is_none() => return Ok(()),
+            permit = reserve(stdin_tx.clone()), if stdin_pending.is_some() => {
+                match (permit, stdin_pending.take()) {
+                    (Some(permit), Some(bytes)) => {
+                        permit.send(bytes);
+                    }
+                    // The command closed its stdin: drop the input.
+                    _ => stdin_tx = None,
+                }
+                // The wait was on the command, not the client.
+                last_seen = Instant::now();
+            }
+            frame = incoming.recv(), if stdin_pending.is_none() => match frame {
+                Some(Ok(frame)) => {
                     last_seen = Instant::now();
                     match frame.kind {
                         STDIN => {
                             if let Some(tx) = &stdin_tx {
-                                let _ = tx.send(frame.payload);
+                                match tx.try_send(frame.payload) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(bytes)) => {
+                                        stdin_pending = Some(bytes);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => stdin_tx = None,
+                                }
                             }
                         }
                         STDIN_EOF => stdin_tx = None,
                         _ => {}
                     }
+                }
+                // After the exit, the client may close as soon as it has
+                // the EXIT frame: nothing is left to deliver then.
+                _ if exited => return Ok(()),
+                Some(Err(error)) => {
+                    hang_up(pgid).await;
+                    return Err(error.context("reading from the client"));
                 }
                 None => {
                     hang_up(pgid).await;
@@ -277,11 +399,18 @@ where
                 }
             },
             _ = ticker.tick() => {
-                if last_seen.elapsed() > keepalive.timeout {
+                let limit = if stdin_pending.is_some() {
+                    keepalive.timeout * STDIN_STALL_TIMEOUTS
+                } else {
+                    keepalive.timeout
+                };
+                if last_seen.elapsed() > limit {
+                    if exited {
+                        bail!("client keepalive timed out after the command exited");
+                    }
                     hang_up(pgid).await;
                     bail!("client keepalive timed out");
                 }
-                let _ = out.send(Frame::new(PING, Vec::new()));
             }
         }
     }
@@ -329,21 +458,25 @@ where
         report(&mut stderr, &format!("sending request: {error}")).await;
         return TRANSPORT_FAILURE;
     }
-    let (out, _writer) = spawn_frame_writer(write_half);
-    match stdin {
+    // `out` lives until this returns: closing the queue would shut the
+    // connection's write half, which the server takes for a disconnect.
+    let (out, _writer) = spawn_frame_writer(write_half, keepalive.interval);
+    let _stdin_pump = match stdin {
         Some(stdin) => {
             let stdin_out = out.clone();
-            tokio::spawn(async move {
+            Some(AbortOnDrop(tokio::spawn(async move {
                 pump(stdin, STDIN, None, stdin_out.clone()).await;
-                let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new()));
-            });
+                let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new())).await;
+            })))
         }
         None => {
-            let _ = out.send(Frame::new(STDIN_EOF, Vec::new()));
+            let _ = out.send(Frame::new(STDIN_EOF, Vec::new())).await;
+            None
         }
-    }
+    };
 
-    let mut incoming = spawn_frame_reader(BufReader::with_capacity(READ_BUFFER, read_half));
+    let (mut incoming, _reader) =
+        spawn_frame_reader(BufReader::with_capacity(READ_BUFFER, read_half));
     let mut ticker = tokio::time::interval(keepalive.interval);
     let mut last_seen = Instant::now();
     // One zstd stream per output, started by its first compressed frame.
@@ -351,12 +484,22 @@ where
     let mut stderr_zstd: Option<Decompressor> = None;
     loop {
         tokio::select! {
+            // Frames already received go first: the deadline below is about
+            // the server going quiet, not about frames waiting here.
+            biased;
             frame = incoming.recv() => {
-                let Some(frame) = frame else {
-                    report(&mut stderr, "connection to the remote babysit was lost").await;
-                    return TRANSPORT_FAILURE;
+                let frame = match frame {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(error)) => {
+                        let message = format!("connection to the remote babysit failed: {error:#}");
+                        report(&mut stderr, &message).await;
+                        return TRANSPORT_FAILURE;
+                    }
+                    None => {
+                        report(&mut stderr, "connection to the remote babysit was lost").await;
+                        return TRANSPORT_FAILURE;
+                    }
                 };
-                last_seen = Instant::now();
                 match frame.kind {
                     STDOUT => {
                         if stdout.write_all(&frame.payload).await.is_err() {
@@ -399,13 +542,17 @@ where
                     }
                     _ => {}
                 }
+                // A slow local reader may have held the write above for a
+                // long time. The server kept running (our writer kept
+                // pinging it) and its frames were only waiting to be read,
+                // so that time is not silence.
+                last_seen = Instant::now();
             }
             _ = ticker.tick() => {
                 if last_seen.elapsed() > keepalive.timeout {
                     report(&mut stderr, "remote babysit stopped responding").await;
                     return TRANSPORT_FAILURE;
                 }
-                let _ = out.send(Frame::new(PING, Vec::new()));
             }
         }
     }
@@ -931,6 +1078,238 @@ mod tests {
         assert_eq!(code, TRANSPORT_FAILURE);
         assert!(String::from_utf8_lossy(&err).contains("stopped responding"));
         drop(silent);
+    }
+
+    /// Short keepalives, with room for a loaded test machine.
+    fn fast() -> Keepalive {
+        Keepalive {
+            interval: Duration::from_millis(100),
+            timeout: Duration::from_millis(500),
+        }
+    }
+
+    /// A local stdout that stops reading for many keepalive timeouts (`| less`
+    /// paused on a long log) must not make either side declare the other dead.
+    #[tokio::test]
+    async fn a_slow_local_reader_does_not_starve_the_keepalive() {
+        let (server, client_end) = UnixStream::pair().unwrap();
+        let server =
+            tokio::spawn(async move { serve(server, &PathBuf::from("/bin/sh"), fast()).await });
+        let len = 4 << 20;
+        let (out_w, mut out_r) = tokio::io::duplex(1024);
+        let mut err = Vec::new();
+        let reader = tokio::spawn(async move {
+            // Eight keepalive timeouts without reading.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut out = Vec::new();
+            out_r.read_to_end(&mut out).await.unwrap();
+            out
+        });
+        let code = client(
+            client_end,
+            // Still running while the local reader stalls.
+            &plain_header(&format!("head -c {len} /dev/zero; sleep 1")),
+            Some(tokio::io::empty()),
+            out_w,
+            &mut err,
+            fast(),
+        )
+        .await;
+        let out = reader.await.unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(out.len(), len);
+        server.await.unwrap().unwrap();
+    }
+
+    /// The remote command's output waits for the client instead of piling up
+    /// in serve's memory.
+    #[tokio::test]
+    async fn output_waits_for_a_slow_client() {
+        let dir = tempfile_dir();
+        let marker = dir.join("written");
+        let (server, client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+        });
+        let len = 32 << 20;
+        let (out_w, mut out_r) = tokio::io::duplex(64 * 1024);
+        let script = format!("head -c {len} /dev/zero; touch '{}'", marker.display());
+        let header = plain_header(&script);
+        let session = tokio::spawn(async move {
+            let mut err = Vec::new();
+            let code = client(
+                client_end,
+                &header,
+                Some(tokio::io::empty()),
+                out_w,
+                &mut err,
+                Keepalive::default(),
+            )
+            .await;
+            (code, err)
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !marker.exists(),
+            "the whole output was buffered while nobody read it"
+        );
+        let mut out = Vec::new();
+        out_r.read_to_end(&mut out).await.unwrap();
+        let (code, err) = session.await.unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(out.len(), len);
+        assert!(marker.exists());
+        server.await.unwrap().unwrap();
+    }
+
+    /// Counts the bytes read through it.
+    struct CountingReader<R> {
+        inner: R,
+        bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            let read = buf.filled().len() - before;
+            self.bytes
+                .fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+            result
+        }
+    }
+
+    /// Local stdin is read only as fast as the remote command takes it: a
+    /// command that does not read its stdin stops the client from reading
+    /// more than a bounded amount.
+    #[tokio::test]
+    async fn stdin_is_read_only_as_fast_as_the_remote_command_takes_it() {
+        let (server, client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+        });
+        let bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stdin = CountingReader {
+            inner: tokio::io::repeat(b'x').take(64 << 20),
+            bytes: bytes.clone(),
+        };
+        let mut err = Vec::new();
+        let code = client(
+            client_end,
+            &plain_header("sleep 1"),
+            Some(stdin),
+            Vec::new(),
+            &mut err,
+            Keepalive::default(),
+        )
+        .await;
+        let read = bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(read < 16 << 20, "{read} bytes of stdin read ahead");
+        server.await.unwrap().unwrap();
+    }
+
+    /// Whether the server has dropped its end of `client_end`: writing to a
+    /// socket whose peer is gone fails. The probe writes three bytes in
+    /// total, less than a frame header, so a reader still holding the
+    /// connection waits for more instead of ending on them.
+    async fn wait_until_dropped(client_end: &UnixStream) -> bool {
+        for byte in [PING, 0, 0] {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match client_end.try_write(&[byte]) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+        false
+    }
+
+    /// A client that goes silent without closing (a laptop that lost its
+    /// network) must not keep the connection open after the server gives up
+    /// on it.
+    #[tokio::test]
+    async fn a_silent_client_releases_the_connection() {
+        let (server, mut client_end) = UnixStream::pair().unwrap();
+        let server =
+            tokio::spawn(async move { serve(server, &PathBuf::from("/bin/sh"), fast()).await });
+        frame::write_line(&mut client_end, &header("sleep 30"))
+            .await
+            .unwrap();
+        let error = server.await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("keepalive"), "{error:#}");
+        assert!(
+            wait_until_dropped(&client_end).await,
+            "the server kept the connection of a client it gave up on"
+        );
+    }
+
+    /// A client that stops reading and pinging while output is pending (the
+    /// write to it blocks forever) must not pin the server's writer either.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_releases_the_connection() {
+        let (server, mut client_end) = UnixStream::pair().unwrap();
+        let server =
+            tokio::spawn(async move { serve(server, &PathBuf::from("/bin/sh"), fast()).await });
+        frame::write_line(&mut client_end, &plain_header("head -c 10000000 /dev/zero"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server never gave up on a silent client")
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("keepalive"), "{error:#}");
+        assert!(
+            wait_until_dropped(&client_end).await,
+            "a blocked write kept the connection open"
+        );
+    }
+
+    /// A peer that never reads cannot hold a refusal.
+    #[tokio::test]
+    async fn a_refusal_gives_up_on_a_peer_that_does_not_read() {
+        let (stream, _peer) = tokio::io::duplex(1);
+        let message = "x".repeat(1000);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            refuse_within(stream, &message, Duration::from_millis(100)),
+        )
+        .await
+        .expect("refuse waited for a peer that never reads");
+    }
+
+    /// A protocol violation is reported as one, not as a lost connection.
+    #[tokio::test]
+    async fn a_protocol_error_is_reported_as_such() {
+        let (mut server_end, client_end) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            frame::read_line(&mut server_end).await.unwrap().unwrap();
+            server_end
+                .write_all(&[STDOUT, 0xff, 0xff, 0xff, 0xff])
+                .await
+                .unwrap();
+            // Keep the connection open until the client gives up.
+            let _ = frame::read_frame(&mut server_end).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut err = Vec::new();
+        let code = client(
+            client_end,
+            &header("exit 0"),
+            Some(tokio::io::empty()),
+            Vec::new(),
+            &mut err,
+            Keepalive::default(),
+        )
+        .await;
+        assert_eq!(code, TRANSPORT_FAILURE);
+        let err = String::from_utf8_lossy(&err);
+        assert!(err.contains("frame payload too large"), "{err}");
     }
 
     fn tempfile_dir() -> PathBuf {
