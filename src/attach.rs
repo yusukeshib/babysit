@@ -358,17 +358,11 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                 Ok(Some((S_READY, _))) => ready = true,
                 Ok(Some((S_OUTPUT, payload))) => {
                     ready = true;
-                    use std::io::Write as _;
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(&payload);
-                    let _ = out.flush();
+                    if stdout_closed(&payload) { exit_code = STDOUT_CLOSED_EXIT; break; }
                 }
                 Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
                     ready = true;
-                    use std::io::Write as _;
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(&payload[8..]);
-                    let _ = out.flush();
+                    if stdout_closed(&payload[8..]) { exit_code = STDOUT_CLOSED_EXIT; break; }
                 }
                 Ok(Some((S_ERROR, payload))) => {
                     return Err(anyhow!("attach failed: {}", String::from_utf8_lossy(&payload)));
@@ -432,6 +426,21 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
     Ok(exit_code)
 }
 
+/// Exit code when stdout's reader went away: what a shell reports for a
+/// process killed by SIGPIPE (128 + 13).
+const STDOUT_CLOSED_EXIT: i32 = 141;
+
+/// Write session output to stdout. True when stdout's reader is gone (the
+/// attach client catches SIGPIPE, so the write fails with EPIPE): the client
+/// then stops, leaving the session running; dropping the raw-mode guard
+/// restores the terminal.
+fn stdout_closed(bytes: &[u8]) -> bool {
+    use std::io::Write as _;
+    let mut out = std::io::stdout();
+    let result = out.write_all(bytes).and_then(|()| out.flush());
+    matches!(result, Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
 /// After detaching (or the worker vanishing), the wrapped program is still
 /// running and never reset the terminal modes it had enabled, so the shell we
 /// return to would be left in alt-screen / mouse / bracketed-paste /
@@ -487,9 +496,10 @@ async fn recorded_exit_code(bs: &Babysit, id: &str) -> i32 {
 
 fn exit_code_from_status(status: Option<Status>) -> i32 {
     match status {
+        // An exit without a code is never a success.
         Some(s) => s
             .exit_code
-            .unwrap_or(if s.state == State::Killed { 130 } else { 0 }),
+            .unwrap_or(if s.state == State::Killed { 130 } else { 1 }),
         None => 0,
     }
 }

@@ -26,9 +26,12 @@ fn main() -> Result<()> {
 
 async fn run() -> Result<()> {
     // Rust sets SIGPIPE to SIG_IGN at startup, which turns a closed pipe into
-    // a panic on the next write (`babysit log | head`) and is also inherited
-    // by the wrapped command. Restore the default so we exit quietly on a
-    // broken pipe and children get normal SIGPIPE behavior.
+    // a panic on the next write (`babysit log | head`). Restore the default so
+    // short-lived output commands exit quietly on a broken pipe. Long-lived
+    // processes (the worker, `serve`, an attach client) switch to a no-op
+    // handler below instead: a write to a closed pipe then fails with EPIPE
+    // rather than killing them, and wrapped commands still start with the
+    // default action (a caught signal resets to it across exec).
     #[cfg(unix)]
     unsafe {
         use nix::sys::signal::{SigHandler, Signal, signal};
@@ -52,6 +55,10 @@ async fn run() -> Result<()> {
         if cmd.is_empty() {
             eprintln!("babysit: empty command after `--`");
             std::process::exit(2);
+        }
+        if !detach {
+            // The foreground form attaches.
+            babysit::run::catch_sigpipe();
         }
         let bs = Babysit::from_home()?;
         let code = bs
@@ -113,10 +120,12 @@ async fn run() -> Result<()> {
                 }
                 let generated = id.is_none();
                 let id = id.unwrap_or_else(session::new_id);
+                // Every value uses the `=` form: one that starts with `-` (an
+                // id, a namespace, a title, a view command) would otherwise
+                // be parsed as a flag there.
                 let mut args = vec![
                     "run".into(),
-                    "--id".into(),
-                    id.clone(),
+                    format!("--id={id}"),
                     "--detach".into(),
                     "--json".into(),
                 ];
@@ -124,16 +133,16 @@ async fn run() -> Result<()> {
                 // inherited namespace explicitly.
                 if let Some(namespace) = namespace.or_else(env_namespace) {
                     babysit::session::validate_namespace(&namespace)?;
-                    args.extend(["--namespace".into(), namespace]);
+                    args.push(format!("--namespace={namespace}"));
                 }
                 // So is the session it is started from.
                 let parent = parent.or_else(env_parent);
                 if let Some(parent) = &parent {
                     session::validate_id(parent)?;
-                    args.extend(["--parent".into(), parent.clone()]);
+                    args.push(format!("--parent={parent}"));
                 }
                 // Titles are not inherited, so only an explicit --title is
-                // forwarded (`=` form: a title may start with `-`).
+                // forwarded.
                 if let Some(title) = title {
                     let title = session::require_title(&title)?;
                     args.push(format!("--title={title}"));
@@ -142,27 +151,26 @@ async fn run() -> Result<()> {
                     args.push("--no-tty".into());
                 }
                 if let Some(value) = timeout {
-                    args.extend(["--timeout".into(), value]);
+                    args.push(format!("--timeout={value}"));
                 }
                 if let Some(value) = idle_timeout {
-                    args.extend(["--idle-timeout".into(), value]);
+                    args.push(format!("--idle-timeout={value}"));
                 }
                 if let Some(value) = size {
-                    args.extend(["--size".into(), value]);
+                    args.push(format!("--size={value}"));
                 }
                 if let Some(value) = view_cmd {
-                    args.extend(["--view-cmd".into(), value]);
+                    args.push(format!("--view-cmd={value}"));
                 }
                 if let Some(cwd) = cwd {
-                    args.extend([
-                        "--cwd".into(),
-                        cwd.into_os_string()
-                            .into_string()
-                            .map_err(|_| anyhow::anyhow!("remote --cwd must be valid UTF-8"))?,
-                    ]);
+                    let cwd = cwd
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("remote --cwd must be valid UTF-8"))?;
+                    args.push(format!("--cwd={cwd}"));
                 }
                 for (name, value) in env {
-                    args.extend(["--env".into(), format!("{name}={value}")]);
+                    args.push(format!("--env={name}={value}"));
                 }
                 args.push("--".into());
                 args.extend(cmd.clone());
@@ -173,12 +181,12 @@ async fn run() -> Result<()> {
                     && !output.status.success()
                     && rejects_parent_flag(&output.stderr)
                 {
+                    let flag = format!("--parent={parent}");
                     let at = args
                         .iter()
-                        .position(|a| a == "--parent")
+                        .position(|a| *a == flag)
                         .expect("--parent was added");
-                    debug_assert_eq!(&args[at + 1], parent);
-                    args.drain(at..at + 2);
+                    args.remove(at);
                     output = remote::capture(&host, &args).await?;
                 }
                 let created = if output.status.success() {
@@ -283,6 +291,11 @@ async fn run() -> Result<()> {
             env,
             cmd,
         } => {
+            // The worker supervises for the session's lifetime, and the
+            // foreground form attaches.
+            if detached_id.is_some() || !detach {
+                babysit::run::catch_sigpipe();
+            }
             let code = bs
                 .run_with_environment(
                     cmd,
@@ -452,6 +465,7 @@ async fn run() -> Result<()> {
             since,
             from_now,
         } => {
+            babysit::run::catch_sigpipe();
             let start = match (since, from_now) {
                 (_, true) => attach::Start::Now,
                 (Some(offset), false) => attach::Start::Offset(offset),
@@ -519,7 +533,10 @@ async fn run() -> Result<()> {
             {
                 use babysit::tailnet::{serve, service};
                 match action {
-                    None => serve::run(&bs, hostname).await,
+                    None => {
+                        babysit::run::catch_sigpipe();
+                        serve::run(&bs, hostname).await
+                    }
                     Some(cli::ServeAction::Install) => service::install(&bs),
                     Some(cli::ServeAction::Uninstall) => service::uninstall(),
                     Some(cli::ServeAction::Status) => service::status(&bs).await,

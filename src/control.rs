@@ -112,10 +112,13 @@ impl Response {
 }
 
 /// Message from the control loop to the main loop, for actions that need
-/// coordinated lifecycle changes. Kill carries a reply plus a flush acknowledgement
-/// so the worker stays alive until the client has received the response.
+/// coordinated lifecycle changes. Both carry a reply, sent once the action is
+/// done or has failed; Kill also carries a flush acknowledgement so the worker
+/// stays alive until the client has received the response.
 pub enum LoopMessage {
-    Restart,
+    Restart {
+        reply: oneshot::Sender<std::result::Result<serde_json::Value, String>>,
+    },
     Kill {
         reply: oneshot::Sender<std::result::Result<serde_json::Value, String>>,
         response_flushed: oneshot::Receiver<()>,
@@ -140,8 +143,9 @@ pub struct Handle {
     pub exit_rx: watch::Receiver<Option<ExitInfo>>,
     /// Bumped to force-detach all currently-attached clients.
     pub detach_tx: Arc<watch::Sender<u64>>,
-    /// Count of currently-attached clients, so shutdown can wait for them to
-    /// drain the final output + exit frame before tearing the socket down.
+    /// Count of currently-attached clients and in-flight requests, so shutdown
+    /// can wait for them to drain the final output + exit frame (or their
+    /// response) before the worker exits.
     pub attached: Arc<AtomicUsize>,
     /// Optional shell command the live output is piped through per attached
     /// client (e.g. a JSONL→human formatter). `None` streams raw bytes. The
@@ -329,6 +333,10 @@ async fn handle_conn(stream: UnixStream, handle: Handle) -> Result<()> {
         return handle_attach(br, wr, handle, cols, rows, since, protocol).await;
     }
 
+    // A request racing the end of the session must still get its response
+    // before the worker exits.
+    handle.attached.fetch_add(1, Ordering::SeqCst);
+    let _in_flight = AttachedGuard(handle.attached.clone());
     let is_kill = matches!(req, Request::Kill);
     let (response_flushed_tx, response_flushed_rx) = oneshot::channel();
     let resp = match dispatch(req, &handle, is_kill.then_some(response_flushed_rx)).await {
@@ -413,14 +421,16 @@ async fn dispatch(
         }
         Request::Kill => {
             let (reply_tx, reply_rx) = oneshot::channel();
-            handle
-                .action_tx
-                .send(LoopMessage::Kill {
-                    reply: reply_tx,
-                    response_flushed: response_flushed
-                        .expect("kill requests include a flush acknowledgement"),
-                })
-                .map_err(|_| anyhow!("main loop is gone"))?;
+            let queued = handle.action_tx.send(LoopMessage::Kill {
+                reply: reply_tx,
+                response_flushed: response_flushed
+                    .expect("kill requests include a flush acknowledgement"),
+            });
+            if queued.is_err() {
+                // The session is ending: the main loop takes no more
+                // requests. Report how it finished.
+                return race_error(handle, "kill", FINISH_WAIT).await;
+            }
 
             match tokio::time::timeout(std::time::Duration::from_secs(7), reply_rx).await {
                 Ok(Ok(Ok(data))) => Ok(data),
@@ -429,19 +439,30 @@ async fn dispatch(
                     // The process can exit naturally while the kill request is
                     // racing the exit branch. Wait briefly for the terminal
                     // status write, but do not claim that this request killed it.
-                    kill_race_error(handle, std::time::Duration::from_millis(500)).await
+                    race_error(handle, "kill", FINISH_WAIT).await
                 }
-                Err(_) => kill_race_error(handle, std::time::Duration::from_millis(500))
+                Err(_) => race_error(handle, "kill", FINISH_WAIT)
                     .await
                     .context("timed out waiting for kill confirmation"),
             }
         }
         Request::Restart => {
-            handle
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if handle
                 .action_tx
-                .send(LoopMessage::Restart)
-                .map_err(|_| anyhow!("main loop is gone"))?;
-            Ok(serde_json::json!({"restart": "queued"}))
+                .send(LoopMessage::Restart { reply: reply_tx })
+                .is_err()
+            {
+                return race_error(handle, "restart", FINISH_WAIT).await;
+            }
+            // Stopping the old command can take a few seconds (SIGHUP, then
+            // SIGKILL for a stubborn process group).
+            match tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(data))) => Ok(data),
+                Ok(Ok(Err(error))) => Err(anyhow!(error)),
+                Ok(Err(_)) => race_error(handle, "restart", FINISH_WAIT).await,
+                Err(_) => Err(anyhow!("timed out waiting for the restart")),
+            }
         }
         Request::Detach => {
             // Bump the generation so every attached client's writer wakes.
@@ -453,21 +474,30 @@ async fn dispatch(
     }
 }
 
-async fn kill_race_error(
+/// How long a request that raced the end of the session waits for the
+/// terminal state: the worker drains output (up to 500ms) and may have to stop
+/// the command after a supervisor failure before recording it.
+const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The answer to a lifecycle request (`kill`, `restart`) that the session's
+/// end overtook.
+pub(crate) fn finished_before(action: &str, state: session::State) -> String {
+    format!("session finished before {action} request could be applied (state={state:?})")
+}
+
+async fn race_error(
     handle: &Handle,
+    action: &str,
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let status = session::read_status(&handle.bs, &handle.session_id).await?;
         if status.state.is_terminal() {
-            return Err(anyhow!(
-                "session finished before kill request could be applied (state={:?})",
-                status.state,
-            ));
+            return Err(anyhow!(finished_before(action, status.state)));
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!("kill ended without a persisted terminal state"));
+            return Err(anyhow!("{action} ended without a persisted terminal state"));
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -1093,6 +1123,66 @@ mod tests {
         // The hub sender is deliberately kept alive the whole time.
         drop(tx);
         drop(guard);
+    }
+
+    /// Once the main loop has stopped taking requests, kill and restart report
+    /// that the session finished instead of an internal error.
+    #[tokio::test]
+    async fn requests_after_the_main_loop_ended_get_the_race_error() {
+        use super::{Handle, Request, dispatch};
+        use crate::pane::{OutputHub, Pane};
+        use crate::session::{self, State, Status};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::{oneshot, watch};
+
+        let root = std::env::temp_dir().join(format!(
+            "babysit-late-request-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        std::fs::create_dir_all(bs.session_dir("s")).unwrap();
+        session::write_status(
+            &bs,
+            "s",
+            &Status {
+                state: State::Exited,
+                child_pid: None,
+                exit_code: Some(0),
+                last_change: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        let pane = Arc::new(
+            Pane::spawn(&["true".into()], 24, 80, &[], None, OutputHub::new(), false).unwrap(),
+        );
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
+        drop(action_rx);
+        let (_exit_tx, exit_rx) = watch::channel(None);
+        let handle = Handle::new(
+            bs,
+            "s".into(),
+            pane,
+            action_tx,
+            OutputHub::new(),
+            exit_rx,
+            Arc::new(watch::channel(0).0),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        for request in [Request::Kill, Request::Restart] {
+            let (_flushed_tx, flushed_rx) = oneshot::channel();
+            let error = dispatch(request, &handle, Some(flushed_rx))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("session finished before"),
+                "{error:#}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
