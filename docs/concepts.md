@@ -54,7 +54,8 @@ forwards the namespace explicitly.
 
 `list`, `events`, `kill`, and `prune` accept `--namespace NS` (exact) or
 `--namespace-prefix PREFIX`; without either they cover every session.
-`kill --namespace NS` terminates every live session in the namespace.
+`kill --namespace NS` terminates every live session in the namespace except
+the calling session (`$BABYSIT_SESSION_ID`), which it reports as skipped.
 `prune --older-than DUR` only deletes sessions whose last state change is at
 least that old. `list --recent DUR` and `events --recent DUR` report only
 sessions that have not finished (starting, running, or dead without a

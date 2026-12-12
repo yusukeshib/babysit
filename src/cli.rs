@@ -378,7 +378,8 @@ pub enum Command {
     /// Terminate the wrapped command
     ///
     /// With --namespace or --namespace-prefix (and no -s), terminates every
-    /// live session in the namespace instead of one session.
+    /// live session in the namespace instead of one session, except the
+    /// calling session ($BABYSIT_SESSION_ID), which is reported as skipped.
     #[command(alias = "stop")]
     Kill {
         #[command(flatten)]

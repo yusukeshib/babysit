@@ -288,9 +288,14 @@ impl Babysit {
 
     /// Kill every live session matching `filter`. A session that finishes on
     /// its own between the scan and the kill counts as skipped, not failed.
+    /// So does the caller's own session (`$BABYSIT_SESSION_ID`): killing it
+    /// would kill this command with it, before it got to the others.
     /// Fails (after reporting every session) if any kill failed.
     async fn kill_namespace(&self, filter: &NamespaceFilter, json: bool) -> Result<()> {
         let entries = gather_list_entries(self, filter, None).await?;
+        let own = std::env::var("BABYSIT_SESSION_ID")
+            .ok()
+            .filter(|id| !id.is_empty());
         let mut results = Vec::new();
         let mut failed = 0usize;
         for entry in entries
@@ -298,6 +303,13 @@ impl Babysit {
             .filter(|e| is_owner_alive(&e.meta, &e.status))
         {
             let id = &entry.meta.id;
+            if own.as_deref() == Some(id.as_str()) {
+                if !json {
+                    println!("skipped session {id} (the calling session)");
+                }
+                results.push(serde_json::json!({ "id": id, "skipped": "self" }));
+                continue;
+            }
             match operate(self, id, &Request::Kill, "kill").await {
                 Ok(data) => {
                     if !json {
@@ -663,6 +675,7 @@ impl Babysit {
         }
 
         let mut results = Vec::new();
+        let mut failed = 0usize;
         for (id, meta) in &targets {
             let cmd = meta.cmd.join(" ");
             if dry_run {
@@ -673,7 +686,16 @@ impl Babysit {
             } else {
                 let dir = self.session_dir(id);
                 if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
-                    eprintln!("babysit: failed to remove {}: {e}", dir.display());
+                    failed += 1;
+                    if !json {
+                        eprintln!("babysit: failed to remove {}: {e}", dir.display());
+                    }
+                    results.push(serde_json::json!({
+                        "id": id,
+                        "cmd": cmd,
+                        "deleted": false,
+                        "error": format!("removing {}: {e}", dir.display()),
+                    }));
                     continue;
                 }
                 let _ = tokio::fs::remove_file(self.control_socket_path(id)).await;
@@ -691,6 +713,7 @@ impl Babysit {
         if json {
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
+        anyhow::ensure!(failed == 0, "failed to delete {failed} session(s)");
         Ok(())
     }
 }
