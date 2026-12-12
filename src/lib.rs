@@ -23,6 +23,7 @@ pub mod pane;
 pub mod paths;
 pub mod pi;
 pub mod put;
+pub mod rawlog;
 pub mod remote;
 pub mod render;
 pub mod run;

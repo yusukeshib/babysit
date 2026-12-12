@@ -9,6 +9,7 @@ use crate::cli::ShotFormat;
 use crate::control::{Request, Response};
 use crate::logfile::{decode, grep_filter};
 use crate::paths::Babysit;
+use crate::rawlog::{self, SkipRule};
 use crate::session::{self, Meta, NamespaceFilter, State, Status};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
@@ -166,18 +167,18 @@ impl Babysit {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn log(
-        &self,
-        session: Option<String>,
-        tail: Option<usize>,
-        grep: Option<String>,
-        raw: bool,
-        since: Option<u64>,
-        follow: bool,
-        json: bool,
-        timestamps: bool,
-    ) -> Result<()> {
+    pub async fn log(&self, session: Option<String>, opts: LogOptions) -> Result<()> {
+        let LogOptions {
+            tail,
+            grep,
+            raw,
+            since,
+            until,
+            skip_json,
+            follow,
+            json,
+            timestamps,
+        } = opts;
         let id = session::resolve(self, session).await?;
         let path = self.output_log_path(&id);
         let re = grep
@@ -185,6 +186,15 @@ impl Babysit {
             .map(Regex::new)
             .transpose()
             .context("invalid --grep regex")?;
+        anyhow::ensure!(
+            skip_json.is_empty() || (raw && re.is_none() && tail.is_none() && !timestamps),
+            "--skip-json requires --raw and cannot be combined with --grep, --tail or --timestamps"
+        );
+        anyhow::ensure!(
+            until.is_none()
+                || (since.is_some() && !follow && re.is_none() && tail.is_none() && !timestamps),
+            "--until requires --since and cannot be combined with --follow, --grep, --tail or --timestamps"
+        );
 
         if follow {
             // `--tail N` starts at the last N (matching) lines, like `tail -f`.
@@ -195,18 +205,35 @@ impl Babysit {
                 }
                 (None, None) => 0,
             };
-            return follow_log(self, &id, &path, raw, start, re.as_ref()).await;
+            return follow_log(self, &id, &path, raw, start, re.as_ref(), skip_json).await;
         }
 
         // Checked before reading: once the session has finished, its log is
         // complete, so a reader told `done` has seen everything.
         let done = is_finished(self, &id).await;
-        if let Some(off) = since {
-            // Incremental read straight from the (append-only) log file. With
-            // --grep, stop after the last complete line while the session runs,
-            // so a line still being written is matched whole on the next poll.
-            let (bytes, offset, _) =
-                read_chunk(&path, off, usize::MAX, done, re.is_some() && !done).await?;
+        if since.is_some() || !skip_json.is_empty() {
+            // A range read straight from the (append-only) log file, ending at
+            // `--until` if given, without reading past it.
+            let off = since.unwrap_or(0);
+            let (mut bytes, mut offset) =
+                rawlog::read_range(&path, off, until, skip_json, done).await?;
+            if re.is_some() && !done {
+                // With --grep, stop after the last complete line while the
+                // session runs, so a line still being written is matched whole
+                // on the next poll. (--grep excludes --skip-json, so the output
+                // bytes are the raw bytes.)
+                let end = complete_lines_end(&bytes, usize::MAX);
+                offset -= (bytes.len() - end) as u64;
+                bytes.truncate(end);
+            }
+            if raw && re.is_none() && !json && !timestamps {
+                // Byte for byte, not decoded.
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                out.write_all(&bytes)?;
+                out.flush()?;
+                return Ok(());
+            }
             let text = decode(&bytes, raw);
             if timestamps {
                 let rows =
@@ -492,7 +519,7 @@ impl Babysit {
         // Where to start scanning. Default: the whole log, so an already-printed
         // marker still matches. `--from-now` opts into stream semantics;
         // `--since` is the race-free way to wait for output after a point.
-        let mut off = match since {
+        let off = match since {
             Some(o) => o,
             None if from_now => tokio::fs::metadata(&path)
                 .await
@@ -500,6 +527,7 @@ impl Babysit {
                 .unwrap_or(0),
             None => 0,
         };
+        let mut reader = rawlog::RangeReader::open(&path, off, None, Vec::new()).await?;
         let mut buf = String::new();
 
         loop {
@@ -507,13 +535,14 @@ impl Babysit {
             // its complete log on disk, so the reads below see all of it.
             let finished = finish_state(self, &id).await;
             loop {
-                let (bytes, new_off, more) =
-                    read_chunk(&path, off, READ_CHUNK, finished.is_finished(), false).await?;
-                off = new_off;
+                let mut bytes = Vec::new();
+                let more = reader
+                    .pump(&path, READ_CHUNK, finished.is_finished(), &mut bytes)
+                    .await?;
                 if !bytes.is_empty() {
                     buf.push_str(&decode(&bytes, raw));
                     if let Some(m) = re.find(&buf) {
-                        print_match(json, m.as_str(), Some(off))?;
+                        print_match(json, m.as_str(), Some(reader.offset()))?;
                         return Ok(0);
                     }
                     keep_window(&mut buf, EXPECT_WINDOW, EXPECT_WINDOW_MAX);
@@ -958,97 +987,39 @@ const EXPECT_WINDOW: usize = 1 << 20;
 /// JSON record, or a TUI that never prints a newline).
 const EXPECT_WINDOW_MAX: usize = 64 << 20;
 
-/// Read raw log bytes from `off`, at most `max` of them. Returns the bytes,
-/// the raw offset to resume from, and whether the read stopped at `max`
-/// (more may be available right away).
-///
-/// To keep incremental readers (`--since`, `--follow`, `expect`) from
-/// splitting a multi-byte UTF-8 char or an ANSI escape across reads, a
-/// partial trailing sequence is held back: the resume offset stops before it,
-/// so the next read picks it up once the rest has been written. With
-/// `whole_lines`, everything after the last `\n` is held back too (a line
-/// longer than `max` is still returned in pieces). Nothing is held back from
-/// the end of a `finished` session's log: no more bytes are coming.
-async fn read_chunk(
-    path: &std::path::Path,
-    off: u64,
-    max: usize,
-    finished: bool,
-    whole_lines: bool,
-) -> Result<(Vec<u8>, u64, bool)> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut f = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), off, false)),
-        Err(e) => return Err(e.into()),
-    };
-    let len = f.metadata().await?.len();
-    if off >= len {
-        return Ok((Vec::new(), len, false));
-    }
-    f.seek(std::io::SeekFrom::Start(off)).await?;
-    let want = (len - off).min(max as u64);
-    let mut bytes = Vec::with_capacity(want as usize);
-    (&mut f).take(want).read_to_end(&mut bytes).await?;
-    let capped = want < len - off;
-    if capped || !finished {
-        let mut end = safe_prefix_len(&bytes);
-        if whole_lines {
-            match bytes[..end].iter().rposition(|&b| b == b'\n') {
-                Some(i) => end = i + 1,
-                None if capped => {}
-                None => end = 0,
-            }
-        }
-        // A capped read must make progress even if the whole chunk looks
-        // like one unfinished sequence.
-        if end == 0 && capped {
-            end = bytes.len();
-        }
-        bytes.truncate(end);
-    }
-    let next = off + bytes.len() as u64;
-    Ok((bytes, next, capped))
+/// Options of [`Babysit::log`]; see `babysit log --help`.
+#[derive(Clone, Debug, Default)]
+pub struct LogOptions {
+    /// Last N lines.
+    pub tail: Option<usize>,
+    /// Only lines matching this regex.
+    pub grep: Option<String>,
+    /// Keep ANSI escapes (and, without `grep` and `json`, write the bytes of a
+    /// `since` or `follow` read unchanged).
+    pub raw: bool,
+    /// Start at this raw-log offset.
+    pub since: Option<u64>,
+    /// With `since`: stop after the line that holds byte `until - 1`.
+    pub until: Option<u64>,
+    /// Replace matching JSONL lines by skip markers (requires `raw`).
+    pub skip_json: Vec<SkipRule>,
+    /// Stream until the session exits.
+    pub follow: bool,
+    /// Emit `{text, offset, done}`.
+    pub json: bool,
+    /// Add capture timestamps (with `since`, `raw`, `json`).
+    pub timestamps: bool,
 }
 
-/// How many leading bytes of `bytes` are safe to emit right now. Holds back a
-/// trailing unterminated ANSI escape and a trailing truncated UTF-8 char so an
-/// incremental reader never splits one. Genuinely invalid mid-stream bytes are
-/// NOT held back (they'd never complete) — they fall through to lossy
-/// replacement.
-fn safe_prefix_len(bytes: &[u8]) -> usize {
-    let mut end = bytes.len();
-    // 1) Unterminated ANSI escape: if the run from the last ESC has no
-    //    terminator yet, cut before it.
-    if let Some(esc) = bytes.iter().rposition(|&b| b == 0x1b)
-        && !escape_complete(&bytes[esc..])
-    {
-        end = esc;
-    }
-    // 2) Truncated trailing UTF-8 char within [0, end): back up to where the
-    //    bytes are still valid (only for an incomplete tail, not real junk).
-    if let Err(e) = std::str::from_utf8(&bytes[..end])
-        && e.error_len().is_none()
-    {
-        end = e.valid_up_to();
-    }
-    end
-}
-
-/// True if the ANSI escape run starting at `tail[0] == ESC (0x1b)` already
-/// carries its terminator. Conservative: unknown/short forms are treated as
-/// complete so a reader never stalls on output it can't classify.
-fn escape_complete(tail: &[u8]) -> bool {
-    match tail.get(1) {
-        None => false, // lone trailing ESC — more is coming
-        // CSI `ESC [ … final`: final byte is 0x40..=0x7e.
-        Some(b'[') => tail[2..].iter().any(|&b| (0x40..=0x7e).contains(&b)),
-        // OSC `ESC ] … (BEL | ST)`: terminated by 0x07 or `ESC \`.
-        Some(b']') => tail[2..].contains(&0x07) || tail.windows(2).any(|w| w == [0x1b, b'\\']),
-        // SS3 `ESC O <byte>` (e.g. F1–F4): needs the trailing byte.
-        Some(b'O') => tail.len() >= 3,
-        // Two-byte `ESC <byte>`: already complete.
-        Some(_) => true,
+/// Where the complete lines of `bytes` end: just after its last `\n`. `--grep`
+/// with `--since` or `--follow` matches whole lines only, so the rest of a
+/// line still being written is left for the next read. A line that reaches
+/// `piece` bytes without a `\n` is let through in pieces rather than never.
+fn complete_lines_end(bytes: &[u8], piece: usize) -> usize {
+    match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(i) => i + 1,
+        None if bytes.len() >= piece => bytes.len(),
+        None => 0,
     }
 }
 
@@ -1099,9 +1070,13 @@ async fn is_finished(bs: &Babysit, id: &str) -> bool {
     finish_state(bs, id).await.is_finished()
 }
 
-/// Stream log output from `start` to stdout until the session finishes
-/// (tail -f style). With `re`, only matching lines; a line is matched once it
-/// is complete (or the session finished), never in pieces.
+/// Stream log output from `start` to stdout until the session finishes or
+/// its worker dies (tail -f style). With `re`, only matching lines; a line is
+/// matched once it is complete (or the session finished), never in pieces.
+/// With `skip_json`, matching JSONL lines become skip markers. Without `re`,
+/// `--raw` output is written byte for byte. The reader's state (a held-back
+/// tail, the `--skip-json` line state) carries over between polls, so each
+/// poll reads only the bytes appended since.
 async fn follow_log(
     bs: &Babysit,
     id: &str,
@@ -1109,22 +1084,32 @@ async fn follow_log(
     raw: bool,
     start: u64,
     re: Option<&Regex>,
+    skip_json: Vec<SkipRule>,
 ) -> Result<()> {
     use std::io::Write as _;
-    let mut off = start;
+    let mut reader = rawlog::RangeReader::open(path, start, None, skip_json).await?;
+    // With `re`: the start of a line still being written.
+    let mut pending = Vec::new();
     loop {
         // Checked before reading: the terminal status is written after the
         // final output flush, so the reads after seeing it get everything
         // and the stream can stop right after them.
         let finished = is_finished(bs, id).await;
         loop {
-            let (bytes, new_off, more) =
-                read_chunk(path, off, READ_CHUNK, finished, re.is_some()).await?;
-            off = new_off;
-            let text = grep_filter(decode(&bytes, raw), re);
-            if !text.is_empty() {
+            let mut bytes = std::mem::take(&mut pending);
+            let more = reader.pump(path, READ_CHUNK, finished, &mut bytes).await?;
+            if re.is_some() && (more || !finished) {
+                let end = complete_lines_end(&bytes, READ_CHUNK);
+                pending = bytes.split_off(end);
+            }
+            if !bytes.is_empty() {
                 let mut out = std::io::stdout();
-                let _ = out.write_all(text.as_bytes());
+                if raw && re.is_none() {
+                    let _ = out.write_all(&bytes);
+                } else {
+                    let text = grep_filter(decode(&bytes, raw), re);
+                    let _ = out.write_all(text.as_bytes());
+                }
                 let _ = out.flush();
             }
             if !more {
@@ -1435,58 +1420,20 @@ fn format_age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clip_capture_rows, escape_complete, grep_filter, keep_window, key_to_bytes,
-        last_visible_line, read_chunk, safe_prefix_len, truncate_cols,
+        clip_capture_rows, complete_lines_end, grep_filter, keep_window, key_to_bytes,
+        last_visible_line, truncate_cols,
     };
     use regex::Regex;
 
-    #[tokio::test]
-    async fn read_chunk_holds_back_partial_sequences_and_lines() {
-        let path = std::env::temp_dir().join(format!(
-            "babysit-sub-chunk-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        std::fs::write(&path, b"one\ntwo\x1b[3").unwrap();
-        let read = |off, max, finished, lines| read_chunk(&path, off, max, finished, lines);
-        // A running session: the partial escape is held back.
-        assert_eq!(
-            read(0, usize::MAX, false, false).await.unwrap(),
-            (b"one\ntwo".to_vec(), 7, false)
-        );
-        // With whole lines, so is the unterminated line.
-        assert_eq!(
-            read(0, usize::MAX, false, true).await.unwrap(),
-            (b"one\n".to_vec(), 4, false)
-        );
-        assert_eq!(
-            read(4, usize::MAX, false, true).await.unwrap(),
-            (Vec::new(), 4, false)
-        );
-        // A finished session's log is complete: nothing is held back.
-        assert_eq!(
-            read(4, usize::MAX, true, true).await.unwrap(),
-            (b"two\x1b[3".to_vec(), 10, false)
-        );
-        // A capped read reports that more follows and still holds back.
-        assert_eq!(
-            read(0, 9, true, false).await.unwrap(),
-            (b"one\ntwo".to_vec(), 7, true)
-        );
-        // A capped line is returned in pieces rather than never.
-        assert_eq!(
-            read(4, 2, false, true).await.unwrap(),
-            (b"tw".to_vec(), 6, true)
-        );
-        assert_eq!(
-            read(10, usize::MAX, false, false).await.unwrap(),
-            (Vec::new(), 10, false)
-        );
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            read(3, usize::MAX, false, false).await.unwrap(),
-            (Vec::new(), 3, false)
-        );
+    #[test]
+    fn complete_lines_end_leaves_an_unfinished_line() {
+        assert_eq!(complete_lines_end(b"one\ntwo", usize::MAX), 4);
+        assert_eq!(complete_lines_end(b"one\ntwo\n", usize::MAX), 8);
+        assert_eq!(complete_lines_end(b"two", usize::MAX), 0);
+        assert_eq!(complete_lines_end(b"", usize::MAX), 0);
+        // A line that reaches `piece` bytes is let through in pieces.
+        assert_eq!(complete_lines_end(b"tw", 2), 2);
+        assert_eq!(complete_lines_end(b"a\ntwo", 2), 2);
     }
 
     #[test]
@@ -1578,52 +1525,5 @@ mod tests {
     #[test]
     fn grep_filter_none_is_passthrough() {
         assert_eq!(grep_filter("a\nb\n".into(), None), "a\nb\n");
-    }
-
-    #[test]
-    fn safe_prefix_holds_back_truncated_utf8() {
-        // "héllo" where é (0xc3 0xa9) is split after the lead byte.
-        let full = "héllo".as_bytes();
-        let cut = full.len() - 4; // keep "h" + lead byte of é
-        let bytes = &full[..cut];
-        let safe = safe_prefix_len(bytes);
-        // The lone lead byte 0xc3 is held back; only "h" is safe.
-        assert_eq!(safe, 1);
-        assert_eq!(&bytes[..safe], b"h");
-    }
-
-    #[test]
-    fn safe_prefix_keeps_complete_utf8() {
-        let bytes = "héllo".as_bytes();
-        assert_eq!(safe_prefix_len(bytes), bytes.len());
-    }
-
-    #[test]
-    fn safe_prefix_passes_invalid_bytes_through() {
-        // A genuinely invalid byte (0xff) mid-stream is NOT held back — it
-        // would never complete — so the whole slice is emitted (lossy later).
-        let bytes = b"ab\xffcd";
-        assert_eq!(safe_prefix_len(bytes), bytes.len());
-    }
-
-    #[test]
-    fn safe_prefix_holds_back_partial_ansi() {
-        // CSI without its final byte must be held back.
-        let bytes = b"hi\x1b[31";
-        assert_eq!(safe_prefix_len(bytes), 2);
-        // Once the final byte arrives, the whole run is safe.
-        let done = b"hi\x1b[31m";
-        assert_eq!(safe_prefix_len(done), done.len());
-    }
-
-    #[test]
-    fn escape_complete_classifies_common_forms() {
-        assert!(!escape_complete(b"\x1b")); // lone ESC
-        assert!(!escape_complete(b"\x1b[31")); // CSI, no final
-        assert!(escape_complete(b"\x1b[31m")); // CSI complete
-        assert!(!escape_complete(b"\x1b]0;title")); // OSC, no terminator
-        assert!(escape_complete(b"\x1b]0;title\x07")); // OSC + BEL
-        assert!(!escape_complete(b"\x1bO")); // SS3 prefix only
-        assert!(escape_complete(b"\x1bOP")); // SS3 complete (F1)
     }
 }

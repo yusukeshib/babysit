@@ -111,6 +111,51 @@ does not close the child's stdin.
 
 `babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit. With `--recent DUR`, the snapshot and later `changed` events leave out sessions outside the window until they become recent again; a session once reported keeps streaming its changes and its `removed` after it ages out (aging out is not a removal).
 
+## Reading output by offset
+
+`log --since BYTES` reads the raw output log from a byte offset; with `--json`
+it returns `{text, offset, done}`, where `offset` is the raw offset just after
+the returned bytes, and `done` that the session had finished (or its worker
+had died) before the read, so nothing follows. While the session runs, a
+trailing truncated UTF-8 char or unterminated ANSI escape is held back until it
+completes; once it has finished, nothing is held back. With `--grep`, a line
+still being written is left for the next poll. With `--raw` and without
+`--grep` and `--json`, the bytes of a `--since` or `--follow` read are written
+unchanged; otherwise invalid UTF-8 becomes U+FFFD.
+
+`--until BYTES` (with `--since`) ends the read after the line that holds byte
+`BYTES-1`: output stops just after the first LF at index `>= BYTES-1`, or at
+the current end of the log if there is none. No line starting at or after
+`BYTES` is output, `--until 0` outputs nothing, and the log is not read past
+that line. If `--until` is not after `--since`, the output is empty unless
+`--since` lies inside the line that holds `BYTES-1`, which is then completed.
+
+`--skip-json K=V[,K=V...]` (repeatable, requires `--raw`) elides large JSONL
+lines, such as `agent_end` events or `get_messages` responses of
+`pi --mode rpc`, while keeping exact offsets:
+
+```sh
+$ babysit log -s rpc --raw --since 0 --json \
+    --skip-json type=agent_end --skip-json type=response,command=get_messages
+```
+
+A complete line (ending in LF; a CR before it belongs to the line) is replaced
+by the marker line `ESC _ babysit-skip:N ESC \` + LF, where `N` is the byte
+length of the original line including its LF, when it begins (after optional
+whitespace) with `{` and its leading top-level members contain every `K` of one
+flag with exactly the string value `V`. Only the first 1 KiB of a line is read;
+members whose key and value are strings without escapes count, numbers,
+`true`, `false` and `null` are skipped over, and the scan stops at the first
+object or array value or anything unparsable. Other lines are output byte for
+byte. A line is only judged when its start is known: it starts at offset 0, or
+the byte before it is an LF, so the first line of a `--since` read that starts
+inside a line passes unchanged. While the session runs, an unfinished last
+line that could still be replaced (its first bytes do not decide yet, or
+already match) is held back, and the `--json` offset stops before it; with
+`--follow` it is written once it is complete. Once the session has finished,
+such a line will never be complete and is output unchanged. An unfinished line
+whose start already decides that it does not match is written as it arrives.
+
 ## kill
 
 On Unix, `kill` covers the isolated process group created for the wrapped

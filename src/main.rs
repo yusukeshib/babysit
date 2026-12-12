@@ -384,19 +384,25 @@ async fn run() -> Result<()> {
             grep,
             raw,
             since,
+            until,
+            skip_json,
             follow,
             json,
             timestamps,
         } => {
             bs.log(
                 sel.session,
-                tail,
-                grep,
-                raw,
-                since,
-                follow,
-                json,
-                timestamps,
+                babysit::sub::LogOptions {
+                    tail,
+                    grep,
+                    raw,
+                    since,
+                    until,
+                    skip_json,
+                    follow,
+                    json,
+                    timestamps,
+                },
             )
             .await
         }

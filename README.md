@@ -58,7 +58,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `run` | Wrap a command in a PTY (`babysit -- <cmd>` shorthand; `-d` detached; `--json` prints the id) |
 | `list` (`ls`) | List sessions; `--recent 1d` keeps unfinished ones and those changed within 1d; `--all-hosts` adds every tailnet host |
 | `status` | Session state and exit code |
-| `log` | Show output; `--tail`, `--grep`, `--follow`, `--since` |
+| `log` | Show output; `--tail`, `--grep`, `--follow`, `--since`/`--until` byte ranges, `--skip-json` to elide large JSONL lines |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
 | `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory |
 | `put` | Write stdin to a new file for a session: `put -s ID NAME` writes `~/.babysit/uploads/ID/NAME` ("NAME 2.ext" if taken) and prints its path |
