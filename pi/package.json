@@ -10,7 +10,7 @@
   ],
   "license": "MIT",
   "author": "Yusuke Shibata <yusukeshib@gmail.com>",
-  "homepage": "https://github.com/yusukeshib/babysit#pi-extension",
+  "homepage": "https://github.com/yusukeshib/babysit/blob/main/docs/pi.md",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/yusukeshib/babysit.git",

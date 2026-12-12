@@ -1,0 +1,79 @@
+# Concepts
+
+## How it works
+
+The command runs under a background worker that owns the PTY, logs all output,
+and serves a Unix control socket. Your terminal is just attached to it, so you
+can detach, re-attach, and query from other terminals.
+
+State lives in `~/.babysit/sessions/<id>/`; group sessions with `run --namespace`.
+`status`, `log`, and `screenshot` work after the worker exits;
+`send`, `key`, `restart`, and `kill` need it alive.
+
+`output.log` preserves the raw captured bytes. Its optional sibling
+`output.timestamps.jsonl` records each successfully captured chunk as one
+newline-terminated JSON array `[offset,length,timestamp]`: byte offset and byte
+length in the raw log, followed by capture time in epoch milliseconds (not an
+application event timestamp). Metadata appends with an existing raw log and
+resets when that log is empty. Metadata failures disable timestamp recording
+without interrupting output. Readers must tolerate missing, partial, or corrupt
+metadata and uncovered bytes, including older logs; raw log commands remain
+unchanged.
+
+`-s <id>` selects a session; there is no "most recent" fallback. Inside the
+wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
+
+## Namespaces
+
+`run --namespace NS` groups a session (letters, digits, `-`, `_`, `.`, `/`,
+`:`; up to 128 characters). Without the flag, `run` uses `$BABYSIT_NAMESPACE`,
+and a namespaced session exports `$BABYSIT_NAMESPACE` to its wrapped command,
+so sessions started from inside it join the same namespace. Remote `run`
+forwards the namespace explicitly.
+
+`list`, `events`, `kill`, and `prune` accept `--namespace NS` (exact) or
+`--namespace-prefix PREFIX`; without either they cover every session.
+`kill --namespace NS` terminates every live session in the namespace.
+`prune --older-than DUR` only deletes sessions whose last state change is at
+least that old. `list --json` and `events` include a `namespace` field (`null`
+when unset).
+
+## Titles
+
+`run --title TEXT` gives a session a human-readable title; `babysit title -s
+ID TEXT` sets or replaces it later (also after the session finished), and
+`babysit title -s ID --clear` removes it. Control characters (including
+newlines and tabs) become spaces, whitespace runs collapse, and titles are cut
+to 200 characters; an empty title is an error. `ls` shows the title in place
+of the command, and `list --json` and `events` include a `title` field (`null`
+when unset). Titles are stored in `~/.babysit/sessions/<id>/title`, are not
+inherited by nested sessions, and remote `run` forwards `--title`.
+
+## Automation across hosts
+
+`run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.
+
+### Line protocols over attach
+
+`attach` also works as a byte pipe to a session started with `run --no-tty`,
+e.g. a JSONL RPC server such as `pi --mode rpc`:
+
+```sh
+$ babysit --host ts://devbox run -d --no-tty --id rpc -- pi --mode rpc
+$ my-client | babysit --host ts://devbox attach -s rpc --from-now | my-client
+```
+
+`--from-now` skips the backlog replay; `--since BYTES` starts at a raw-log
+offset (from `status --json` `output_bytes`), so a client can resume exactly
+where it stopped. Piped stdin is never dropped: input written before the
+connection is ready, or while reconnecting, is delivered once connected. The
+child's stderr shares the stream with stdout, and closing stdin does not close
+the child's stdin.
+
+`babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit.
+
+## kill
+
+On Unix, `kill` covers the isolated process group created for the wrapped
+command. A descendant that deliberately daemonizes into a different process
+group or session is outside that boundary.
