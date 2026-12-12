@@ -49,7 +49,10 @@ forwards the namespace explicitly.
 `--namespace-prefix PREFIX`; without either they cover every session.
 `kill --namespace NS` terminates every live session in the namespace.
 `prune --older-than DUR` only deletes sessions whose last state change is at
-least that old. `list --json` and `events` include a `namespace` field (`null`
+least that old. `list --recent DUR` and `events --recent DUR` report only
+sessions that have not finished (starting, running, or dead without a
+recorded exit) or whose last state change is within `DUR`, so a client can
+skip a long history of finished sessions. `list --json` and `events` include a `namespace` field (`null`
 when unset).
 
 ## Titles
@@ -84,7 +87,7 @@ connection is ready, or while reconnecting, is delivered once connected. The
 child's stderr shares the stream with stdout, and closing stdin does not close
 the child's stdin.
 
-`babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit.
+`babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit. With `--recent DUR`, the snapshot and later `changed` events leave out sessions outside the window until they become recent again; a session once reported keeps streaming its changes and its `removed` after it ages out (aging out is not a removal).
 
 ## kill
 

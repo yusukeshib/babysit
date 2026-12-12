@@ -152,6 +152,7 @@ _babysit() {
                         '--watch[Refresh the list in place]' \
                         '--interval=[Refresh interval for --watch]:duration:' \
                         '--all-hosts[Also list every tailnet host]' \
+                        '--recent=[Only unfinished sessions or ones changed this recently]:duration:' \
                         '--namespace=[Only sessions in this namespace]:namespace:' \
                         '--namespace-prefix=[Only namespaces with this prefix]:prefix:'
                     ;;

@@ -246,8 +246,24 @@ impl Babysit {
 
     /// [`list_sessions`](Self::list_sessions) restricted to `filter`.
     pub async fn list_sessions_in(&self, filter: &NamespaceFilter) -> Result<Vec<SessionInfo>> {
-        Ok(session_infos(read_sessions(self, filter).await?))
+        Ok(session_infos(read_sessions(self, filter, None).await?))
     }
+}
+
+/// Parse an age such as `3d` or `12h`, as `prune --older-than` and
+/// `--recent` take it.
+pub fn parse_age(raw: &str) -> Result<chrono::Duration> {
+    Ok(chrono::Duration::from_std(crate::run::parse_duration(
+        raw,
+    )?)?)
+}
+
+/// Whether `list --recent` and `events --recent` report a session with
+/// `status` when the window starts at `cutoff`: one that has not finished
+/// (starting or running, including a dead one whose owner never recorded an
+/// exit), or whose last state change is at or after `cutoff`.
+pub fn is_recent(status: &Status, cutoff: DateTime<Utc>) -> bool {
+    !status.state.is_terminal() || status.last_change >= cutoff
 }
 
 /// The rows of `sessions`, most-recently-active first.
@@ -285,6 +301,7 @@ const SESSIONS_PER_READER: usize = 256;
 const MAX_READERS: usize = 8;
 
 /// Read every session matching `filter`, in registry (directory) order.
+/// With `since`, only sessions [recent](is_recent) as of that cutoff.
 /// Sessions whose metadata can't be read (mid-write, corrupt) are skipped.
 ///
 /// All file I/O runs in one blocking task, split across a few threads for
@@ -296,11 +313,12 @@ const MAX_READERS: usize = 8;
 pub(crate) async fn read_sessions(
     bs: &Babysit,
     filter: &NamespaceFilter,
+    since: Option<DateTime<Utc>>,
 ) -> Result<Vec<SessionFiles>> {
     let bs = bs.clone();
     let filter = filter.clone();
     let (sessions, _cache_hits) = tokio::task::spawn_blocking(move || {
-        read_sessions_blocking(&bs, &filter, std::time::SystemTime::now())
+        read_sessions_blocking(&bs, &filter, since, std::time::SystemTime::now())
     })
     .await??;
     Ok(sessions)
@@ -309,36 +327,47 @@ pub(crate) async fn read_sessions(
 /// One session directory after a read.
 struct Observed {
     id: String,
+    /// Its files, if readable and reported.
     files: Option<SessionFiles>,
     /// Its cache entry: the old one on a hit, else a new one if cacheable.
     finished: Option<Finished>,
     hit: bool,
 }
 
-/// The sessions matching `filter`, and how many sessions came from the cache.
+/// The sessions matching `filter` (and recent as of `since`, if given), and
+/// how many sessions came from the cache.
 ///
 /// `now` must be taken before this call, so that no stat precedes it: a
 /// stamp is only cached if it is at least `RACY_MARGIN` older than `now`.
 fn read_sessions_blocking(
     bs: &Babysit,
     filter: &NamespaceFilter,
+    since: Option<DateTime<Utc>>,
     now: std::time::SystemTime,
 ) -> Result<(Vec<SessionFiles>, usize)> {
     let ids = list_ids_blocking(bs)?;
     let mut cache = ListCache::load(bs);
-    // Every session is read, whatever `filter`, so the cache stays complete.
+    // A session without a readable status is starting, so always recent.
+    let reported = |meta: &Meta, status: Option<&Status>| {
+        filter.matches(meta.namespace.as_deref())
+            && since
+                .zip(status)
+                .is_none_or(|(cutoff, status)| is_recent(status, cutoff))
+    };
+    // Every session is read, whatever `filter`, so the cache stays complete;
+    // only reported ones are copied out.
     let observe = |id: String| -> Observed {
         let stamps = session_stamps(bs, &id);
         if let Some(finished) = cache.get(&id, &stamps) {
-            let files = SessionFiles {
+            let files = reported(&finished.meta, Some(&finished.status)).then(|| SessionFiles {
                 meta: finished.meta.clone(),
                 status: Some(finished.status.clone()),
                 note: finished.note.clone(),
                 title: finished.title.clone(),
-            };
+            });
             return Observed {
                 id,
-                files: Some(files),
+                files,
                 finished: None,
                 hit: true,
             };
@@ -374,7 +403,7 @@ fn read_sessions_blocking(
         );
         Observed {
             id,
-            files: Some(SessionFiles {
+            files: reported(&meta, status.as_ref()).then(|| SessionFiles {
                 meta,
                 status,
                 note,
@@ -403,11 +432,7 @@ fn read_sessions_blocking(
                 finished.insert(observed.id, entry);
             }
         }
-        if let Some(files) = observed.files
-            && filter.matches(files.meta.namespace.as_deref())
-        {
-            sessions.push(files);
-        }
+        sessions.extend(observed.files);
     }
     if save {
         // Best effort: a read-only root still lists, just without the cache.
@@ -1003,7 +1028,7 @@ mod tests {
         filter: &NamespaceFilter,
         now: std::time::SystemTime,
     ) -> (Vec<SessionInfo>, usize) {
-        let (sessions, hits) = read_sessions_blocking(bs, filter, now).unwrap();
+        let (sessions, hits) = read_sessions_blocking(bs, filter, None, now).unwrap();
         (session_infos(sessions), hits)
     }
 
@@ -1095,9 +1120,13 @@ mod tests {
         assert_eq!(ListCache::load(&bs).len(), finished);
         // Served from the cache without opening those sessions' files: same
         // rows, same order, and the filter applies.
-        let (_, hits) =
-            read_sessions_blocking(&bs, &NamespaceFilter::All, std::time::SystemTime::now())
-                .unwrap();
+        let (_, hits) = read_sessions_blocking(
+            &bs,
+            &NamespaceFilter::All,
+            None,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
         assert_eq!(hits, finished);
         assert_eq!(bs.list_sessions().await.unwrap(), expected);
         let filter = NamespaceFilter::Exact("ns/0".into());
@@ -1146,14 +1175,18 @@ mod tests {
         // removed (s001) left the cache. s005 and s013 were re-cached at once:
         // their remaining files are old, and a note or title created later
         // would change their stamps.
-        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All, changed).unwrap();
+        let (_, hits) = read_sessions_blocking(&bs, &NamespaceFilter::All, None, changed).unwrap();
         assert_eq!(hits, finished - 5);
         // The cache serves the new titles once they are cached.
         tokio::time::sleep(crate::cache::RACY_MARGIN + std::time::Duration::from_millis(200)).await;
         assert_eq!(bs.list_sessions().await.unwrap(), listed);
-        let (sessions, hits) =
-            read_sessions_blocking(&bs, &NamespaceFilter::All, std::time::SystemTime::now())
-                .unwrap();
+        let (sessions, hits) = read_sessions_blocking(
+            &bs,
+            &NamespaceFilter::All,
+            None,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
         assert_eq!(hits, finished - 1);
         let title = |id: &str| {
             sessions
@@ -1193,6 +1226,103 @@ mod tests {
             bs.list_sessions().await.unwrap(),
             list_by_reading_every_file(&bs).await
         );
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recent_list_keeps_unfinished_and_recently_changed_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-list-recent-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(3);
+        let write = |id: &'static str, state: Option<State>, changed, owner: u32| {
+            let bs = bs.clone();
+            async move {
+                let meta = Meta {
+                    id: id.into(),
+                    cmd: vec!["cmd".into()],
+                    babysit_pid: owner,
+                    started_at: old,
+                    namespace: Some(if id.ends_with("-b") { "b" } else { "a" }.into()),
+                    parent: None,
+                    cwd: None,
+                };
+                write_meta(&bs, &meta).await.unwrap();
+                if let Some(state) = state {
+                    let status = Status {
+                        state,
+                        child_pid: None,
+                        exit_code: state.is_terminal().then_some(0),
+                        last_change: changed,
+                    };
+                    write_status(&bs, id, &status).await.unwrap();
+                }
+            }
+        };
+        let me = std::process::id();
+        write("old-exited", Some(State::Exited), old, me).await;
+        write("old-killed", Some(State::Killed), old, me).await;
+        write("old-exited-b", Some(State::Exited), old, me).await;
+        write("new-exited", Some(State::Exited), now, me).await;
+        write("new-exited-b", Some(State::Exited), now, me).await;
+        write("old-running", Some(State::Running), old, me).await;
+        // Dead without a recorded exit: still shown, as `dead`.
+        write("old-dead", Some(State::Running), old, dead.id()).await;
+        // No status yet: starting.
+        write("no-status", None, old, me).await;
+
+        let since = Some(now - chrono::Duration::days(1));
+        let ids = |sessions: Vec<SessionFiles>| {
+            let mut ids: Vec<String> = sessions.into_iter().map(|s| s.meta.id).collect();
+            ids.sort();
+            ids
+        };
+        let expected = [
+            "new-exited",
+            "new-exited-b",
+            "no-status",
+            "old-dead",
+            "old-running",
+        ];
+        // Read from the files, then (stamps trusted, as of a later `now`)
+        // from the cache: the same sessions either way.
+        let later = std::time::SystemTime::now() + 2 * crate::cache::RACY_MARGIN;
+        let (fresh, hits) =
+            read_sessions_blocking(&bs, &NamespaceFilter::All, since, later).unwrap();
+        assert_eq!(hits, 0);
+        assert_eq!(ids(fresh), expected);
+        // The cache still covers every finished session, reported or not.
+        assert_eq!(ListCache::load(&bs).len(), 5);
+        let (cached, hits) =
+            read_sessions_blocking(&bs, &NamespaceFilter::All, since, later).unwrap();
+        assert_eq!(hits, 5);
+        assert_eq!(ids(cached), expected);
+        // Namespaces still apply.
+        let (in_a, _) =
+            read_sessions_blocking(&bs, &NamespaceFilter::Exact("a".into()), since, later).unwrap();
+        assert_eq!(
+            ids(in_a),
+            ["new-exited", "no-status", "old-dead", "old-running"]
+        );
+        // Without a window, everything.
+        let (all, _) = read_sessions_blocking(&bs, &NamespaceFilter::All, None, later).unwrap();
+        assert_eq!(all.len(), 8);
+        let dead_row = session_infos(
+            read_sessions_blocking(&bs, &NamespaceFilter::All, since, later)
+                .unwrap()
+                .0,
+        )
+        .into_iter()
+        .find(|s| s.id == "old-dead")
+        .unwrap();
+        assert_eq!(dead_row.status, "dead");
 
         tokio::fs::remove_dir_all(root).await.unwrap();
     }

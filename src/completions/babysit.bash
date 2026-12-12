@@ -64,7 +64,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --clear --json" -- "$cur"))
 		;;
 	list | ls)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --watch --all-hosts --interval --namespace --namespace-prefix" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --watch --all-hosts --interval --recent --namespace --namespace-prefix" -- "$cur"))
 		;;
 	status | st | info)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --json" -- "$cur"))
