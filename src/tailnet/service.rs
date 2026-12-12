@@ -9,6 +9,7 @@ use crate::paths::Babysit;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const SYSTEMD_UNIT: &str = "babysit-serve.service";
 const LAUNCHD_LABEL: &str = "com.yusukeshib.babysit.serve";
@@ -132,10 +133,7 @@ pub fn install(bs: &Babysit) -> Result<()> {
             .args(["bootout", &format!("{}/{LAUNCHD_LABEL}", launchd_domain())])
             .stderr(std::process::Stdio::null())
             .status();
-        run(Command::new("launchctl")
-            .arg("bootstrap")
-            .arg(launchd_domain())
-            .arg(&plist))?;
+        launchctl_bootstrap(&plist)?;
         println!("installed {} (logs: {})", plist.display(), log.display());
     } else {
         let unit = systemd_path()?;
@@ -160,6 +158,61 @@ pub fn install(bs: &Babysit) -> Result<()> {
     }
     println!("next: `babysit tailnet login` if this node is not on the tailnet yet");
     Ok(())
+}
+
+/// Waits before each retry of `launchctl bootstrap` (about 8 seconds in all).
+const BOOTSTRAP_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Whether a failed `launchctl bootstrap` is worth another try, and after
+/// how long. `bootout` can return before launchd has torn the old job down;
+/// a `bootstrap` in that window fails with "5: Input/output error" (or
+/// "37: Operation already in progress") and succeeds once the job is gone.
+/// Other failures are final.
+fn bootstrap_retry_delay(attempt: usize, code: Option<i32>, stderr: &str) -> Option<Duration> {
+    let transient = matches!(code, Some(5 | 37))
+        || stderr.contains("Input/output error")
+        || stderr.contains("Operation already in progress");
+    if !transient {
+        return None;
+    }
+    BOOTSTRAP_RETRY_DELAYS.get(attempt).copied()
+}
+
+/// `launchctl bootstrap` the LaunchAgent, retrying while the previous job is
+/// still being torn down (see [`bootstrap_retry_delay`]).
+fn launchctl_bootstrap(plist: &Path) -> Result<()> {
+    let domain = launchd_domain();
+    let mut attempt = 0;
+    loop {
+        let output = Command::new("launchctl")
+            .arg("bootstrap")
+            .arg(&domain)
+            .arg(plist)
+            .output()
+            .context("running launchctl bootstrap")?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match bootstrap_retry_delay(attempt, output.status.code(), &stderr) {
+            Some(delay) => {
+                std::thread::sleep(delay);
+                attempt += 1;
+            }
+            None => bail!(
+                "launchctl bootstrap {domain} {} failed ({}): {}",
+                plist.display(),
+                output.status,
+                stderr.trim()
+            ),
+        }
+    }
 }
 
 pub fn uninstall() -> Result<()> {
@@ -209,6 +262,26 @@ pub async fn status(bs: &Babysit) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the transient errors of a bootstrap racing the bootout are
+    /// retried, a bounded number of times with growing waits.
+    #[test]
+    fn bootstrap_retries_only_the_bootout_race() {
+        let eio = "Bootstrap failed: 5: Input/output error\n";
+        let delays: Vec<_> = (0..)
+            .map_while(|attempt| bootstrap_retry_delay(attempt, Some(5), eio))
+            .collect();
+        assert_eq!(delays, BOOTSTRAP_RETRY_DELAYS);
+        assert!(delays.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(bootstrap_retry_delay(0, Some(1), eio).is_some());
+        assert!(bootstrap_retry_delay(0, Some(37), "").is_some());
+        let busy = "Bootstrap failed: 37: Operation already in progress";
+        assert!(bootstrap_retry_delay(0, Some(1), busy).is_some());
+        // A broken plist or a wrong domain does not get better by waiting.
+        let invalid = "Bootstrap failed: 122: Path had bad ownership/permissions";
+        assert_eq!(bootstrap_retry_delay(0, Some(122), invalid), None);
+        assert_eq!(bootstrap_retry_delay(0, None, ""), None);
+    }
 
     #[test]
     fn service_files_pin_exe_and_path() {
