@@ -68,7 +68,9 @@ dials the peer, so it must run on the client too.
   same Tailscale user, and neither node may be tagged. Tailnet ACLs still
   apply.
 - **Environment:** remote commands inherit serve's environment, not a login
-  shell. `serve install` records the current `PATH` in the service.
+  shell. `serve install` records the current `PATH` in the service. They
+  start in the home directory, as over SSH, whatever serve's own working
+  directory is (`/` under launchd).
 - **Gateway only:** sessions belong to their workers, so restarting or
   upgrading serve never stops them. On Linux this relies on the unit from
   `babysit serve install` 0.23.2 or newer (`KillMode=process`); with an older
