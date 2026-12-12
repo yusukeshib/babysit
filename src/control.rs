@@ -238,16 +238,33 @@ pub async fn serve(handle: Handle) -> Result<()> {
 
 /// Record problems with output capture as the session's note, so a log that
 /// is missing output is never silent: `status`, `list` and `events` report it.
-fn spawn_capture_watcher(handle: Handle) {
+/// Once capture recovers (the log is exact again), the note this watcher
+/// wrote is cleared, unless something else replaced it in the meantime.
+fn spawn_capture_watcher(handle: Handle) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut written: Option<String> = None;
         loop {
             handle.hub.capture_changed().await;
-            if let Some(problem) = handle.hub.capture_problem() {
-                let note = format!("babysit: {problem}");
-                let _ = session::write_note(&handle.bs, &handle.session_id, &note).await;
+            match handle.hub.capture_problem() {
+                Some(problem) => {
+                    let note = format!("babysit: {problem}");
+                    if session::write_note(&handle.bs, &handle.session_id, &note)
+                        .await
+                        .is_ok()
+                    {
+                        written = Some(note);
+                    }
+                }
+                None => {
+                    if let Some(note) = written.take()
+                        && session::read_note(&handle.bs, &handle.session_id).await == Some(note)
+                    {
+                        let _ = session::clear_note(&handle.bs, &handle.session_id).await;
+                    }
+                }
             }
         }
-    });
+    })
 }
 
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -1360,6 +1377,47 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// A failing log write flags the session with a note, and the note is
+    /// cleared once the missing output was written and the log is exact.
+    #[tokio::test]
+    async fn capture_note_is_cleared_after_recovery() {
+        let session = TestSession::new("capture-note", None);
+        let bs = session.handle.bs.clone();
+        let log = bs.output_log_path("s");
+        let watcher = super::spawn_capture_watcher(session.handle.clone());
+        let note = || crate::session::read_note(&bs, "s");
+        async fn until(mut check: impl AsyncFnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !check().await {
+                assert!(std::time::Instant::now() < deadline, "timed out");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        session.hub.broadcast(b"one ");
+        session.hub.break_log_for_test(&log);
+        session.hub.broadcast(b"two ");
+        until(async || note().await.is_some_and(|n| n.contains("failed at byte 4"))).await;
+
+        session.hub.repair_log_for_test(&log);
+        session.hub.broadcast(b"three");
+        until(async || note().await.is_none()).await;
+        assert_eq!(std::fs::read(&log).unwrap(), b"one two three");
+
+        // A note that replaced the watcher's is left alone.
+        session.hub.break_log_for_test(&log);
+        session.hub.broadcast(b"!");
+        until(async || note().await.is_some()).await;
+        crate::session::write_note(&bs, "s", "user note")
+            .await
+            .unwrap();
+        session.hub.repair_log_for_test(&log);
+        session.hub.broadcast(b"?");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(note().await.as_deref(), Some("user note"));
+        watcher.abort();
     }
 
     /// Output bytes that encode their own offset, so a gap or a duplicate

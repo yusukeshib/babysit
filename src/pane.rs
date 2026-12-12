@@ -375,6 +375,12 @@ impl OutputHub {
         self.inner.lock().unwrap().log = Some(File::open(path).unwrap());
     }
 
+    /// Undo [`break_log_for_test`](Self::break_log_for_test).
+    #[cfg(test)]
+    pub(crate) fn repair_log_for_test(&self, path: &Path) {
+        self.inner.lock().unwrap().log = Some(OpenOptions::new().append(true).open(path).unwrap());
+    }
+
     /// End capture: one last attempt to write output still missing from the
     /// log; if that fails too, capture stops there. Returns the remaining
     /// problem, if any.
@@ -1247,7 +1253,7 @@ mod tests {
     }
 
     fn repair_log(hub: &OutputHub, path: &Path) {
-        hub.inner.lock().unwrap().log = Some(OpenOptions::new().append(true).open(path).unwrap());
+        hub.repair_log_for_test(path);
     }
 
     /// A failed log write is retried from the backlog, so the log stays an
