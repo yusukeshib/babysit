@@ -2921,9 +2921,9 @@ async function launchRegisteredSession(
 	bsArgs: string[],
 ): Promise<{ ok: true } | { error: string }> {
 	const r = await bs(bsArgs, { host });
-	// Exit 255 from an SSH host is a transport failure: the reply was lost, but
-	// the worker may have registered. The registry decides. Only an SSH host
-	// has a transport; any other failure, including babysit reporting that the
+	// Exit 255 from a remote host (SSH or tailnet) is a transport failure: the
+	// reply was lost, but the worker may have registered. The registry decides.
+	// Only a remote host has a transport; any other failure, including babysit reporting that the
 	// command could not be started, is the CLI's final answer.
 	const registered = host !== LOCAL_HOST && r.code === 255
 		? (await registrySnapshot(host, namespace)).sessions.find((session) => session.id === id)
@@ -3893,7 +3893,8 @@ async function waitForExit(
 		}
 		// babysit expect exits 1 both when the session ends first and on errors
 		// (an invalid Rust regex, a rejected argument); only the latter say so.
-		if (e.code !== 124 && e.code !== 130 && !/ ended before matching /.test(e.stderr)) {
+		// Newer babysit says "worker died" when the worker vanished first.
+		if (e.code !== 124 && e.code !== 130 && !/ (?:ended|worker died) before matching /.test(e.stderr)) {
 			expectFailure = (e.stderr || e.stdout).trim() || `babysit expect exited ${e.code}`;
 		}
 		if (expectFailure && st0?.state === "running") {
