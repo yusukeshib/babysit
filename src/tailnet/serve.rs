@@ -55,8 +55,12 @@ impl Shared {
         self.device.read().unwrap().clone()
     }
 
-    fn set_device(&self, device: Option<Arc<Device>>) {
-        *self.device.write().unwrap() = device;
+    fn set_device(&self, device: Arc<Device>) {
+        *self.device.write().unwrap() = Some(device);
+    }
+
+    fn take_device(&self) -> Option<Arc<Device>> {
+        self.device.write().unwrap().take()
     }
 }
 
@@ -201,7 +205,11 @@ async fn supervise(
     )
     .await;
     drop(watchdog);
-    shared.set_device(None);
+    // Keep the node until exec replaces this process. Dropping the last
+    // reference stops its runtime in-process, and that teardown races with
+    // the node's own tasks (tailscale-rs has panicked in it); exec discards
+    // the node anyway.
+    let _device = shared.take_device();
     match shared.degraded.panics() {
         0 => log(format!("node stopped: {error:#}")),
         panics => log(format!("node stopped: {error:#} ({panics} panics)")),
@@ -220,7 +228,7 @@ async fn run_node(
         Ok(device) => Arc::new(device),
         Err(error) => return anyhow::Error::new(error).context("starting the tailnet node"),
     };
-    shared.set_device(Some(device.clone()));
+    shared.set_device(device.clone());
     let auth = AbortOnDrop(tokio::spawn(track_auth(shared.clone(), device.clone())));
     let error = serve_node(shared, &device).await;
     drop(auth);

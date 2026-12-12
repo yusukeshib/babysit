@@ -266,35 +266,18 @@ impl PeerPd {
         self.started_probing = true;
 
         self.tx_lookup.clear();
-        self.previous_probe_latencies.clear();
 
-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
-
-        for (ep, state) in self.current_probes.drain() {
-            let ProbeState::Success { latency, transport } = state else {
-                tracing::trace!(?ep, "probe did not succeed before next start_probe");
-                continue;
-            };
-
-            tracing::trace!(?ep, ?latency, "valid latency");
-            self.previous_probe_latencies
-                .insert((transport, ep), latency);
-        }
-
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
-            let best = self
-                .previous_probe_latencies
-                .iter()
-                .min_by_key(|&(_, dur)| dur);
-
-            self.env
-                .publish_noretain(PeerBestPath {
-                    peer: self.peer_id,
-                    ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
-                })
-                .await
-                .unwrap();
-        }
+        // Publish the outcome of every round, including a round in which no probe succeeded:
+        // `None` withdraws the direct path, so traffic falls back to the relay instead of
+        // staying on a path that stopped answering. `PathDiscoverer` ignores unchanged results.
+        let best = finish_probe_round(&mut self.current_probes, &mut self.previous_probe_latencies);
+        self.env
+            .publish_noretain(PeerBestPath {
+                peer: self.peer_id,
+                ep: best,
+            })
+            .await
+            .unwrap();
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
@@ -408,6 +391,31 @@ impl PeerPd {
             age <= SEEN_ENDPOINTS_TIMEOUT
         });
     }
+}
+
+/// Close a probe round: move the latencies of the probes that succeeded into `latencies`
+/// (replacing the previous round's) and return the endpoint with the lowest latency, or `None` if
+/// no probe succeeded.
+fn finish_probe_round(
+    probes: &mut HashMap<DynEndpoint, ProbeState>,
+    latencies: &mut HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
+) -> Option<(UnderlayTransportId, DynEndpoint)> {
+    latencies.clear();
+
+    for (ep, state) in probes.drain() {
+        let ProbeState::Success { latency, transport } = state else {
+            tracing::trace!(?ep, "probe did not succeed before next start_probe");
+            continue;
+        };
+
+        tracing::trace!(?ep, ?latency, "valid latency");
+        latencies.insert((transport, ep), latency);
+    }
+
+    latencies
+        .iter()
+        .min_by_key(|&(_, dur)| dur)
+        .map(|((transport, ep), _latency)| (*transport, ep.clone()))
 }
 
 /// Periodic maintenance message triggering probes.
@@ -580,5 +588,65 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             latency: elapsed,
             transport: msg.transport,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn udp(port: u16) -> DynEndpoint {
+        DynEndpoint::udp(([192, 0, 2, 1], port).into())
+    }
+
+    #[test]
+    fn probe_round_without_success_withdraws_the_path() {
+        let transport = UnderlayTransportId(1);
+        let mut probes = HashMap::new();
+        let mut latencies = HashMap::new();
+
+        // A round in which two probes succeeded selects the faster path.
+        probes.insert(
+            udp(1),
+            ProbeState::Success {
+                latency: Duration::from_millis(10),
+                transport,
+            },
+        );
+        probes.insert(
+            udp(2),
+            ProbeState::Success {
+                latency: Duration::from_millis(5),
+                transport,
+            },
+        );
+        probes.insert(
+            udp(3),
+            ProbeState::InFlight {
+                transaction: [0; 12],
+                sent: Instant::now(),
+            },
+        );
+        assert_eq!(
+            finish_probe_round(&mut probes, &mut latencies),
+            Some((transport, udp(2)))
+        );
+        assert!(probes.is_empty());
+        assert_eq!(latencies.len(), 2);
+
+        // A round in which no probe succeeded yields no path, so the caller withdraws the stale
+        // one instead of keeping it.
+        probes.insert(
+            udp(2),
+            ProbeState::InFlight {
+                transaction: [1; 12],
+                sent: Instant::now(),
+            },
+        );
+        assert_eq!(finish_probe_round(&mut probes, &mut latencies), None);
+        assert!(latencies.is_empty());
+
+        // An empty round (nothing probed) also yields no path.
+        assert_eq!(finish_probe_round(&mut probes, &mut latencies), None);
     }
 }
