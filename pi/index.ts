@@ -814,6 +814,20 @@ async function statusOf(id: string): Promise<BsSession | null> {
 	return (await lookupStatus(id)).session;
 }
 
+/**
+ * Why a tool cannot act on `id`, or null when it is a session of this Pi
+ * session. Commands run with `-s <id>` against the host's registry, which is
+ * shared with other Pi sessions and manual use, so an untracked id would reach
+ * a session this Pi session does not own.
+ */
+export function untrackedSessionError(id: string): string | null {
+	if (trackedMetadata([id]).length > 0) return null;
+	const owner = trackedMetadata().find((entry) => babysitIdOf(entry.id, entry.meta) === id);
+	return owner
+		? `${id} is the babysit id of session ${owner.id}; the tools take the session id "${owner.id}".`
+		: `No session ${id} in this Pi session. Tools act only on sessions started here; list them with babysit_check { description, state: "all" }.`;
+}
+
 export function validateKillResponse(stdout: string): string | null {
 	try {
 		const response = JSON.parse(stdout);
@@ -5847,6 +5861,10 @@ export default function (pi: ExtensionAPI) {
 					`Invalid timeout ${JSON.stringify(params.timeout)}; use an integer with ms, s, m, h, or d (for example "90s" or "5m").`,
 				);
 			}
+			const untracked = ids.map(untrackedSessionError).filter((error) => error !== null);
+			if (untracked.length > 0) {
+				return { content: [{ type: "text", text: untracked.join("\n") }], isError: true, details: {} };
+			}
 
 			// Steering is delivered only after this tool call returns. Cancel only our
 			// waiters when steering is queued; the waited-on sessions keep running and
@@ -6011,6 +6029,10 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			await requireBabysit();
+			const untracked = untrackedSessionError(params.id);
+			if (untracked) {
+				return { content: [{ type: "text" as const, text: untracked }], isError: true, details: { id: params.id } };
+			}
 			// Prevent the exit poller racing a requested kill, but restore delivery
 			// on every failure. Permanent suppression happens only after terminal
 			// state is independently confirmed.
