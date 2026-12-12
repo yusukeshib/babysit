@@ -350,9 +350,8 @@ pub enum Command {
     /// is never replaced: the new one is named "NAME 2.ext", "NAME 3.ext", …
     /// like the Finder does. NAME is a plain file name (no `/`).
     Put {
-        /// The session the file is for
-        #[arg(short = 's', long = "session", value_name = "ID")]
-        session: String,
+        #[command(flatten)]
+        sel: SessionSel,
         /// The file name to write
         name: String,
     },
@@ -753,5 +752,15 @@ mod tests {
             expect(&["expect", "-s", "x", "--timeout", "5s", "-->"]),
             ("-->".into(), false)
         );
+    }
+
+    #[test]
+    fn put_takes_the_session_like_every_session_command() {
+        match parse(&["put", "a.txt"]).unwrap() {
+            Command::Put { sel, name } => {
+                assert_eq!((sel.session, name.as_str()), (None, "a.txt"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
