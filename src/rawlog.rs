@@ -269,6 +269,16 @@ impl LineFilter {
         }
     }
 
+    fn has_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    /// Start over at raw offset `start`, dropping any held-back line state, as
+    /// [`LineFilter::new`] with the same rules.
+    fn restart(&mut self, start: u64, line_start: bool) {
+        *self = LineFilter::new(std::mem::take(&mut self.rules), start, line_start);
+    }
+
     /// Raw offset just after the bytes the output accounts for.
     pub fn committed(&self) -> u64 {
         self.committed
@@ -375,6 +385,9 @@ pub struct RangeReader {
     filter: LineFilter,
     /// Bytes read but not fed yet (an unsafe tail); they end at `read_pos`.
     carry: Vec<u8>,
+    /// Index in `carry` of the ESC of a held-back unterminated escape run.
+    /// No other ESC follows it in `carry`.
+    carry_esc: Option<usize>,
     read_pos: u64,
     /// An LF at or after this offset ends the range.
     stop_lf_from: Option<u64>,
@@ -410,11 +423,11 @@ impl RangeReader {
                 }
             }
         }
-        let line_start = !rules.is_empty()
-            && (since == 0 || last_lf_before(path, since, since - 1).await?.is_some());
+        let line_start = !rules.is_empty() && at_line_start(path, since).await?;
         Ok(RangeReader {
             filter: LineFilter::new(rules, since, line_start),
             carry: Vec::new(),
+            carry_esc: None,
             read_pos: since,
             stop_lf_from,
             done,
@@ -458,6 +471,15 @@ impl RangeReader {
             Err(e) => return Err(e.into()),
         };
         let len = f.metadata().await?.len();
+        if len < self.read_pos {
+            // The log was replaced by a shorter one: resume from its end, as
+            // `open` does for an offset past the end.
+            let line_start = self.filter.has_rules() && at_line_start(path, len).await?;
+            self.filter.restart(len, line_start);
+            self.carry.clear();
+            self.carry_esc = None;
+            self.read_pos = len;
+        }
         if self.read_pos < len {
             f.seek(std::io::SeekFrom::Start(self.read_pos)).await?;
         }
@@ -473,12 +495,22 @@ impl RangeReader {
                 break;
             }
             read += n;
-            let base = self.read_pos - self.carry.len() as u64;
+            let new = &chunk[..n];
+            let held = self.carry.len();
+            let base = self.read_pos - held as u64;
+            // A long held-back escape that `new` neither ends nor follows by
+            // another ESC stays held back entirely (what `split_tail` would
+            // return), without rescanning it: keeps a very long unterminated
+            // escape linear instead of quadratic in the chunk count.
+            let still_held = self.carry_esc.is_some_and(|e| {
+                held - e >= 3 && !new.contains(&0x1b) && !escape_terminated(self.carry[e + 1], new)
+            });
             let mut buf = std::mem::take(&mut self.carry);
-            buf.extend_from_slice(&chunk[..n]);
+            buf.extend_from_slice(new);
             self.read_pos += n as u64;
             if let Some(from) = self.stop_lf_from {
-                let start = from.saturating_sub(base) as usize;
+                // The carry was searched with the previous chunk.
+                let start = (from.saturating_sub(base) as usize).max(held);
                 if let Some(i) = buf
                     .get(start..)
                     .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
@@ -488,9 +520,15 @@ impl RangeReader {
                     return Ok(false);
                 }
             }
-            let safe = safe_prefix_len(&buf);
+            let (safe, esc) = if still_held {
+                (0, self.carry_esc)
+            } else {
+                split_tail(&buf)
+            };
             self.filter.feed(&buf[..safe], out);
-            self.carry = buf[safe..].to_vec();
+            buf.drain(..safe);
+            self.carry = buf;
+            self.carry_esc = esc.map(|e| e - safe);
         }
         let more = self.read_pos < len;
         if finished && !more {
@@ -504,6 +542,7 @@ impl RangeReader {
     async fn release(&mut self, path: &Path, out: &mut Vec<u8>) -> Result<()> {
         // The `--until` LF was searched for in the carry when it was read.
         let carry = std::mem::take(&mut self.carry);
+        self.carry_esc = None;
         self.filter.feed(&carry, out);
         let end = self.filter.pos;
         if let Some(start) = self.filter.release(out) {
@@ -534,6 +573,11 @@ pub async fn read_range(
     Ok((out, reader.offset()))
 }
 
+/// True if raw offset `at` is a line start: 0, or just after an LF.
+async fn at_line_start(path: &Path, at: u64) -> Result<bool> {
+    Ok(at == 0 || last_lf_before(path, at, at - 1).await?.is_some())
+}
+
 /// Offset of the last LF in `[lo, before)`, scanning backwards from `before`.
 async fn last_lf_before(path: &Path, before: u64, lo: u64) -> Result<Option<u64>> {
     let mut f = match tokio::fs::File::open(path).await {
@@ -562,13 +606,21 @@ async fn last_lf_before(path: &Path, before: u64, lo: u64) -> Result<Option<u64>
 /// incremental reader never splits one. Genuinely invalid bytes are NOT held
 /// back (they'd never complete).
 pub fn safe_prefix_len(bytes: &[u8]) -> usize {
+    split_tail(bytes).0
+}
+
+/// [`safe_prefix_len`], plus the index of the ESC of a held-back unterminated
+/// escape run (the last ESC in `bytes`).
+fn split_tail(bytes: &[u8]) -> (usize, Option<usize>) {
     let mut end = bytes.len();
+    let mut held_esc = None;
     // 1) Unterminated ANSI escape: if the run from the last ESC has no
     //    terminator yet, cut before it.
     if let Some(esc) = bytes.iter().rposition(|&b| b == 0x1b)
         && !escape_complete(&bytes[esc..])
     {
         end = esc;
+        held_esc = Some(esc);
     }
     // 2) Truncated trailing UTF-8 char within [0, end): find the last
     //    non-continuation byte among the final four and cut before it if the
@@ -581,7 +633,7 @@ pub fn safe_prefix_len(bytes: &[u8]) -> usize {
     {
         end = lead;
     }
-    end
+    (end, held_esc)
 }
 
 /// True if the ANSI escape run starting at `tail[0] == ESC (0x1b)` already
@@ -590,14 +642,24 @@ pub fn safe_prefix_len(bytes: &[u8]) -> usize {
 fn escape_complete(tail: &[u8]) -> bool {
     match tail.get(1) {
         None => false, // lone trailing ESC — more is coming
+        Some(&kind) => escape_terminated(kind, &tail[2..]),
+    }
+}
+
+/// True if `rest`, the bytes after `ESC kind`, carry the terminator of an
+/// escape run of that kind. For a run already known to be unterminated whose
+/// bytes after `ESC kind` hold no ESC, this also tells whether appending
+/// `rest` terminates it.
+fn escape_terminated(kind: u8, rest: &[u8]) -> bool {
+    match kind {
         // CSI `ESC [ … final`: final byte is 0x40..=0x7e.
-        Some(b'[') => tail[2..].iter().any(|&b| (0x40..=0x7e).contains(&b)),
+        b'[' => rest.iter().any(|&b| (0x40..=0x7e).contains(&b)),
         // OSC `ESC ] … (BEL | ST)`: terminated by 0x07 or `ESC \`.
-        Some(b']') => tail[2..].contains(&0x07) || tail.windows(2).any(|w| w == [0x1b, b'\\']),
+        b']' => rest.contains(&0x07) || rest.windows(2).any(|w| w == [0x1b, b'\\']),
         // SS3 `ESC O <byte>` (e.g. F1–F4): needs the trailing byte.
-        Some(b'O') => tail.len() >= 3,
+        b'O' => !rest.is_empty(),
         // Two-byte `ESC <byte>`: already complete.
-        Some(_) => true,
+        _ => true,
     }
 }
 
@@ -1111,6 +1173,91 @@ mod tests {
             pump_once(&log, 0, usize::MAX, true, agent()).await,
             (expected, input.len() as u64, false)
         );
+    }
+
+    #[tokio::test]
+    async fn reader_resumes_at_the_end_of_a_shorter_recreated_log() {
+        // Held state before the log is replaced: an undecided matching line
+        // in the filter and a truncated UTF-8 char in the carry.
+        let log = TempLog::new("recreate", b"ok\n{\"type\":\"agent_end\",\"m\":\"\xe2\x82");
+        let mut r = RangeReader::open(&log.0, 0, None, agent()).await.unwrap();
+        let mut out = Vec::new();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert_eq!(out, b"ok\n");
+        assert_eq!((r.offset(), r.read_pos()), (3, 30));
+
+        // Replaced by a shorter log that ends inside a line: nothing of it is
+        // output, and its first partial line is not judged.
+        out.clear();
+        std::fs::write(&log.0, b"{\"type\":").unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!((r.offset(), r.read_pos()), (8, 8));
+        let tail = b"\"agent_end\"}\n{\"type\":\"agent_end\"}\nnext\n";
+        let mut grown = b"{\"type\":".to_vec();
+        grown.extend(tail);
+        std::fs::write(&log.0, &grown).unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        let mut expected = b"\"agent_end\"}\n".to_vec();
+        expected.extend(marker(21));
+        expected.extend(b"next\n");
+        assert_eq!(out, expected);
+        assert_eq!(r.offset(), grown.len() as u64);
+
+        // Replaced by a shorter log that ends at a line start: its next line
+        // is judged.
+        out.clear();
+        std::fs::write(&log.0, b"a\n").unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(r.offset(), 2);
+        std::fs::write(&log.0, b"a\n{\"type\":\"agent_end\"}\n").unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert_eq!(out, marker(21));
+    }
+
+    #[tokio::test]
+    async fn reader_holds_back_a_long_unterminated_escape_across_chunks() {
+        // An OSC run spanning several chunks is held back whole until its
+        // terminator arrives, then output unchanged.
+        let mut osc = b"\x1b]1337;File=".to_vec();
+        osc.extend(vec![b'A'; CHUNK * 3]);
+        let mut input = b"pre\xe2\x82\xac".to_vec();
+        input.extend(&osc);
+        let log = TempLog::new("osc", &input);
+        let mut r = RangeReader::open(&log.0, 0, None, Vec::new())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert_eq!(out, b"pre\xe2\x82\xac");
+        assert_eq!(r.offset(), 6);
+        assert_eq!(r.read_pos(), input.len() as u64);
+
+        // More payload, then the terminator in a later poll.
+        let mut grown = input.clone();
+        grown.extend(vec![b'B'; CHUNK + 7]);
+        std::fs::write(&log.0, &grown).unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert_eq!(r.offset(), 6);
+        grown.extend(b"\x07done\x1b[3");
+        std::fs::write(&log.0, &grown).unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        // The trailing CSI without its final byte stays held back.
+        assert_eq!(out, grown[..grown.len() - 3]);
+        assert_eq!(r.offset(), grown.len() as u64 - 3);
+
+        // A CSI run is held the same way; a new ESC in a later chunk ends the
+        // fast path and is judged on its own.
+        let mut csi = b"x\x1b[".to_vec();
+        csi.extend(vec![b'1'; CHUNK * 2]);
+        csi.extend(b"m\x1b]0;t");
+        let log = TempLog::new("csi", &csi);
+        let (out, off) = read_range(&log.0, 0, None, Vec::new(), false)
+            .await
+            .unwrap();
+        assert_eq!(out, csi[..csi.len() - 5]);
+        assert_eq!(off, csi.len() as u64 - 5);
     }
 
     #[tokio::test]
