@@ -2921,10 +2921,21 @@ async function launchRegisteredSession(
 	bsArgs: string[],
 ): Promise<{ ok: true } | { error: string }> {
 	const r = await bs(bsArgs, { host });
-	// Exit 255 is an SSH transport failure: the reply was lost, but the worker
-	// may have registered. The registry decides.
-	const recovered = r.code === 255 && (await registrySnapshot(host, namespace)).sessions.some((session) => session.id === id);
-	const launchError = recovered ? undefined :
+	// Exit 255 from an SSH host is a transport failure: the reply was lost, but
+	// the worker may have registered. The registry decides. Only an SSH host
+	// has a transport; any other failure, including babysit reporting that the
+	// command could not be started, is the CLI's final answer.
+	const registered = host !== LOCAL_HOST && r.code === 255
+		? (await registrySnapshot(host, namespace)).sessions.find((session) => session.id === id)
+		: undefined;
+	// babysit keeps a record of a command it could not start: exited, with the
+	// note "babysit: failed to start the command: <cause>". That is a failed
+	// launch, not a lost reply.
+	const notStarted = registered?.state === "exited" && registered.note && /failed to start the command/.test(registered.note)
+		? registered.note
+		: undefined;
+	const recovered = registered !== undefined && notStarted === undefined;
+	const launchError = recovered ? undefined : notStarted !== undefined ? notStarted :
 		r.code !== 0
 			? remoteVersionHint(host, (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and its state root is writable`)
 			: (() => {
@@ -2937,7 +2948,9 @@ async function launchRegisteredSession(
 	if (launchError) {
 		return {
 			error: `Launch on ${hostLabel(host)} failed and is not tracked: ${launchError}` +
-				(r.code === 255 ? `\nIf the host may still have started it, inspect it there: ${commandFor(host, "status", id)}` : ""),
+				(host !== LOCAL_HOST && r.code === 255 && notStarted === undefined
+					? `\nIf the host may still have started it, inspect it there: ${commandFor(host, "status", id)}`
+					: ""),
 		};
 	}
 	// Make every later snapshot include the new worker before it is tracked.

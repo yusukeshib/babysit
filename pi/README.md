@@ -189,13 +189,15 @@ never listed, adopted, or killed. Resume the same Pi session to reconnect.
 Remote logs stay on the host and are never deleted by pi-babysit.
 
 A registry connection failure (for example SSH) is **unknown status**, not
-process exit. Workers may survive disconnects. If the reply to a launch is
-lost, the registry decides whether the worker exists; a failed launch is
-reported with a `babysit … status` command for inspecting the host, and nothing
-is persisted. Attached foreground interruption stops the transport immediately
-(the CLI runs in its own process group), then explicitly kills the worker and
-claims cleanup only after terminal-state confirmation; unreachable cleanup is
-reported as unverified. Detached waits do not own the worker. Pi quit attempts
+process exit. Workers may survive disconnects. If the reply to a launch on an
+SSH host is lost (exit 255), the registry decides whether the worker exists; a
+failed launch is reported with a `babysit … status` command for inspecting the
+host, and nothing is persisted. A command babysit could not start (for example
+a missing working directory) is reported as a failed launch with babysit's
+error, on every host, and is not tracked. Attached foreground interruption
+stops the transport immediately (the CLI runs in its own process group), then
+explicitly kills the worker and claims cleanup only after terminal-state
+confirmation; unreachable cleanup is reported as unverified. Detached waits do not own the worker. Pi quit attempts
 cleanup of tracked workers that would never end on their own (all tracked
 workers with `PI_BABYSIT_ON_QUIT=terminate`; see
 [shutdown](#process-ownership-interruption-shutdown-and-reload)) and of
