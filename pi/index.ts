@@ -49,7 +49,7 @@ import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents";
 import { RegistryChannel } from "./registry-channel";
-import installSelfReaper from "./self-reap";
+import installSelfReaper, { parseDuration, parseDurationMs, reapGraceMs } from "./self-reap";
 import {
 	ACTIVE_LEASE_PREFIX,
 	AUTOMATIC_GC_INTERVAL_MS,
@@ -904,7 +904,7 @@ export function terminatedOnQuit(
 ): boolean {
 	if (policy === "terminate" || !meta) return true;
 	if (meta.timeoutMs !== undefined) return false;
-	return meta.kind !== "subagent" || parseDurMs(meta.reapAfter) === null;
+	return meta.kind !== "subagent" || reapGraceMs(meta.reapAfter) === null;
 }
 
 async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
@@ -1590,14 +1590,12 @@ async function expectRpcResponse(
 	}
 }
 
-// "5m" / "30s" / "2h" → milliseconds (null = no limit).
-function parseDurMs(s?: string): number | null {
-	if (!s || s === "none" || s === "0") return null;
-	const m = /^(\d+)(ms|s|m|h)?$/.exec(s.trim());
-	if (!m) return null;
-	const n = Number(m[1]);
-	const u = m[2] ?? "s";
-	return n * (u === "ms" ? 1 : u === "s" ? 1000 : u === "m" ? 60_000 : 3_600_000);
+// "5m" / "30s" / "2h" / "1d" → milliseconds (null = no limit, or not a
+// duration). The grammar is the shared one in self-reap.ts.
+export function parseDurMs(s?: string): number | null {
+	const value = s?.trim().toLowerCase();
+	if (!value || value === "none" || value === "0") return null;
+	return parseDurationMs(value);
 }
 
 const QUICK_COMMAND_GRACE_MS = parseDurMs(process.env.PI_BABYSIT_QUICK_GRACE ?? "2s") ?? 2_000;
@@ -1630,7 +1628,7 @@ const SUBAGENT_BUDGET_GRACE_MS =
 const SUBAGENT_REAP_AFTER =
 	process.env.PI_BABYSIT_REAP_AFTER ?? process.env.PI_SUBAGENT_REAP_AFTER ?? "120s";
 export function subagentReuseHint(reapAfter = SUBAGENT_REAP_AFTER): string {
-	return ["0", "off", "none"].includes(reapAfter)
+	return reapGraceMs(reapAfter) === null
 		? "Session remains available until its absolute timeout."
 		: `Session remains available for follow-ups during the ${reapAfter} idle grace.`;
 }
@@ -2738,15 +2736,11 @@ export function resolveRunTimeout(timeout: string | undefined, isSubagent: boole
 	}
 	// babysit also accepts empty/zero/off/never as infinite deadlines. Do not
 	// forward those aliases: unbounded execution must be an explicit "none".
-	const match = /^(\d+)\s*(ms|s|m|h|d)?$/.exec(value);
-	const amount = match ? Number(match[1]) : NaN;
-	const unit = match?.[2] ?? "s";
-	const multipliers: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
-	const multiplier = multipliers[unit]!;
-	if (!Number.isSafeInteger(amount * multiplier) || amount <= 0) {
+	const duration = parseDuration(value);
+	if (!duration || duration.ms <= 0) {
 		throw new Error('Invalid timeout: use a positive duration (e.g. "60s", "10m") or explicit "none" for a background run.');
 	}
-	return `${amount}${unit}`;
+	return `${duration.amount}${duration.unit}`;
 }
 
 interface ProcOpts {
@@ -2935,11 +2929,15 @@ interface SubagentOpts {
 async function spawnSubagent(
 	opts: SubagentOpts,
 ): Promise<{ id: string; model?: string } | { error: string }> {
-	const reapAfter = opts.reapAfter?.trim() ?? SUBAGENT_REAP_AFTER;
-	if (opts.reapAfter !== undefined && !["0", "off", "none"].includes(reapAfter) &&
-		(!/^\d+(ms|s|m|h)?$/.test(reapAfter) || !Number.isFinite(parseDurMs(reapAfter)))) {
+	const requestedReapAfter = opts.reapAfter?.trim() ?? SUBAGENT_REAP_AFTER;
+	if (opts.reapAfter !== undefined && !["off", "none"].includes(requestedReapAfter.toLowerCase()) &&
+		parseDurationMs(requestedReapAfter) === null) {
 		return { error: "Invalid reapAfter: use a duration such as 30s or 5m, or none/off/0 to disable." };
 	}
+	// A zero duration disables reaping like "0". Hand the worker "none", which
+	// every pi-babysit version (including an older one on an SSH host) reads as
+	// disabled rather than as "exit right after the first settle".
+	const reapAfter = reapGraceMs(requestedReapAfter) === null ? "none" : requestedReapAfter;
 	validateProcessHost(opts.host);
 	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
 	const remote = host !== LOCAL_HOST;
@@ -3783,7 +3781,9 @@ async function waitForExit(
 	expectPattern?: string,
 	outputSelection?: ProcessOutputSelection,
 ): Promise<WaitOutcome> {
-	const t = limitMs != null ? `${Math.ceil(limitMs / 1000)}s` : "0";
+	// "0" (and any zero duration) means no limit to babysit, so a finite limit
+	// is at least 1ms, kept in milliseconds so sub-second limits stay exact.
+	const t = limitMs != null ? `${Math.max(1, Math.ceil(limitMs))}ms` : "0";
 
 	if (expectPattern) {
 		const e = await bs(["expect", "-s", id, "--timeout", t, expectPattern], { signal });
@@ -5829,7 +5829,7 @@ export default function (pi: ExtensionAPI) {
 			const multiResultMaxBytes = params.maxBytes ?? INLINE_OUTPUT_MAX_BYTES;
 			if (params.timeout !== undefined && limitMs === null) {
 				throw new Error(
-					`Invalid timeout ${JSON.stringify(params.timeout)}; use an integer with ms, s, m, or h (for example "90s" or "5m").`,
+					`Invalid timeout ${JSON.stringify(params.timeout)}; use an integer with ms, s, m, h, or d (for example "90s" or "5m").`,
 				);
 			}
 
