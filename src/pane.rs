@@ -574,6 +574,16 @@ fn discard_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
     let _ = child.wait();
 }
 
+/// Signal every process in the isolated process group `pid`.
+///
+/// `EPERM` means the group exists but none of its members could be
+/// signalled. On macOS that is the normal state of a group whose remaining
+/// members are all zombies (for example a `sleep` whose parent shell just
+/// died, before anyone reaps it); elsewhere it means members that run as
+/// another user. Neither is a failure to deliver the signal to a live member,
+/// so it is not an error here: callers confirm termination by waiting for
+/// the group to disappear (see [`Pane::process_group_alive`]), which also
+/// reports a member that really cannot be stopped.
 #[cfg(unix)]
 fn signal_process_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<()> {
     use nix::errno::Errno;
@@ -581,7 +591,7 @@ fn signal_process_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<()
     use nix::unistd::Pid;
 
     match killpg(Pid::from_raw(pid as i32), signal) {
-        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Ok(()) | Err(Errno::ESRCH) | Err(Errno::EPERM) => Ok(()),
         Err(error) => {
             Err(error).with_context(|| format!("sending {signal:?} to process group {pid}"))
         }
@@ -783,5 +793,37 @@ mod tests {
         assert!(hub.subscribe_resumable(Some(6)).is_err());
         let _ = std::fs::remove_file(path.with_extension("timestamps.jsonl"));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// macOS reports EPERM for a process group whose members are all zombies.
+    /// That is not a failed signal: the group is gone once they are reaped.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_of_zombies_is_not_a_signalling_error() {
+        use nix::sys::signal::Signal;
+        use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+        let mut child = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // Let it exit, unreaped: the group now holds only a zombie.
+        let zombie_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&state.stdout).contains('Z') {
+                break;
+            }
+            assert!(std::time::Instant::now() < zombie_deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        signal_process_group(pid, Signal::SIGHUP).unwrap();
+        signal_process_group(pid, Signal::SIGKILL).unwrap();
+        child.wait().unwrap();
+        signal_process_group(pid, Signal::SIGKILL).unwrap();
     }
 }
