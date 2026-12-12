@@ -86,6 +86,32 @@ fn start(root: &Path, args: &[&str]) -> String {
     json(&started)["id"].as_str().unwrap().to_string()
 }
 
+/// A command that kills its supervisor at once still launched a session: the
+/// launch reports it (it may have run), and the session shows its worker as
+/// gone. The kill can land before the worker records `running`; repeat to
+/// cover that window.
+#[test]
+fn a_command_that_kills_its_worker_at_once_still_launches() {
+    let root = temp_root("kills-worker");
+    for tty in [false, true] {
+        for _ in 0..10 {
+            let mut args = vec!["run", "-d", "--json"];
+            if !tty {
+                args.push("--no-tty");
+            }
+            args.extend(["--", "sh", "-c", "kill -9 $PPID"]);
+            let launched = cli(&root, &args);
+            assert!(
+                launched.status.success(),
+                "launch failed (tty={tty}): {}",
+                stderr(&launched)
+            );
+            assert!(json(&launched)["id"].is_string());
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A command that cannot be started fails the launch with the reason, and the
 /// session records a shell-style exit code instead of a silent success.
 #[test]
