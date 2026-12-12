@@ -226,7 +226,9 @@ The background poller only connects to registries that still have unsettled
 tracked sessions. When a host's connection keeps failing, the poller re-dials it
 at most once every 2.5s, with backoff (free for two consecutive failures, then
 5s doubling up to 60s), and sleeps while such sessions are the only pending
-work. Explicit `babysit_check`/`wait`/`kill` calls always query the registry.
+work. Explicit `babysit_check`/`wait`/`kill` calls for a session always query
+its registry; session lists, the status line and quit cleanup report persisted
+terminal states without contacting hosts that have nothing else running.
 
 ## Commands (human)
 

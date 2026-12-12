@@ -704,7 +704,24 @@ async function listSessions(
 		return [];
 	});
 	await Promise.all([...new Set(known.map(({ host }) => host))].map(async (host) => {
-		const tracked = known.filter((entry) => entry.host === host);
+		let tracked = known.filter((entry) => entry.host === host);
+		if (options.poll) {
+			// The poller never needs a finished session with nothing left to
+			// deliver, even before it has observed it once (settledSessionIds
+			// starts empty, for example when a Pi session is resumed).
+			tracked = tracked.filter(({ meta }) => !(isResolvedState(meta.remoteTerminalState) && isSettledSession(meta)));
+			if (tracked.length === 0) return;
+		} else if (!options.ids) {
+			// A full listing reports a persisted terminal state as is: it is final,
+			// and contacting a host that only has finished sessions (perhaps one
+			// that has since gone away) could stall every listing for the
+			// registry connect timeout. Targeted lookups still contact it.
+			for (const { id, meta } of tracked) {
+				if (isResolvedState(meta.remoteTerminalState)) sessions.push(persistedSession(id, host, meta)!);
+			}
+			tracked = tracked.filter(({ meta }) => !isResolvedState(meta.remoteTerminalState));
+			if (tracked.length === 0) return;
+		}
 		const backoff = hostBackoff.get(host);
 		if (options.poll && backoff && Date.now() < backoff.nextAt) {
 			const retry = Math.ceil((backoff.nextAt - Date.now()) / 1000);
@@ -936,11 +953,16 @@ async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
 		const tracked = new Set(trackedMetadata().map(({ id, meta }) => babysitIdOf(id, meta)));
 		const local = await registrySnapshot(LOCAL_HOST, currentNamespace());
 		if (local.error) console.error(`Babysit shutdown cleanup unknown on ${hostLabel(LOCAL_HOST)}: ${local.error}`);
-		for (const session of local.sessions) {
-			if (session.state !== "running" || tracked.has(session.id)) continue;
-			const result = await bs(["kill", "-s", session.id, "--json"]);
-			if (result.code !== 0) console.error(`Cleanup failed for untracked ${session.id}: ${result.stderr.trim()}`);
-		}
+		// Concurrently, like the tracked sessions below, so quitting does not
+		// wait for one kill after another.
+		await Promise.allSettled(
+			local.sessions
+				.filter((session) => session.state === "running" && !tracked.has(session.id))
+				.map(async (session) => {
+					const result = await bs(["kill", "-s", session.id, "--json"]);
+					if (result.code !== 0) console.error(`Cleanup failed for untracked ${session.id}: ${result.stderr.trim()}`);
+				}),
+		);
 	} catch (error) {
 		console.error(`Babysit shutdown cleanup unknown: ${error instanceof Error ? error.message : String(error)}`);
 		return;
@@ -960,7 +982,8 @@ async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
 				}
 				const result = await bs(["kill", "-s", session.id, "--json"]);
 				const terminal = await awaitConfirmedTermination(session.id);
-				if (!terminal || !isConfirmedTerminalState(terminal.state)) {
+				// `dead` has no live worker left, as for babysit_kill.
+				if (!terminal || !(isConfirmedTerminalState(terminal.state) || terminal.state === "dead")) {
 					console.error(`Cleanup unverified for ${session.id} on ${hostLabel(session.host ?? LOCAL_HOST)}: ${result.stderr || "terminal state unavailable"}`);
 					return;
 				}
@@ -4188,39 +4211,58 @@ export default function (pi: ExtensionAPI) {
 		if (declaredToolErrors.delete(event.toolCallId)) return { isError: true };
 	});
 
-	async function enforceSubagentBudgets(sessions: BsSession[]): Promise<void> {
-		// Independent workers must not serialize 3-second RPC probes and delay
-		// unrelated completion notifications. Per-session RPC locks still preserve
-		// ordering within each worker.
-		await Promise.all(
-			sessions
-				.filter((session) => session.state === "running")
-				.map((session) =>
-					withSessionRpcLock(session.id, async () => {
-						const meta = readMeta(session.id);
-						if (meta?.kind !== "subagent") return;
-						const now = Date.now();
-						const deadlineAt = subagentDeadline(meta);
-						const timeWarningDue =
-							meta.timeWarnedAt == null && subagentTimeWarningDue(deadlineAt, meta.timeoutMs, now);
-						const budgetActive = meta.budget !== undefined && !meta.budgetKilled;
-						if (!budgetActive && !timeWarningDue) return;
+	// Subagents whose budget/time enforcement from an earlier poll tick is still
+	// running (a steer acknowledgement, a verified kill).
+	const budgetEnforcementInFlight = new Set<string>();
 
-						let progress: Progress;
-						try {
-							progress = taskProgressOf(session.id).progress;
-						} catch {
-							return;
-						}
-						if (progress.done) return;
-						// A hard budget steer or kill supersedes the time warning.
-						if (budgetActive && (await enforceSubagentBudget(session.id, meta, progress, now))) return;
-						if (timeWarningDue && deadlineAt !== undefined) {
-							await warnSubagentTime(session.id, meta, deadlineAt, now);
-						}
-					}),
-				),
-		);
+	/**
+	 * Start budget and time-limit enforcement for running subagents. The poll
+	 * tick does not wait for it: a 3-second steer acknowledgement or a verified
+	 * kill must not delay unrelated notifications and status updates. A worker
+	 * still being handled from an earlier tick is skipped; per-session RPC locks
+	 * keep the order within each worker.
+	 */
+	function enforceSubagentBudgets(sessions: BsSession[]): Promise<void> {
+		return Promise.all(
+			sessions
+				.filter((session) => session.state === "running" && !budgetEnforcementInFlight.has(session.id))
+				.map(async (session) => {
+					budgetEnforcementInFlight.add(session.id);
+					try {
+						await enforceSubagentLimits(session);
+					} catch {
+						// Best effort; the next tick retries.
+					} finally {
+						budgetEnforcementInFlight.delete(session.id);
+					}
+				}),
+		).then(() => undefined);
+	}
+
+	function enforceSubagentLimits(session: BsSession): Promise<void> {
+		return withSessionRpcLock(session.id, async () => {
+			const meta = readMeta(session.id);
+			if (meta?.kind !== "subagent") return;
+			const now = Date.now();
+			const deadlineAt = subagentDeadline(meta);
+			const timeWarningDue =
+				meta.timeWarnedAt == null && subagentTimeWarningDue(deadlineAt, meta.timeoutMs, now);
+			const budgetActive = meta.budget !== undefined && !meta.budgetKilled;
+			if (!budgetActive && !timeWarningDue) return;
+
+			let progress: Progress;
+			try {
+				progress = taskProgressOf(session.id).progress;
+			} catch {
+				return;
+			}
+			if (progress.done) return;
+			// A hard budget steer or kill supersedes the time warning.
+			if (budgetActive && (await enforceSubagentBudget(session.id, meta, progress, now))) return;
+			if (timeWarningDue && deadlineAt !== undefined) {
+				await warnSubagentTime(session.id, meta, deadlineAt, now);
+			}
+		});
 	}
 
 	/** Applies cost/turn/tool/token budgets; returns true when a hard limit owns this tick. */
@@ -4375,8 +4417,17 @@ export default function (pi: ExtensionAPI) {
 
 		// Output loading above is asynchronous. Refresh sessions and metadata
 		// immediately before the single send so concurrent wait/kill calls and newly
-		// started notification-group members are honored.
-		const refreshed = await listSessions();
+		// started notification-group members are honored. Only the notified
+		// sessions and their group members are looked up, so an unrelated
+		// unreachable host cannot delay the notification.
+		const groups = new Set(ready.map(({ meta }) => meta.notificationGroup).filter((group) => group !== undefined));
+		const refreshIds = new Set(prepared.map((notice) => notice.id));
+		if (groups.size > 0) {
+			for (const { id, meta } of trackedMetadata()) {
+				if (meta.notificationGroup !== undefined && groups.has(meta.notificationGroup)) refreshIds.add(id);
+			}
+		}
+		const refreshed = await listSessions({ ids: [...refreshIds] });
 		const finalSessions = refreshed.sessions;
 		const metadataById = new Map<string, Meta>();
 		const notices = prepared.flatMap((notice) => {
@@ -4462,7 +4513,10 @@ export default function (pi: ExtensionAPI) {
 	let sessionStatus: string | undefined;
 	const refreshStatus = async (ctx: ExtensionContext, snapshot?: BsSession[]) => {
 		if (ctx.mode !== "tui") return;
-		const all = snapshot ?? (await listSessions()).sessions;
+		// The status line shows running sessions: the poller's view (pushed
+		// snapshots, unsettled sessions, backoff for failing hosts) is enough,
+		// and a full fresh listing would contact every registry ever used.
+		const all = snapshot ?? (await listSessions({ poll: true })).sessions;
 		const links = getCapabilities().hyperlinks;
 		const items = activeSessions(all, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionStatusItem => {
 			const meta = readMeta(session.id);
@@ -4689,7 +4743,8 @@ export default function (pi: ExtensionAPI) {
 					session.state === "running" || session.transportError || !settledSessionIds.has(session.id),
 			);
 			await syncTaskProgress(snapshot);
-			await enforceSubagentBudgets(snapshot);
+			// Not awaited: enforcement must not hold back this tick's notifications.
+			void enforceSubagentBudgets(snapshot);
 			await Promise.all([
 				notifyEndedProcesses(ctx, snapshot),
 				notifySettledSubagents(ctx, snapshot),

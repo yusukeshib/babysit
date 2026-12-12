@@ -17,7 +17,11 @@ import { spawnSync } from "node:child_process";
  * - `waitExit[babysitId]`: exit code a `wait` records before returning.
  * - `logDelayMs`: delay before every `log` answer.
  * - `splitLogAt`: plain `log` output is written in two chunks split at this byte.
- * - `expect`: `{ code, stderr }` result of `expect` (default exit 124).
+ * - `expect`: `{ code, stderr }` result of `expect` (default exit 124), after
+ *   `expectDelayMs`.
+ * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
+ * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
+ *   (default `{ state: 'killed', alive: false }`).
  * Positional values that start with `-` and are not after `--` are rejected
  * as clap does (`-h` prints help and exits 0), so tests notice a missing `--`.
  */
@@ -58,10 +62,23 @@ if (command === 'log') {
 const sessions = () => read().sessions[host] ?? {};
 const exit = (code, stderr) => { if (stderr) console.error(stderr); process.exit(code); };
 if (command === '--version') { console.log('babysit 0.29.0'); process.exit(0); }
+if (command === 'events' && (read().hangEvents ?? []).includes(host)) {
+	// A host that silently drops packets: no reply until the reader gives up.
+	await new Promise(() => {});
+}
 if (command === 'events') {
 	const emit = (value) => console.log(JSON.stringify(value));
 	emit({ type: 'hello', protocol: 1 });
 	emit({ type: 'snapshot', sessions: Object.values(sessions()) });
+	// Push changes like babysit does, and answer sync barriers.
+	let last = JSON.stringify(sessions());
+	setInterval(() => {
+		const now = sessions();
+		const text = JSON.stringify(now);
+		if (text === last) return;
+		last = text;
+		for (const session of Object.values(now)) emit({ type: 'changed', session });
+	}, 100);
 	const rl = (await import('node:readline')).createInterface({ input: process.stdin });
 	rl.on('line', (line) => { for (const session of Object.values(sessions())) emit({ type: 'changed', session }); emit({ type: 'synced', sync: JSON.parse(line).sync }); });
 	await new Promise((resolve) => rl.on('close', resolve));
@@ -88,7 +105,9 @@ if (command === 'wait') {
 	process.exit(0);
 }
 if (command === 'kill') {
-	update((s) => Object.assign(s.sessions[host][id], { state: 'killed', alive: false }));
+	const delay = read().killDelayMs ?? 0;
+	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+	update((s) => Object.assign(s.sessions[host][id], s.killResult ?? { state: 'killed', alive: false }));
 	console.log(JSON.stringify({ killed: true, confirmed: true }));
 	process.exit(0);
 }
@@ -113,6 +132,8 @@ if (command === 'log') {
 	await new Promise(() => {});
 }
 if (command === 'expect') {
+	const delay = read().expectDelayMs ?? 0;
+	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
 	const result = read().expect ?? { code: 124 };
 	exit(result.code, result.stderr);
 }
@@ -126,7 +147,8 @@ exit(1, 'unexpected ' + args.join(' '));
  * extension loaded and the fake babysit on PI_BABYSIT_CLI. The body sees:
  * `tools`, `hooks`, `messages`, `ctx`, `call(name, args, signal?)`,
  * `read()`/`set(values)` for the fake's state, `meta(id)`, `writeMeta(id, value)`,
- * and `assert`. Returns the process result.
+ * `startSession()` (runs session_start: namespace `pi/fake`, poller on), and
+ * `assert`. Returns the process result.
  */
 export function runFakeScenario(
 	body: string,
@@ -150,9 +172,12 @@ const ctx = { hasUI: true, mode: 'rpc', cwd: ${JSON.stringify(dir)}, isIdle: () 
 const call = async (name, args, signal) => { args = { description: 'Exercise babysit_' + name, ...args }; try { return await tools.get('babysit_' + name).execute('call', args, signal, undefined, ctx); } catch (e) { return { isError: true, content: [{ type: 'text', text: e.message }], details: {}, thrown: true }; } };
 const read = () => JSON.parse(fs.readFileSync(process.env.FAKE_STATE, 'utf8'));
 const set = (values) => fs.writeFileSync(process.env.FAKE_STATE, JSON.stringify({ ...read(), ...values }));
-const metaFile = (id) => process.env.PI_BABYSIT_DIR + '/meta/' + id + '.json';
+// Metadata lives in PI_BABYSIT_DIR until session_start moves it to <dir>/fake.
+let metaRoot = process.env.PI_BABYSIT_DIR;
+const startSession = async () => { await hooks.get('session_start')({}, ctx); metaRoot = process.env.PI_BABYSIT_DIR + '/fake'; };
+const metaFile = (id) => metaRoot + '/meta/' + id + '.json';
 const meta = (id) => fs.existsSync(metaFile(id)) ? JSON.parse(fs.readFileSync(metaFile(id), 'utf8')) : null;
-const writeMeta = (id, value) => { fs.mkdirSync(process.env.PI_BABYSIT_DIR + '/meta', { recursive: true }); fs.writeFileSync(metaFile(id), JSON.stringify(value)); };
+const writeMeta = (id, value) => { fs.mkdirSync(metaRoot + '/meta', { recursive: true }); fs.writeFileSync(metaFile(id), JSON.stringify(value)); };
 const text = (result) => result.content.map((part) => part.text ?? '').join('');
 ${body}
 console.log('scenario passed');
