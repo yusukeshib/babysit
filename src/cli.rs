@@ -213,6 +213,10 @@ pub enum Command {
     List {
         #[command(flatten)]
         ns: NamespaceSel,
+        /// Only sessions that have not finished (including dead ones) or
+        /// whose last state change is within this long (e.g. 1d, 12h)
+        #[arg(long, value_name = "DUR")]
+        recent: Option<String>,
         #[arg(long)]
         json: bool,
         /// Continuously refresh the list in place (like `watch`), until
@@ -236,6 +240,12 @@ pub enum Command {
     Events {
         #[command(flatten)]
         ns: NamespaceSel,
+        /// Only report sessions that have not finished (including dead ones)
+        /// or whose last state change is within this long (e.g. 1d, 12h). A
+        /// session once reported stays reported: its later changes and its
+        /// removal still stream after it ages out
+        #[arg(long, value_name = "DUR")]
+        recent: Option<String>,
         /// Registry scan interval (e.g. 200ms, 2s)
         #[arg(long, default_value = "200ms", value_name = "DUR")]
         interval: String,

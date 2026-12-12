@@ -16,20 +16,24 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 impl Babysit {
+    /// List sessions matching `filter`. With `recent` (an age such as `1d`),
+    /// only sessions [recent](session::is_recent) within it.
     pub async fn list(
         &self,
         filter: &NamespaceFilter,
+        recent: Option<String>,
         json: bool,
         watch: bool,
         interval: String,
     ) -> Result<()> {
         use std::io::IsTerminal as _;
+        let recent = recent.as_deref().map(session::parse_age).transpose()?;
         // Screen-clearing only makes sense on a terminal; when stdout is piped
         // or redirected, fall through to a single plain render instead of
         // emitting cursor/clear escapes in a loop forever.
         let is_tty = std::io::stdout().is_terminal();
         if json || !watch || !is_tty {
-            let entries = gather_list_entries(self, filter).await?;
+            let entries = gather_list_entries(self, filter, recent).await?;
             if json {
                 let arr: Vec<serde_json::Value> = entries
                     .iter()
@@ -80,7 +84,7 @@ impl Babysit {
                     return Ok(());
                 }
                 _ = ticker.tick() => {
-                    let entries = gather_list_entries(self, filter).await?;
+                    let entries = gather_list_entries(self, filter, recent).await?;
                     // Read each session's latest output line (cheap: tail of
                     // the log only) so the watch view shows current activity.
                     let mut last_lines = Vec::with_capacity(entries.len());
@@ -306,7 +310,7 @@ impl Babysit {
     /// its own between the scan and the kill counts as skipped, not failed.
     /// Fails (after reporting every session) if any kill failed.
     async fn kill_namespace(&self, filter: &NamespaceFilter, json: bool) -> Result<()> {
-        let entries = gather_list_entries(self, filter).await?;
+        let entries = gather_list_entries(self, filter, None).await?;
         let mut results = Vec::new();
         let mut failed = 0usize;
         for entry in entries
@@ -631,12 +635,7 @@ impl Babysit {
         dry_run: bool,
         json: bool,
     ) -> Result<()> {
-        let older_than = older_than
-            .as_deref()
-            .map(crate::run::parse_duration)
-            .transpose()?
-            .map(chrono::Duration::from_std)
-            .transpose()?;
+        let older_than = older_than.as_deref().map(session::parse_age).transpose()?;
         let cutoff = older_than.map(|age| Utc::now() - age);
         let ids = session::list_ids(self).await?;
         let mut targets: Vec<(String, Meta)> = Vec::new();
@@ -775,8 +774,14 @@ struct ListEntry {
     title: Option<String>,
 }
 
-async fn gather_list_entries(bs: &Babysit, filter: &NamespaceFilter) -> Result<Vec<ListEntry>> {
-    let mut entries: Vec<_> = session::read_sessions(bs, filter)
+/// The sessions matching `filter`, and recent within `recent` if given.
+async fn gather_list_entries(
+    bs: &Babysit,
+    filter: &NamespaceFilter,
+    recent: Option<chrono::Duration>,
+) -> Result<Vec<ListEntry>> {
+    let since = recent.map(|age| Utc::now() - age);
+    let mut entries: Vec<_> = session::read_sessions(bs, filter, since)
         .await?
         .into_iter()
         .map(|files| ListEntry {

@@ -306,6 +306,7 @@ async fn run() -> Result<()> {
         }
         cli::Command::List {
             ns,
+            recent,
             json,
             all_hosts: true,
             ..
@@ -319,21 +320,27 @@ async fn run() -> Result<()> {
                 if let Some(prefix) = ns.namespace_prefix {
                     args.extend(["--namespace-prefix".to_string(), prefix]);
                 }
+                if let Some(recent) = recent {
+                    // Reject a bad age here rather than once per host.
+                    session::parse_age(&recent)?;
+                    args.extend(["--recent".to_string(), recent]);
+                }
                 babysit::tailnet::serve::list_all_hosts(&bs, args, json).await
             }
             #[cfg(not(feature = "tailnet"))]
             {
-                let _ = (ns, json);
+                let _ = (ns, recent, json);
                 bail!("built without the tailnet feature");
             }
         }
         cli::Command::List {
             ns,
+            recent,
             json,
             watch,
             interval,
             all_hosts: false,
-        } => bs.list(&ns.filter()?, json, watch, interval).await,
+        } => bs.list(&ns.filter()?, recent, json, watch, interval).await,
         cli::Command::Hosts { json } => {
             #[cfg(feature = "tailnet")]
             {
@@ -345,8 +352,13 @@ async fn run() -> Result<()> {
                 bail!("built without the tailnet feature");
             }
         }
-        cli::Command::Events { ns, interval } => {
-            bs.events(&ns.filter()?, &interval).await?;
+        cli::Command::Events {
+            ns,
+            recent,
+            interval,
+        } => {
+            bs.events(&ns.filter()?, recent.as_deref(), &interval)
+                .await?;
             // tokio's stdin reader is a blocking thread that would keep the
             // process alive until the client closes stdin; a stream that ended
             // on its own (babysit was upgraded) must exit now.
