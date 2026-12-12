@@ -217,7 +217,9 @@ pub struct Pane {
 /// last output?", shared with the reader thread(s).
 ///
 /// * `seq` increments on every output chunk, so an agent can poll `status`
-///   and tell whether the screen moved without re-fetching a screenshot.
+///   and tell whether the screen moved without re-fetching a screenshot. It
+///   is bumped while the screen lock is held, after the chunk was processed,
+///   so a screenshot stamped with `seq` N always contains chunk N.
 /// * `last_ms` is the epoch-millis timestamp of the most recent output (seeded
 ///   at spawn), so the worker can enforce an idle timeout.
 pub struct Activity {
@@ -268,6 +270,9 @@ impl Pane {
         // optional PTY master (for resize), and one or more output readers.
         let child: Box<dyn portable_pty::Child + Send + Sync>;
         let writer: Box<dyn Write + Send>;
+        // A PTY translates the command's `\n` to `\r\n` (ONLCR); pipes do not,
+        // so the virtual terminal does that for pipe output itself.
+        let translate_newlines = !tty;
         let master: Option<Mutex<Box<dyn MasterPty + Send>>>;
         let mut readers: Vec<Box<dyn Read + Send>> = Vec::new();
 
@@ -395,6 +400,7 @@ impl Pane {
                 activity.clone(),
                 remaining.clone(),
                 reader_done.clone(),
+                translate_newlines,
             );
         }
 
@@ -488,9 +494,17 @@ impl Pane {
 
     /// Render the current visible screen of the virtual terminal in the
     /// requested `format`. See `render_screen` for the output shape.
+    /// `screen_seq` is read under the same lock as the screen, so the frame
+    /// contains every chunk up to that sequence number.
     pub fn screenshot(&self, format: ShotFormat, trim: bool) -> serde_json::Value {
         match self.screen.lock() {
-            Ok(p) => crate::render::render_screen(p.screen(), format, trim),
+            Ok(p) => {
+                let mut data = crate::render::render_screen(p.screen(), format, trim);
+                if let serde_json::Value::Object(map) = &mut data {
+                    map.insert("screen_seq".into(), self.screen_seq().into());
+                }
+                data
+            }
             Err(_) => serde_json::json!({ "error": "screen lock poisoned" }),
         }
     }
@@ -608,6 +622,7 @@ fn spawn_output_reader(
     activity: Arc<Activity>,
     remaining: Arc<AtomicUsize>,
     reader_done: Arc<tokio::sync::Notify>,
+    translate_newlines: bool,
 ) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -615,10 +630,21 @@ fn spawn_output_reader(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    activity.seq.fetch_add(1, Ordering::Relaxed);
                     activity.last_ms.store(now_ms(), Ordering::Relaxed);
-                    if let Ok(mut p) = screen.lock() {
-                        p.process(&buf[..n]);
+                    match screen.lock() {
+                        Ok(mut p) => {
+                            if translate_newlines {
+                                p.process(&crate::render::onlcr(&buf[..n]));
+                            } else {
+                                p.process(&buf[..n]);
+                            }
+                            // Under the screen lock, after processing: see
+                            // `Activity`.
+                            activity.seq.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            activity.seq.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     hub.broadcast(&buf[..n]);
                 }
@@ -793,6 +819,40 @@ mod tests {
         assert!(hub.subscribe_resumable(Some(6)).is_err());
         let _ = std::fs::remove_file(path.with_extension("timestamps.jsonl"));
         let _ = std::fs::remove_file(path);
+    }
+
+    fn pipe_pane(script: &str) -> Pane {
+        Pane::spawn(
+            &["sh".into(), "-c".into(), script.into()],
+            24,
+            80,
+            &[],
+            None,
+            OutputHub::new(),
+            false,
+        )
+        .unwrap()
+    }
+
+    /// Pipe output renders lines at column 0 in the live screen, and the
+    /// screenshot's `screen_seq` counts the chunks it shows.
+    #[test]
+    fn pipe_output_screenshot_has_no_staircase() {
+        let pane = pipe_pane("printf 'a\\nb\\nc\\n'");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let shot = pane.screenshot(ShotFormat::Plain, true);
+            if shot["text"] == "a\nb\nc" {
+                assert!(shot["screen_seq"].as_u64().unwrap() >= 1);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "screen: {:?}",
+                shot["text"]
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// macOS reports EPERM for a process group whose members are all zombies.

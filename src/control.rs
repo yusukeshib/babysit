@@ -387,14 +387,10 @@ async fn dispatch(
             read_log(&path, tail, raw).await
         }
         Request::Screenshot { format, trim } => {
+            // The frame carries its `screen_seq`, so an agent can dedup
+            // screenshots (skip re-rendering when it hasn't advanced).
             let pane = handle.cmd_pane.lock().await.clone();
-            let mut data = pane.screenshot(format, trim);
-            // Stamp the frame sequence so an agent can dedup screenshots
-            // (skip re-rendering when `screen_seq` hasn't advanced).
-            if let serde_json::Value::Object(map) = &mut data {
-                map.insert("screen_seq".into(), pane.screen_seq().into());
-            }
-            Ok(data)
+            Ok(pane.screenshot(format, trim))
         }
         Request::Send { text, newline } => {
             // Capture the log size BEFORE injecting input: this is the
