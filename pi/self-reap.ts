@@ -78,6 +78,7 @@ type ParkedMessage = {
 		status?: string | { id?: string; state?: string };
 		results?: Array<{ id?: string; kind?: string }>;
 		first?: { id?: string; kind?: string };
+		alsoFinished?: Array<{ id?: string; kind?: string }>;
 	};
 };
 
@@ -100,7 +101,7 @@ export function isParked(messages: ParkedMessage[] | undefined): boolean {
 			) {
 				addTerminal(status.id);
 			}
-			for (const result of message.details?.results ?? []) {
+			for (const result of [...(message.details?.results ?? []), ...(message.details?.alsoFinished ?? [])]) {
 				if (result.kind === "exited" && typeof result.id === "string") addTerminal(result.id);
 			}
 			const first = message.details?.first;

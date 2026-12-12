@@ -2027,6 +2027,7 @@ type ParkedMessage = {
 		status?: string | { id?: string; state?: string };
 		results?: Array<{ id?: string; kind?: string }>;
 		first?: { id?: string; kind?: string };
+		alsoFinished?: Array<{ id?: string; kind?: string }>;
 	};
 };
 
@@ -2051,7 +2052,7 @@ function isParkedMessages(messages: ParkedMessage[] | undefined): boolean {
 			) {
 				addTerminal(status.id);
 			}
-			for (const result of message.details?.results ?? []) {
+			for (const result of [...(message.details?.results ?? []), ...(message.details?.alsoFinished ?? [])]) {
 				if (result.kind === "exited" && typeof result.id === "string") addTerminal(result.id);
 			}
 			const first = message.details?.first;
@@ -3883,6 +3884,13 @@ async function waitForExit(
 				`Use babysit_wait to continue waiting.\nLog: ${logPath(id)}`,
 			status: st,
 		};
+	}
+	if (signal?.aborted) {
+		// Cancelled while confirming the exit (a losing `mode: "any"` waiter, an
+		// interrupt). Nobody may report this result, so leave the completion to
+		// the automatic notification instead of claiming it.
+		if (!expectPattern) updateWaitReservation(id, "abandon");
+		return { id, kind: "interrupted", ok: false, text: `wait for ${id} was interrupted.` };
 	}
 	if (expectPattern) suppressNotify(id);
 	else updateWaitReservation(id, "claim"); // the agent sees the exit here; don't notify again
@@ -5955,47 +5963,55 @@ export default function (pi: ExtensionAPI) {
 				else waitSignal.addEventListener("abort", onOuterAbort, { once: true });
 				try {
 					const waits = ids.map((i) => waitFor(i, limitMs, ctrl.signal, params.expect));
-					let first = await Promise.race(waits);
-					if (steeringInterrupted(first)) {
-						// Every waiter was cancelled together. Report the first session that
-						// had already finished; probe sequentially so no other completion
-						// is claimed without being reported.
-						for (const wait of waits) {
-							const settled = await settleSteered(await wait);
-							if (!steeringInterrupted(settled)) {
-								first = settled;
-								break;
-							}
-						}
-					}
-					if (steeringInterrupted(first)) {
+					const winner = await Promise.race(waits);
+					// Cancel the other waiters and collect what each returns: one that was
+					// already past its wait when cancelled reports a finished session (its
+					// completion is claimed), so it is reported here rather than dropped.
+					ctrl.abort();
+					const outcomes: WaitOutcome[] = [];
+					// Probe sequentially after steering so no completion is claimed in
+					// parallel with the decision about which one comes first.
+					for (const wait of waits) outcomes.push(await settleSteered(await wait));
+					const first = steeringInterrupted(winner)
+						? outcomes.find((outcome) => !steeringInterrupted(outcome))
+						: outcomes.find((outcome) => outcome.id === winner.id);
+					if (!first) {
 						return {
 							content: [{ type: "text" as const, text: steeringInterruptedWaitText(ids) }],
 							isError: false,
 							details: { remaining: ids, steeringPending: true, completions: [] },
 						};
 					}
-					const others = ids.filter((i) => i !== first.id);
-					collectSubagentOutcome(first);
-					const usage = claimOutcomeUsage(first);
+					const alsoFinished = outcomes.filter(
+						(outcome) => outcome.id !== first.id && (outcome.kind === "done" || outcome.kind === "exited"),
+					);
+					const reported = [first, ...alsoFinished];
+					const others = ids.filter((i) => !reported.some((outcome) => outcome.id === i));
+					reported.forEach(collectSubagentOutcome);
+					const usage = sumNestedUsage(reported.map(claimOutcomeUsage));
 					return {
 						content: [
 							{
 								type: "text",
 								text: clipMultiWaitResult(
 									`First to finish: ${first.id} [${first.kind}]` +
+										(alsoFinished.length ? ` — also finished: ${alsoFinished.map((outcome) => outcome.id).join(", ")}` : "") +
 										(others.length ? ` — still waiting-able: ${others.join(", ")}` : "") +
-										`\n\n${first.text}`,
+										`\n\n${first.text}` +
+										alsoFinished.map((outcome) => `\n\n── ${outcome.id} [${outcome.kind}] ──\n${outcome.text}`).join(""),
 									multiResultMaxBytes,
 								),
 							},
 						],
-						isError: !first.ok,
+						isError: !reported.every((outcome) => outcome.ok),
 						usage,
 						details: {
 							first: { id: first.id, kind: first.kind, ok: first.ok },
+							...(alsoFinished.length
+								? { alsoFinished: alsoFinished.map((outcome) => ({ id: outcome.id, kind: outcome.kind, ok: outcome.ok })) }
+								: {}),
 							remaining: others,
-							completions: timedWaitCompletions([first]),
+							completions: timedWaitCompletions(reported),
 						},
 					};
 				} finally {
