@@ -18,12 +18,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Maximum bytes of recent PTY output retained for replay to a freshly
 /// attached client, so attaching shows the current screen/context. Older
 /// output is still on disk in the session log.
 const BACKLOG_CAP: usize = 1 << 20; // 1 MiB
+
+/// Maximum bytes queued for one client that is not keeping up. Past this the
+/// client lags: its queue is dropped and it must catch up from the log (or
+/// be disconnected), so a stalled client never grows the worker's memory.
+pub const CLIENT_QUEUE_CAP: usize = 4 << 20; // 4 MiB
 
 /// Fans PTY output out to attached clients and keeps a bounded backlog so a
 /// newly attached client can be caught up. The backlog and client list share
@@ -32,18 +36,58 @@ const BACKLOG_CAP: usize = 1 << 20; // 1 MiB
 #[derive(Default)]
 pub struct OutputHub {
     inner: Mutex<HubInner>,
+    /// Signalled when the state of output capture changes (a log write
+    /// failed, or capture stopped for good), so the worker can record it.
+    capture_changed: tokio::sync::Notify,
 }
 
+/// One output chunk and its absolute offset in the raw log. The bytes are
+/// shared by every client queue that holds the chunk.
 #[derive(Clone, Debug)]
 pub struct OutputChunk {
     pub offset: u64,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
+}
+
+impl OutputChunk {
+    /// The offset just past this chunk.
+    pub fn end(&self) -> u64 {
+        self.offset + self.data.len() as u64
+    }
 }
 
 pub struct ResumeSubscription {
-    pub output: UnboundedReceiver<OutputChunk>,
+    pub output: OutputReceiver,
     pub snapshot_end: u64,
     pub backlog: Option<OutputChunk>,
+}
+
+/// The state of output capture to `output.log`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureProblem {
+    /// Writing failed at `offset`. The missing output is still in the
+    /// in-memory backlog and is written as soon as writes succeed again.
+    Failing { offset: u64, error: String },
+    /// Writing failed for longer than the backlog covers: the log ends at
+    /// `offset` and later output is not captured.
+    Stopped { offset: u64, error: String },
+}
+
+impl std::fmt::Display for CaptureProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failing { offset, error } => write!(
+                f,
+                "writing the output log failed at byte {offset} ({error}); \
+                 babysit retries from its in-memory backlog"
+            ),
+            Self::Stopped { offset, error } => write!(
+                f,
+                "output capture stopped at byte {offset} ({error}); \
+                 later output is missing from the output log"
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -51,11 +95,216 @@ struct HubInner {
     backlog: VecDeque<u8>,
     backlog_start: u64,
     next_offset: u64,
+    /// Whether `configure_log` already ran: offsets are fixed from then on,
+    /// so a later call (a restart) must not reopen or re-measure the log.
+    log_configured: bool,
     log: Option<File>,
+    /// Offset up to which the log holds the output. Equal to `next_offset`
+    /// while capture is healthy; behind it after a failed write.
+    log_end: u64,
     timestamps: Option<File>,
-    log_error: Option<String>,
-    clients: Vec<UnboundedSender<Vec<u8>>>,
-    resume_clients: Vec<UnboundedSender<OutputChunk>>,
+    capture_problem: Option<CaptureProblem>,
+    clients: Vec<Arc<ClientQueue>>,
+}
+
+impl HubInner {
+    /// True when the log holds every byte before `end`.
+    fn log_covers(&self, end: u64) -> bool {
+        self.log_configured
+            && self.log_end >= end
+            && !matches!(self.capture_problem, Some(CaptureProblem::Stopped { .. }))
+    }
+
+    /// Write output to the log. `data` (already in the backlog) starts at
+    /// `offset`. After a failed write the log falls behind; each later call
+    /// first writes the missing range from the backlog, so the log stays an
+    /// exact copy of the stream. Returns true if the capture state changed.
+    fn capture(&mut self, offset: u64, data: &[u8], timestamp: u64) -> bool {
+        let Some(log) = self.log.as_mut() else {
+            return false;
+        };
+        let result = if self.log_end == offset {
+            write_tracking(log, data, &mut self.log_end)
+        } else if self.log_end >= self.backlog_start {
+            let skip = (self.log_end - self.backlog_start) as usize;
+            let (front, back) = self.backlog.as_slices();
+            let result = if skip < front.len() {
+                write_tracking(log, &front[skip..], &mut self.log_end)
+            } else {
+                Ok(())
+            };
+            result.and_then(|()| {
+                let skip = skip.saturating_sub(front.len());
+                write_tracking(log, &back[skip..], &mut self.log_end)
+            })
+        } else {
+            // The missing range already left the backlog: give up for good.
+            let error = match self.capture_problem.take() {
+                Some(CaptureProblem::Failing { error, .. }) => error,
+                _ => "the output log fell behind".into(),
+            };
+            self.capture_problem = Some(CaptureProblem::Stopped {
+                offset: self.log_end,
+                error,
+            });
+            self.log = None;
+            self.timestamps = None;
+            return true;
+        };
+        match result {
+            Ok(()) => {
+                let recovered = self.capture_problem.take().is_some();
+                if !recovered && let Some(timestamps) = self.timestamps.as_mut() {
+                    // Format first so an unbuffered file does not write each
+                    // fragment.
+                    let row = format!("[{offset},{},{timestamp}]\n", data.len());
+                    if timestamps.write_all(row.as_bytes()).is_err() {
+                        // Metadata is optional: never interrupt raw capture
+                        // or delivery.
+                        self.timestamps = None;
+                    }
+                }
+                recovered
+            }
+            Err(error) => {
+                // Timestamps are optional metadata; rows for the missing
+                // range would be wrong, so stop recording them.
+                self.timestamps = None;
+                let first = self.capture_problem.is_none();
+                self.capture_problem = Some(CaptureProblem::Failing {
+                    offset: self.log_end,
+                    error: error.to_string(),
+                });
+                first
+            }
+        }
+    }
+}
+
+/// Write all of `data`, advancing `end` by every byte the file accepted, so a
+/// partial write before an error is accounted for.
+fn write_tracking(file: &mut File, mut data: &[u8], end: &mut u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                *end += n as u64;
+                data = &data[n..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// One client's queue of output chunks, bounded by [`CLIENT_QUEUE_CAP`].
+#[derive(Default)]
+struct ClientQueue {
+    state: Mutex<QueueState>,
+    ready: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct QueueState {
+    chunks: VecDeque<OutputChunk>,
+    bytes: usize,
+    lagged: bool,
+    closed: bool,
+}
+
+impl ClientQueue {
+    /// Queue a chunk. False when the client is gone or has just lagged: the
+    /// hub then stops feeding it.
+    fn push(&self, chunk: &OutputChunk) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.closed {
+            return false;
+        }
+        let keep = if state.bytes + chunk.data.len() > CLIENT_QUEUE_CAP {
+            state.lagged = true;
+            state.chunks = VecDeque::new();
+            state.bytes = 0;
+            false
+        } else {
+            state.bytes += chunk.data.len();
+            state.chunks.push_back(chunk.clone());
+            true
+        };
+        drop(state);
+        self.ready.notify_one();
+        keep
+    }
+}
+
+/// What a client's output receiver yields.
+#[derive(Debug)]
+pub enum Received {
+    Chunk(OutputChunk),
+    /// The client fell more than [`CLIENT_QUEUE_CAP`] bytes behind. Its queue
+    /// was dropped and the hub no longer feeds it; output from the end of the
+    /// last chunk it received on is only in the log.
+    Lagged,
+}
+
+/// The receiving end of a client's bounded output queue.
+pub struct OutputReceiver {
+    queue: Arc<ClientQueue>,
+}
+
+impl OutputReceiver {
+    /// The next queued item, if any. A lagged receiver keeps returning
+    /// `Lagged`.
+    pub fn try_recv(&mut self) -> Option<Received> {
+        let mut state = self.queue.state.lock().ok()?;
+        if state.lagged {
+            return Some(Received::Lagged);
+        }
+        let chunk = state.chunks.pop_front()?;
+        state.bytes -= chunk.data.len();
+        Some(Received::Chunk(chunk))
+    }
+
+    /// Wait for the next item. Cancel-safe: nothing is consumed unless it is
+    /// returned.
+    pub async fn recv(&mut self) -> Received {
+        loop {
+            let queue = self.queue.clone();
+            let ready = queue.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(item) = self.try_recv() {
+                return item;
+            }
+            ready.await;
+        }
+    }
+
+    /// Resolves once this receiver has lagged, for a consumer that is busy
+    /// with something else (a blocked write) and must still notice.
+    pub async fn lagged(&self) {
+        loop {
+            let ready = self.queue.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if self.queue.state.lock().map_or(true, |state| state.lagged) {
+                return;
+            }
+            ready.await;
+        }
+    }
+}
+
+impl Drop for OutputReceiver {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.queue.state.lock() {
+            state.closed = true;
+            state.chunks = VecDeque::new();
+            state.bytes = 0;
+        }
+    }
 }
 
 impl OutputHub {
@@ -65,16 +314,18 @@ impl OutputHub {
 
     /// Configure the append-only log once. All output readers write through
     /// the hub so pipe-mode stdout/stderr have one total order and offsets map
-    /// exactly to bytes in the persisted log.
+    /// exactly to bytes in the persisted log. Later calls (restarts) keep the
+    /// existing capture and its offsets.
     pub fn configure_log(&self, path: &Path) -> std::io::Result<()> {
         let mut g = self
             .inner
             .lock()
             .map_err(|_| std::io::Error::other("output hub poisoned"))?;
-        if g.log.is_none() {
+        if !g.log_configured {
             let file = OpenOptions::new().create(true).append(true).open(path)?;
             g.next_offset = file.metadata()?.len();
             g.backlog_start = g.next_offset;
+            g.log_end = g.next_offset;
             // An empty raw log starts a new capture; otherwise preserve the
             // append-only metadata history. Missing coverage is valid.
             g.timestamps = OpenOptions::new()
@@ -85,39 +336,20 @@ impl OutputHub {
                 .open(path.with_extension("timestamps.jsonl"))
                 .ok();
             g.log = Some(file);
-            g.log_error = None;
+            g.log_configured = true;
         }
         Ok(())
     }
 
     /// Append a chunk to the log/backlog and push it to every attached client.
     pub fn broadcast(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         let Ok(mut g) = self.inner.lock() else {
             return;
         };
         let offset = g.next_offset;
-        let timestamp = now_ms();
-        let captured = if let Some(log) = g.log.as_mut() {
-            match log.write_all(data) {
-                Ok(()) => true,
-                Err(error) => {
-                    g.log_error = Some(error.to_string());
-                    g.log = None;
-                    g.timestamps = None;
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        if captured && let Some(timestamps) = g.timestamps.as_mut() {
-            // Format first so an unbuffered file does not write each fragment.
-            let row = format!("[{offset},{},{timestamp}]\n", data.len());
-            if timestamps.write_all(row.as_bytes()).is_err() {
-                // Metadata is optional: never interrupt raw capture or delivery.
-                g.timestamps = None;
-            }
-        }
         g.next_offset = g.next_offset.saturating_add(data.len() as u64);
         g.backlog.extend(data);
         let overflow = g.backlog.len().saturating_sub(BACKLOG_CAP);
@@ -125,60 +357,108 @@ impl OutputHub {
             g.backlog.drain(..overflow);
             g.backlog_start = g.backlog_start.saturating_add(overflow as u64);
         }
-        if !g.clients.is_empty() {
-            let bytes = data.to_vec();
-            g.clients.retain(|tx| tx.send(bytes.clone()).is_ok());
+        if g.capture(offset, data, now_ms()) {
+            self.capture_changed.notify_one();
         }
-        if !g.resume_clients.is_empty() {
+        if !g.clients.is_empty() {
             let chunk = OutputChunk {
                 offset,
-                data: data.to_vec(),
+                data: Arc::from(data),
             };
-            g.resume_clients.retain(|tx| tx.send(chunk.clone()).is_ok());
+            g.clients.retain(|client| client.push(&chunk));
         }
     }
 
-    /// Register a legacy client. It receives bounded backlog then live bytes.
-    pub fn subscribe(&self) -> UnboundedReceiver<Vec<u8>> {
-        let (tx, rx) = unbounded_channel();
-        if let Ok(mut g) = self.inner.lock() {
-            if !g.backlog.is_empty() {
-                let snapshot: Vec<u8> = g.backlog.iter().copied().collect();
-                let _ = tx.send(snapshot);
+    /// Make the log reject writes (a read-only handle), as a full disk would.
+    #[cfg(test)]
+    pub(crate) fn break_log_for_test(&self, path: &Path) {
+        self.inner.lock().unwrap().log = Some(File::open(path).unwrap());
+    }
+
+    /// End capture: one last attempt to write output still missing from the
+    /// log; if that fails too, capture stops there. Returns the remaining
+    /// problem, if any.
+    pub fn finish_capture(&self) -> Option<CaptureProblem> {
+        let mut g = self.inner.lock().ok()?;
+        if matches!(g.capture_problem, Some(CaptureProblem::Failing { .. })) {
+            let end = g.next_offset;
+            g.capture(end, &[], now_ms());
+            if let Some(CaptureProblem::Failing { offset, error }) = g.capture_problem.take() {
+                g.capture_problem = Some(CaptureProblem::Stopped { offset, error });
+                g.log = None;
             }
-            g.clients.push(tx);
         }
-        rx
+        g.capture_problem.clone()
+    }
+
+    /// The current problem with output capture, if any.
+    pub fn capture_problem(&self) -> Option<CaptureProblem> {
+        self.inner.lock().ok()?.capture_problem.clone()
+    }
+
+    /// Wait until the capture state may have changed (see
+    /// [`capture_problem`](Self::capture_problem)).
+    pub async fn capture_changed(&self) {
+        self.capture_changed.notified().await;
+    }
+
+    fn register(g: &mut HubInner, backlog: Option<OutputChunk>) -> OutputReceiver {
+        let queue = Arc::new(ClientQueue::default());
+        if let Some(chunk) = backlog
+            && let Ok(mut state) = queue.state.lock()
+        {
+            state.bytes = chunk.data.len();
+            state.chunks.push_back(chunk);
+        }
+        g.clients.push(queue.clone());
+        OutputReceiver { queue }
+    }
+
+    fn backlog_chunk(g: &HubInner) -> Option<OutputChunk> {
+        (!g.backlog.is_empty()).then(|| OutputChunk {
+            offset: g.backlog_start,
+            data: g.backlog.iter().copied().collect::<Vec<u8>>().into(),
+        })
+    }
+
+    /// Register a client that receives the bounded backlog (queued first),
+    /// then live output.
+    pub fn subscribe(&self) -> OutputReceiver {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let backlog = Self::backlog_chunk(&g);
+        Self::register(&mut g, backlog)
     }
 
     /// Atomically capture the current end and subscribe to subsequent chunks.
     /// A fresh client also receives the bounded backlog with its true offset;
     /// resumed clients replay the older range from output.log before draining
-    /// the queued live receiver.
+    /// the queued live receiver. Resuming before the current end needs a log
+    /// that holds that range.
     pub fn subscribe_resumable(&self, since: Option<u64>) -> Result<ResumeSubscription> {
-        let (tx, rx) = unbounded_channel();
         let mut g = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("output hub poisoned"))?;
-        if let Some(error) = &g.log_error {
-            anyhow::bail!("output log is unavailable for resume: {error}");
-        }
         if since.is_some_and(|offset| offset > g.next_offset) {
             anyhow::bail!("resume offset is beyond output end");
         }
-        let backlog = if since.is_none() && !g.backlog.is_empty() {
-            Some(OutputChunk {
-                offset: g.backlog_start,
-                data: g.backlog.iter().copied().collect(),
-            })
+        let snapshot_end = g.next_offset;
+        if since.is_some_and(|offset| offset < snapshot_end) && !g.log_covers(snapshot_end) {
+            match &g.capture_problem {
+                Some(problem) => {
+                    anyhow::bail!("output log is unavailable for resume: {problem}")
+                }
+                None => anyhow::bail!("output log is unavailable for resume"),
+            }
+        }
+        let backlog = if since.is_none() {
+            Self::backlog_chunk(&g)
         } else {
             None
         };
-        let snapshot_end = g.next_offset;
-        g.resume_clients.push(tx);
+        let output = Self::register(&mut g, None);
         Ok(ResumeSubscription {
-            output: rx,
+            output,
             snapshot_end,
             backlog,
         })
@@ -841,7 +1121,7 @@ mod tests {
         hub.configure_log(&path).unwrap();
         let mut client = hub.subscribe();
         hub.broadcast(b"still captured");
-        assert_eq!(client.recv().await.unwrap(), b"still captured");
+        assert_eq!(&*chunk(client.recv().await).data, b"still captured");
         assert_eq!(std::fs::read(&path).unwrap(), b"still captured");
         assert!(hub.inner.lock().unwrap().timestamps.is_none());
         assert!(hub.subscribe_resumable(Some(0)).is_ok());
@@ -909,17 +1189,161 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
 
         hub.broadcast(b"de");
-        let live = resumed.output.recv().await.unwrap();
+        let live = chunk(resumed.output.recv().await);
         assert_eq!(live.offset, 3);
-        assert_eq!(live.data, b"de");
+        assert_eq!(&*live.data, b"de");
 
         let fresh = hub.subscribe_resumable(None).unwrap();
         let backlog = fresh.backlog.unwrap();
         assert_eq!(backlog.offset, 0);
-        assert_eq!(backlog.data, b"abcde");
+        assert_eq!(&*backlog.data, b"abcde");
         assert!(hub.subscribe_resumable(Some(6)).is_err());
         let _ = std::fs::remove_file(path.with_extension("timestamps.jsonl"));
         let _ = std::fs::remove_file(path);
+    }
+
+    fn chunk(item: Received) -> OutputChunk {
+        match item {
+            Received::Chunk(chunk) => chunk,
+            Received::Lagged => panic!("unexpected lag"),
+        }
+    }
+
+    /// A client that stops reading is cut off at the queue bound instead of
+    /// growing the worker's memory, and learns that it lagged.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_lags_at_the_queue_bound() {
+        let hub = OutputHub::new();
+        let mut slow = hub.subscribe();
+        let mut fast = hub.subscribe();
+        let block = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent <= CLIENT_QUEUE_CAP {
+            hub.broadcast(&block);
+            sent += block.len();
+            // The fast client keeps up.
+            while let Some(item) = fast.try_recv() {
+                chunk(item);
+            }
+        }
+        assert!(matches!(slow.recv().await, Received::Lagged));
+        assert!(matches!(slow.try_recv(), Some(Received::Lagged)));
+        {
+            let g = hub.inner.lock().unwrap();
+            assert_eq!(g.clients.len(), 1, "the lagged client is no longer fed");
+            assert_eq!(g.backlog.len(), BACKLOG_CAP);
+        }
+        assert_eq!(slow.queue.state.lock().unwrap().bytes, 0);
+        hub.broadcast(b"more");
+        assert_eq!(&*chunk(fast.recv().await).data, b"more");
+        // A dropped client is removed on the next broadcast.
+        drop(fast);
+        hub.broadcast(b"x");
+        assert!(hub.inner.lock().unwrap().clients.is_empty());
+    }
+
+    fn break_log(hub: &OutputHub, path: &Path) {
+        hub.break_log_for_test(path);
+    }
+
+    fn repair_log(hub: &OutputHub, path: &Path) {
+        hub.inner.lock().unwrap().log = Some(OpenOptions::new().append(true).open(path).unwrap());
+    }
+
+    /// A failed log write is retried from the backlog, so the log stays an
+    /// exact copy of the output once writes succeed again.
+    #[tokio::test]
+    async fn log_write_failure_is_retried_from_the_backlog() {
+        let dir = test_log_dir();
+        let path = dir.join("output.log");
+        let hub = OutputHub::new();
+        hub.configure_log(&path).unwrap();
+        hub.broadcast(b"one ");
+        break_log(&hub, &path);
+        hub.broadcast(b"two ");
+        assert!(matches!(
+            hub.capture_problem(),
+            Some(CaptureProblem::Failing { offset: 4, .. })
+        ));
+        // The change is announced (once) for the note.
+        tokio::time::timeout(Duration::from_secs(1), hub.capture_changed())
+            .await
+            .unwrap();
+        hub.broadcast(b"three ");
+        // A fresh attach does not need the log; a resume before the end does.
+        assert!(hub.subscribe_resumable(None).is_ok());
+        assert!(hub.subscribe_resumable(Some(14)).is_ok());
+        let error = hub.subscribe_resumable(Some(0)).err().unwrap();
+        assert!(error.to_string().contains("unavailable"), "{error:#}");
+
+        repair_log(&hub, &path);
+        hub.broadcast(b"four");
+        assert_eq!(hub.capture_problem(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one two three four");
+        assert!(hub.subscribe_resumable(Some(0)).is_ok());
+
+        // A restart configures the log again: offsets must not move.
+        hub.configure_log(&path).unwrap();
+        hub.broadcast(b"!");
+        assert_eq!(hub.subscribe_resumable(None).unwrap().snapshot_end, 19);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one two three four!");
+        drop(hub);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// When the missing output has left the backlog, capture stops for good
+    /// and says where the log ends; it never writes a log with a hole.
+    #[test]
+    fn log_capture_stops_when_the_backlog_no_longer_covers_the_gap() {
+        let dir = test_log_dir();
+        let path = dir.join("output.log");
+        let hub = OutputHub::new();
+        hub.configure_log(&path).unwrap();
+        hub.broadcast(b"kept");
+        break_log(&hub, &path);
+        let block = vec![b'x'; 64 * 1024];
+        for _ in 0..(BACKLOG_CAP / block.len() + 1) {
+            hub.broadcast(&block);
+        }
+        repair_log(&hub, &path);
+        hub.broadcast(b"late");
+        match hub.capture_problem() {
+            Some(CaptureProblem::Stopped { offset: 4, error }) => {
+                assert!(!error.is_empty())
+            }
+            other => panic!("unexpected capture state {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        hub.broadcast(b"later");
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        assert!(hub.subscribe_resumable(None).is_ok());
+        drop(hub);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// At the end of the session a log that is still behind gets one more
+    /// attempt; if that fails, the problem is final.
+    #[test]
+    fn finishing_capture_retries_once_then_reports_where_the_log_ends() {
+        let dir = test_log_dir();
+        let path = dir.join("output.log");
+        let hub = OutputHub::new();
+        hub.configure_log(&path).unwrap();
+        break_log(&hub, &path);
+        hub.broadcast(b"lost");
+        assert!(matches!(
+            hub.finish_capture(),
+            Some(CaptureProblem::Stopped { offset: 0, .. })
+        ));
+
+        let hub = OutputHub::new();
+        hub.configure_log(&path).unwrap();
+        break_log(&hub, &path);
+        hub.broadcast(b"saved");
+        repair_log(&hub, &path);
+        assert_eq!(hub.finish_capture(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn pipe_pane(script: &str) -> Pane {
@@ -1009,11 +1433,10 @@ mod tests {
             .unwrap();
         let mut seen = Vec::new();
         while !seen.ends_with(b"\n") {
-            let bytes = tokio::time::timeout(Duration::from_secs(5), output.recv())
+            let item = tokio::time::timeout(Duration::from_secs(5), output.recv())
                 .await
-                .unwrap()
                 .unwrap();
-            seen.extend_from_slice(&bytes);
+            seen.extend_from_slice(&chunk(item).data);
         }
         assert_eq!(seen, b"ab\n");
         kill_pane(&pane);
@@ -1024,7 +1447,7 @@ mod tests {
     #[test]
     fn pipe_output_screenshot_has_no_staircase() {
         let pane = pipe_pane("printf 'a\\nb\\nc\\n'");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let shot = pane.screenshot(ShotFormat::Plain, true);
             if shot["text"] == "a\nb\nc" {
@@ -1036,7 +1459,7 @@ mod tests {
                 "screen: {:?}",
                 shot["text"]
             );
-            thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1047,7 +1470,6 @@ mod tests {
     fn a_group_of_zombies_is_not_a_signalling_error() {
         use nix::sys::signal::Signal;
         use std::os::unix::process::CommandExt;
-        use std::time::Duration;
         let mut child = std::process::Command::new("true")
             .process_group(0)
             .spawn()

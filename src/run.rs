@@ -375,7 +375,7 @@ impl Babysit {
             )
             .await
         };
-        self.finalize(&id, end, &mut action_rx, &exit_tx, &attached)
+        self.finalize(&id, end, &spawner.hub, &mut action_rx, &exit_tx, &attached)
             .await
     }
 
@@ -521,6 +521,7 @@ impl Babysit {
         &self,
         id: &str,
         end: LoopEnd,
+        hub: &OutputHub,
         action_rx: &mut mpsc::UnboundedReceiver<LoopMessage>,
         exit_tx: &watch::Sender<Option<ExitInfo>>,
         attached: &AtomicUsize,
@@ -551,6 +552,10 @@ impl Babysit {
         // A terminal state is a promise that the log is complete: readers that
         // observe it (`wait`, `events`, remote clients) read the log next.
         drain_output(&pane, &mut false).await;
+        // A log that could not be completed says so before the terminal state.
+        if let Some(problem) = hub.finish_capture() {
+            let _ = session::write_note(self, id, &format!("babysit: {problem}")).await;
+        }
         let (state, exit_code) = if failure.is_some() {
             // A supervisor failure, whatever the command's own exit was.
             (State::Killed, Some(1))

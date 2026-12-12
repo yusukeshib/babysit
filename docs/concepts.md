@@ -11,7 +11,9 @@ State lives in `~/.babysit/sessions/<id>/`; group sessions with `run --namespace
 `send`, `key`, `restart`, and `kill` need it alive. `restart` returns once
 the new instance runs; if it cannot start, the session ends as `killed` with
 exit code 1 and the reason as its note. SIGTERM, SIGINT or SIGHUP sent to the
-worker ends the session like `kill`.
+worker ends the session like `kill`. `send` writes the text and its newline
+as one unit and fails if the command has closed its stdin or does not read
+it within 5 seconds (the unwritten rest is then discarded).
 
 A command that cannot be started (not found, not executable) fails `run`,
 also with `-d`; the session records exit code 127 (not found), 126 (not
@@ -25,7 +27,12 @@ application event timestamp). Metadata appends with an existing raw log and
 resets when that log is empty. Metadata failures disable timestamp recording
 without interrupting output. Readers must tolerate missing, partial, or corrupt
 metadata and uncovered bytes, including older logs; raw log commands remain
-unchanged.
+unchanged. If writing `output.log` fails (a full disk), the worker keeps
+the missing output in its 1 MiB in-memory backlog and writes it once writes
+succeed again, so the log stays exact; if more is missed than the backlog
+holds, capture stops at that byte. Either case is recorded as the session's
+note. `screenshot` of a `--no-tty` session renders each `\n` as a new line,
+as a terminal would.
 
 `-s <id>` selects a session; there is no "most recent" fallback. Inside the
 wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
@@ -90,13 +97,17 @@ $ my-client | babysit --host ts://devbox attach -s rpc --from-now | my-client
 
 `--from-now` skips the backlog replay; `--since BYTES` starts at a raw-log
 offset (from `status --json` `output_bytes`), so a client can resume exactly
-where it stopped. Piped stdin is kept across reconnects: input written before
-the connection is ready, while reconnecting, or whose send failed when the
-connection broke is delivered once connected. Input that a dying connection
-had already accepted before the loss was detected (up to about 10 seconds
-over either transport) can be lost, so a protocol that must not lose
-requests needs its own acknowledgement and retry. The child's stderr shares
-the stream with stdout, and closing stdin does not close the child's stdin.
+where it stopped. A client that falls more than 4 MiB behind the session
+catches up from `output.log` without a gap; a `--view-cmd` attach (or a
+client older than protocol 1) is disconnected with an error instead. `detach`
+removes clients even when they stopped reading. Piped stdin is kept across
+reconnects: input written before the connection is ready, while
+reconnecting, or whose send failed when the connection broke is delivered
+once connected. Input that a dying connection had already accepted before the
+loss was detected (up to about 10 seconds over either transport) can be lost,
+so a protocol that must not lose requests needs its own acknowledgement and
+retry. The child's stderr shares the stream with stdout, and closing stdin
+does not close the child's stdin.
 
 `babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit. With `--recent DUR`, the snapshot and later `changed` events leave out sessions outside the window until they become recent again; a session once reported keeps streaming its changes and its `removed` after it ages out (aging out is not a removal).
 

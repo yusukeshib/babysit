@@ -15,7 +15,7 @@
 use crate::attach::{
     self, C_INPUT, C_RESIZE, S_DETACHED, S_ERROR, S_EXIT, S_OUTPUT, S_OUTPUT_OFFSET, S_READY,
 };
-use crate::pane::{ExitInfo, OutputChunk, OutputHub, Pane};
+use crate::pane::{ExitInfo, OutputChunk, OutputHub, OutputReceiver, Pane, Received};
 use crate::paths::Babysit;
 use crate::session;
 use anyhow::{Context, Result, anyhow};
@@ -218,6 +218,7 @@ pub async fn serve(handle: Handle) -> Result<()> {
     };
     secure_socket(&path)?;
     spawn_listener(listener, handle.clone());
+    spawn_capture_watcher(handle.clone());
 
     // Best-effort reverse compatibility: when the legacy path fits, bind it as
     // well so a pre-upgrade client can still control this new worker. A path
@@ -233,6 +234,20 @@ pub async fn serve(handle: Handle) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Record problems with output capture as the session's note, so a log that
+/// is missing output is never silent: `status`, `list` and `events` report it.
+fn spawn_capture_watcher(handle: Handle) {
+    tokio::spawn(async move {
+        loop {
+            handle.hub.capture_changed().await;
+            if let Some(problem) = handle.hub.capture_problem() {
+                let note = format!("babysit: {problem}");
+                let _ = session::write_note(&handle.bs, &handle.session_id, &note).await;
+            }
+        }
+    });
 }
 
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -515,44 +530,130 @@ async fn race_error(
     }
 }
 
+/// After `babysit detach`, how long a frame write already in progress may take
+/// to finish (and then the DETACHED frame) before the client is dropped
+/// without it. A client that stopped reading must not keep itself attached.
+const DETACH_WRITE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// After the session ends, how long a `--view-cmd` formatter gets to format
+/// the remaining output before the client gets EXIT. It stays below the
+/// worker's 2s shutdown wait for attached clients, so the client still gets
+/// the EXIT frame from a live worker.
+const VIEW_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Formatted output chunks a `--view-cmd` client may have in flight. Past
+/// this the formatter blocks on its stdout, so a slow client slows its
+/// formatter instead of growing the worker's memory.
+const VIEW_OUTPUT_QUEUE: usize = 16;
+
+/// Why an attach stream stopped early.
+enum Stop {
+    /// `babysit detach` removed the client (the DETACHED frame is sent when
+    /// the client still reads).
+    Detached,
+    /// The client is gone.
+    Failed,
+}
+
+/// The write half of an attach connection. Every frame write also watches
+/// for `babysit detach`, so a client whose socket stopped draining (a
+/// suspended terminal, a stalled network bridge) can still be removed.
+struct FrameWriter {
+    wr: tokio::net::unix::OwnedWriteHalf,
+    detach_rx: watch::Receiver<u64>,
+}
+
+impl FrameWriter {
+    /// Write one frame whose payload is `prefix` followed by `data`.
+    async fn frame(&mut self, tag: u8, prefix: &[u8], data: &[u8]) -> Result<(), Stop> {
+        let len = u32::try_from(prefix.len() + data.len()).map_err(|_| Stop::Failed)?;
+        let mut header = Vec::with_capacity(5 + prefix.len());
+        header.push(tag);
+        header.extend_from_slice(&len.to_be_bytes());
+        header.extend_from_slice(prefix);
+        let Self { wr, detach_rx } = self;
+        let finished = {
+            let write = async {
+                wr.write_all(&header).await?;
+                if !data.is_empty() {
+                    wr.write_all(data).await?;
+                }
+                wr.flush().await
+            };
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                result = &mut write => return result.map_err(|_| Stop::Failed),
+                _ = detach_requested(detach_rx) => {}
+            }
+            // Finish the frame in progress, so the client can still read the
+            // DETACHED frame after it if it is merely slow.
+            matches!(
+                tokio::time::timeout(DETACH_WRITE_GRACE, &mut write).await,
+                Ok(Ok(()))
+            )
+        };
+        if finished {
+            let _ =
+                tokio::time::timeout(DETACH_WRITE_GRACE, attach::write_frame(wr, S_DETACHED, &[]))
+                    .await;
+        }
+        Err(Stop::Detached)
+    }
+
+    /// Tell the client it was detached, without waiting long for a client
+    /// that does not read.
+    async fn detached(&mut self) {
+        let _ = tokio::time::timeout(
+            DETACH_WRITE_GRACE,
+            attach::write_frame(&mut self.wr, S_DETACHED, &[]),
+        )
+        .await;
+    }
+
+    async fn exit(&mut self, info: Option<ExitInfo>) {
+        let _ = self.frame(S_EXIT, &[], &attach::exit_payload(info)).await;
+    }
+
+    async fn error(&mut self, message: &str) {
+        let _ = self.frame(S_ERROR, &[], message.as_bytes()).await;
+    }
+}
+
+/// Resolves when `babysit detach` asks attached clients to leave. Never
+/// resolves once the sender is gone (the worker is shutting down).
+async fn detach_requested(detach_rx: &mut watch::Receiver<u64>) {
+    if detach_rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn lagged_message() -> String {
+    format!(
+        "attach output overflowed: the client fell more than {} MiB behind the session",
+        crate::pane::CLIENT_QUEUE_CAP >> 20
+    )
+}
+
 /// Serve an attached client: stream PTY output (plus the catch-up backlog)
 /// out as frames, and apply the input/resize frames it sends back. Ends when
 /// the client disconnects, the session exits, or a forced detach fires.
-enum AttachOutput {
-    Legacy(Vec<u8>),
-    Offset(OutputChunk),
-}
-
-enum AttachOutputReceiver {
-    Legacy(mpsc::UnboundedReceiver<Vec<u8>>),
-    Offset(mpsc::UnboundedReceiver<OutputChunk>),
-}
-
-impl AttachOutputReceiver {
-    async fn recv(&mut self) -> Option<AttachOutput> {
-        match self {
-            Self::Legacy(rx) => rx.recv().await.map(AttachOutput::Legacy),
-            Self::Offset(rx) => rx.recv().await.map(AttachOutput::Offset),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Legacy(rx) => rx.is_empty(),
-            Self::Offset(rx) => rx.is_empty(),
-        }
-    }
-}
-
 async fn handle_attach(
     rd: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut wr: tokio::net::unix::OwnedWriteHalf,
+    wr: tokio::net::unix::OwnedWriteHalf,
     handle: Handle,
     cols: u16,
     rows: u16,
     since: Option<u64>,
     protocol: u8,
 ) -> Result<()> {
+    // Watch for `babysit detach` before anything else: a detach that arrives
+    // while this client is still being set up (or replaying a long range)
+    // must remove it too.
+    let mut out = FrameWriter {
+        wr,
+        detach_rx: handle.detach_tx.subscribe(),
+    };
     // Track this client so worker shutdown can wait for it to drain.
     handle.attached.fetch_add(1, Ordering::SeqCst);
     let _attached_guard = AttachedGuard(handle.attached.clone());
@@ -562,103 +663,55 @@ async fn handle_attach(
         resize_pane(&handle, cols, rows).await;
     }
 
+    // Mark the current value seen, so `changed()` reports only an exit that
+    // happens after this point.
+    let mut exit_rx = handle.exit_rx.clone();
+    let exited = exit_rx.borrow_and_update().is_some();
+
     // When a view command is configured, pipe this client's byte stream
     // (backlog + live) through it before rendering; the recorded log and vt100
-    // screenshot stay raw. The formatter is killed when `view_child` drops at
-    // the end of this fn, so it never outlives the client.
-    //
-    // Note: under `--view-cmd` the *formatted* live view has no tail-delivery
-    // guarantee — on session exit the formatter may still be flushing, so its
-    // final bytes can be truncated. The raw recorded log is always complete,
-    // so this only affects the transformed on-screen view, not the record.
-    // Compute this before spawning the formatter: when the session has already
-    // exited, the hub delivers its whole backlog as a single pre-queued
-    // snapshot and will never broadcast again, so the formatter's feed task
-    // must close stdin after that finite backlog (see `spawn_view_filter`).
-    let mut exit_rx = handle.exit_rx.clone();
-    let already_exited = exit_rx.borrow().is_some();
-
-    // View filters transform raw bytes, so they use the legacy non-resumable
-    // stream. Raw protocol-v1 clients receive exact offsets and can reconnect
-    // without duplicating output. Keep the hub receiver directly in this task:
-    // an intermediate forwarding task could race EXIT and drop final chunks.
-    let mut pending = std::collections::VecDeque::<AttachOutput>::new();
-    let mut ready_sent = false;
-    let mut view_child = None;
-    let has_view_cmd = handle
+    // screenshot stay raw. The formatter is killed when the `ViewChild` drops
+    // at the end of this fn, so it never outlives the client.
+    let mut notice = None;
+    let mut view = None;
+    if let Some(cmd) = handle
         .view_cmd
         .as_deref()
-        .is_some_and(|cmd| !cmd.trim().is_empty());
-    let mut output = if has_view_cmd {
-        let cmd = handle.view_cmd.as_deref().unwrap();
-        let (legacy, child) =
-            match spawn_view_filter(|| handle.hub.subscribe(), cmd, already_exited) {
-                Ok((rx, guard)) => (rx, Some(guard)),
-                Err(_) => (handle.hub.subscribe(), None),
-            };
-        view_child = child;
-        AttachOutputReceiver::Legacy(legacy)
-    } else if protocol >= 1 {
-        let subscription = match handle.hub.subscribe_resumable(since) {
-            Ok(subscription) => subscription,
+        .filter(|cmd| !cmd.trim().is_empty())
+    {
+        match spawn_view_filter(&handle.hub, cmd, handle.exit_rx.clone()) {
+            Ok(child) => view = Some(child),
             Err(error) => {
-                attach::write_frame(&mut wr, S_READY, &[]).await?;
-                attach::write_frame(&mut wr, S_ERROR, error.to_string().as_bytes()).await?;
-                return Ok(());
+                notice = Some(format!(
+                    "\r\nbabysit: the view command failed to start ({error:#}); showing raw output\r\n"
+                ))
             }
-        };
-        if let Some(offset) = since {
-            if offset < subscription.snapshot_end {
-                attach::write_frame(&mut wr, S_READY, &[]).await?;
-                ready_sent = true;
-                if let Err(error) = write_log_range_frames(
-                    &mut wr,
-                    &handle.bs.output_log_path(&handle.session_id),
-                    offset,
-                    subscription.snapshot_end,
-                )
-                .await
-                {
-                    attach::write_frame(&mut wr, S_ERROR, error.to_string().as_bytes()).await?;
+        }
+    }
+
+    // Raw protocol-v1 clients receive exact offsets: they can reconnect, and
+    // a client that falls behind catches up from the log, without a gap or a
+    // duplicate. View filters transform bytes, so they (and protocol-0
+    // clients) use the plain stream.
+    let resumable = protocol >= 1 && view.is_none() && notice.is_none();
+    let mut raw = None;
+    if view.is_none() {
+        raw = Some(if resumable {
+            match handle.hub.subscribe_resumable(since) {
+                Ok(subscription) => RawStream::resumable(subscription, since),
+                Err(error) => {
+                    let _ = out.frame(S_READY, &[], &[]).await;
+                    out.error(&error.to_string()).await;
                     return Ok(());
                 }
             }
-        } else if let Some(backlog) = subscription.backlog {
-            pending.push_back(AttachOutput::Offset(backlog));
-        }
-        AttachOutputReceiver::Offset(subscription.output)
-    } else {
-        AttachOutputReceiver::Legacy(handle.hub.subscribe())
-    };
-    // The already-exited EXIT fast-path only holds for a raw stream, not a
-    // formatter which may still buffer output after its input closes.
-    let has_view = view_child.is_some();
-    let mut detach_rx = handle.detach_tx.subscribe();
-    if protocol >= 1 && !ready_sent {
-        attach::write_frame(&mut wr, S_READY, &[]).await?;
+        } else {
+            RawStream::plain(handle.hub.subscribe())
+        });
     }
-
-    // Grace period bounding the already-exited + `--view-cmd` drain. A
-    // cooperative formatter exits on stdin EOF, closing stdout so
-    // `output.recv()` returns `None` and we EXIT cleanly. A pathological
-    // formatter that ignores EOF (or stalls) would otherwise never close the
-    // channel, and since the session already exited `exit_rx.changed()` can
-    // never fire — the client would hang forever. This idle timer resets on
-    // every forwarded chunk, so a slow-but-streaming formatter is never cut
-    // off; it only fires after the formatter goes silent, at which point we
-    // deliver EXIT and detach.
-    //
-    // Tradeoff: the grace period is also the budget for a *buffer-until-EOF*
-    // formatter to emit its first byte after we close its stdin. Such a
-    // formatter reads the whole (finite) backlog, then does its work, and only
-    // then flushes — so if that post-EOF processing exceeds the grace period
-    // before any output appears, the idle guard fires and we EXIT early,
-    // truncating (or entirely skipping) the transformed backlog. The raw
-    // recorded log is always complete, so this only ever affects the on-screen
-    // formatted view of an already-exited session. We keep the window generous
-    // enough to accommodate a slow full-backlog transform while still bounding
-    // a genuinely hung formatter.
-    const VIEW_DRAIN_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+    if protocol >= 1 && out.frame(S_READY, &[], &[]).await.is_err() {
+        return Ok(());
+    }
 
     // Reader half: client → PTY (input/resize). Runs as its own task so a
     // read mid-frame is never cancelled by the writer's select.
@@ -687,107 +740,281 @@ async fn handle_attach(
         })
     };
 
-    loop {
-        // Arm the idle-drain timeout only for the already-exited view-cmd path;
-        // otherwise wait forever so the timer never fires.
-        let idle_guard = async {
-            if already_exited && has_view {
-                tokio::time::sleep(VIEW_DRAIN_IDLE_GRACE).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            biased;
-            // Drain queued output (backlog + live) before honoring exit, so
-            // the client never loses the tail.
-            data = async {
-                match pending.pop_front() {
-                    Some(data) => Some(data),
-                    None => output.recv().await,
-                }
-            } => match data {
-                Some(AttachOutput::Legacy(bytes)) => {
-                    if attach::write_frame(&mut wr, S_OUTPUT, &bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Some(AttachOutput::Offset(chunk)) => {
-                    let mut payload = Vec::with_capacity(8 + chunk.data.len());
-                    payload.extend_from_slice(&chunk.offset.to_be_bytes());
-                    payload.extend_from_slice(&chunk.data);
-                    if attach::write_frame(&mut wr, S_OUTPUT_OFFSET, &payload).await.is_err() {
-                        break;
-                    }
-                }
-                None => {
-                    // Output stream closed. Re-check the live session state so
-                    // we always send a well-formed terminal frame instead of
-                    // just dropping the socket (which the client would misread
-                    // as an unexpected worker death, `Ok(None) | Err(_)`).
-                    let info = *exit_rx.borrow();
-                    if info.is_some() {
-                        // The session has exited: either the already-exited
-                        // view-cmd drain completed (formatter saw EOF after the
-                        // finite backlog and dropped its sender) or the session
-                        // exited concurrently. Deliver EXIT so the formatted
-                        // backlog's final frame is the recorded exit.
-                        let _ = attach::write_frame(&mut wr, S_EXIT, &attach::exit_payload(info))
-                            .await;
-                    } else {
-                        // The session is still running but the output channel
-                        // closed — e.g. a `--view-cmd` formatter exited/crashed
-                        // early. This is not worker death, so detach cleanly:
-                        // the client restores the terminal and the session
-                        // keeps running.
-                        let _ = attach::write_frame(&mut wr, S_DETACHED, &[]).await;
-                    }
-                    break;
-                }
-            },
-            _ = exit_rx.changed() => {
-                let info = *exit_rx.borrow();
-                if info.is_some() {
-                    let _ = attach::write_frame(&mut wr, S_EXIT, &attach::exit_payload(info)).await;
-                    break;
-                }
-            },
-            _ = detach_rx.changed() => {
-                let _ = attach::write_frame(&mut wr, S_DETACHED, &[]).await;
-                break;
-            },
-            _ = gone.notified() => break,
-            _ = idle_guard => {
-                // Already-exited view-cmd formatter went idle without closing
-                // stdout — assume the finite backlog is fully formatted (or the
-                // formatter is stuck) and deliver EXIT instead of hanging.
-                let info = *exit_rx.borrow();
-                let _ = attach::write_frame(&mut wr, S_EXIT, &attach::exit_payload(info)).await;
-                break;
-            }
+    if let Some(notice) = notice
+        && out.frame(S_OUTPUT, &[], notice.as_bytes()).await.is_err()
+    {
+        reader.abort();
+        return Ok(());
+    }
+    match (view, raw) {
+        (Some(view), _) => stream_view(&mut out, view, exit_rx, exited, &gone).await,
+        (None, Some(raw)) => {
+            stream_raw(&mut out, &handle, raw, exit_rx, exited, &gone).await;
         }
-        // Raw already-exited fast-path: the hub delivers its whole backlog as
-        // one pre-queued chunk, so once the channel is drained we can EXIT
-        // immediately. The view-cmd path must NOT use this heuristic — the
-        // formatter's output can be momentarily empty while more formatted
-        // bytes are still in flight (or buffered pending EOF), which would
-        // prematurely EXIT and truncate the formatted backlog. That path
-        // instead relies on the channel-close signal handled above.
-        if already_exited && !has_view && pending.is_empty() && output.is_empty() {
-            let info = *exit_rx.borrow();
-            let _ = attach::write_frame(&mut wr, S_EXIT, &attach::exit_payload(info)).await;
-            break;
-        }
+        (None, None) => {}
     }
 
     reader.abort();
     Ok(())
 }
 
+/// The output source of a raw (not view-filtered) attach.
+struct RawStream {
+    output: OutputReceiver,
+    /// A chunk to send before the queue: the fresh client's backlog.
+    pending: Option<OutputChunk>,
+    /// Offset frames (protocol v1) rather than plain output frames.
+    resumable: bool,
+    /// The offset of the next byte this client gets (protocol v1).
+    next: u64,
+    /// While catching up from the log: the end of the range to replay.
+    replay_end: Option<u64>,
+}
+
+impl RawStream {
+    fn resumable(subscription: crate::pane::ResumeSubscription, since: Option<u64>) -> Self {
+        let next = since
+            .or(subscription.backlog.as_ref().map(|chunk| chunk.offset))
+            .unwrap_or(subscription.snapshot_end);
+        Self {
+            output: subscription.output,
+            pending: subscription.backlog,
+            resumable: true,
+            next,
+            // Only a resume reads the log; a fresh client starts with the
+            // backlog.
+            replay_end: since
+                .is_some_and(|since| since < subscription.snapshot_end)
+                .then_some(subscription.snapshot_end),
+        }
+    }
+
+    fn plain(output: OutputReceiver) -> Self {
+        Self {
+            output,
+            pending: None,
+            resumable: false,
+            next: 0,
+            replay_end: None,
+        }
+    }
+}
+
+/// Stream raw output: the backlog or the replayed log range, then live
+/// chunks, then EXIT once the session has ended and everything queued before
+/// the exit was sent. A protocol-v1 client that falls behind switches to
+/// replaying the log from its next offset and then rejoins the live stream;
+/// any other client is disconnected with an error frame.
+async fn stream_raw(
+    out: &mut FrameWriter,
+    handle: &Handle,
+    mut raw: RawStream,
+    mut exit_rx: watch::Receiver<Option<ExitInfo>>,
+    mut exited: bool,
+    gone: &Notify,
+) {
+    let log_path = handle.bs.output_log_path(&handle.session_id);
+    let mut log: Option<tokio::fs::File> = None;
+    let mut buffer = Vec::new();
+    loop {
+        if let Some(end) = raw.replay_end {
+            if raw.next < end {
+                let read = read_log_block(&mut log, &log_path, raw.next, end, &mut buffer).await;
+                let read = match read {
+                    Ok(read) => read,
+                    Err(error) => {
+                        out.error(&format!("{error:#}")).await;
+                        return;
+                    }
+                };
+                let offset = raw.next.to_be_bytes();
+                if out
+                    .frame(S_OUTPUT_OFFSET, &offset, &buffer[..read])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                raw.next += read as u64;
+                continue;
+            }
+            raw.replay_end = None;
+            log = None;
+        }
+
+        let item = if let Some(chunk) = raw.pending.take() {
+            Received::Chunk(chunk)
+        } else if exited {
+            // Everything the session wrote was queued before its exit was
+            // announced: drain the queue, then report the exit.
+            match raw.output.try_recv() {
+                Some(item) => item,
+                None => {
+                    let info = *exit_rx.borrow();
+                    out.exit(info).await;
+                    return;
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                // Drain queued output before honoring exit, so the client
+                // never loses the tail.
+                item = raw.output.recv() => item,
+                _ = exit_rx.changed() => {
+                    exited = true;
+                    continue;
+                }
+                _ = detach_requested(&mut out.detach_rx) => {
+                    out.detached().await;
+                    return;
+                }
+                _ = gone.notified() => return,
+            }
+        };
+
+        match item {
+            Received::Chunk(chunk) => {
+                let written = if raw.resumable {
+                    out.frame(S_OUTPUT_OFFSET, &chunk.offset.to_be_bytes(), &chunk.data)
+                        .await
+                } else {
+                    out.frame(S_OUTPUT, &[], &chunk.data).await
+                };
+                if written.is_err() {
+                    return;
+                }
+                raw.next = chunk.end();
+            }
+            Received::Lagged if raw.resumable => {
+                // Catch up from the log: subscribe again (registering for
+                // live output atomically with the current end), replay the
+                // missed range, then continue with the new queue.
+                match handle.hub.subscribe_resumable(Some(raw.next)) {
+                    Ok(subscription) => {
+                        raw.output = subscription.output;
+                        raw.replay_end = Some(subscription.snapshot_end);
+                    }
+                    Err(error) => {
+                        out.error(&format!("{error:#}")).await;
+                        return;
+                    }
+                }
+            }
+            Received::Lagged => {
+                out.error(&lagged_message()).await;
+                return;
+            }
+        }
+    }
+}
+
+/// Read the next block of the range `[offset, end)` of the output log into
+/// `buffer` (bounded, so a long replay is sent as many small frames).
+async fn read_log_block(
+    file: &mut Option<tokio::fs::File>,
+    path: &Path,
+    offset: u64,
+    end: u64,
+    buffer: &mut Vec<u8>,
+) -> Result<usize> {
+    use std::io::SeekFrom;
+    const BLOCK: usize = 64 * 1024;
+    if file.is_none() {
+        let mut opened = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("opening {}", path.display()))?;
+        opened.seek(SeekFrom::Start(offset)).await?;
+        *file = Some(opened);
+    }
+    let file = file.as_mut().expect("opened above");
+    buffer.resize(BLOCK, 0);
+    let wanted = usize::try_from((end - offset).min(BLOCK as u64)).unwrap_or(BLOCK);
+    let read = file.read(&mut buffer[..wanted]).await?;
+    if read == 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            format!("output log ended before offset {end}"),
+        )
+        .into());
+    }
+    Ok(read)
+}
+
+/// Stream a `--view-cmd` formatter's output. When the session ends, the
+/// formatter gets the rest of the output and EOF, and has
+/// [`VIEW_DRAIN_GRACE`] to finish before the client gets EXIT. A formatter
+/// that exits while the session runs detaches the client cleanly.
+async fn stream_view(
+    out: &mut FrameWriter,
+    mut view: ViewChild,
+    mut exit_rx: watch::Receiver<Option<ExitInfo>>,
+    exited: bool,
+    gone: &Notify,
+) {
+    let mut drain_deadline = exited.then(|| tokio::time::Instant::now() + VIEW_DRAIN_GRACE);
+    loop {
+        tokio::select! {
+            biased;
+            _ = view.lagged.notified() => {
+                out.error(&lagged_message()).await;
+                return;
+            }
+            bytes = view.output.recv() => match bytes {
+                Some(bytes) => {
+                    if out.frame(S_OUTPUT, &[], &bytes).await.is_err() {
+                        return;
+                    }
+                }
+                None => {
+                    // The formatter finished: after the session's end that is
+                    // the end of the formatted output.
+                    let info = *exit_rx.borrow();
+                    if info.is_some() {
+                        out.exit(info).await;
+                    } else {
+                        // The session is still running but the formatter
+                        // exited or crashed early. This is not worker death,
+                        // so detach cleanly: the client restores the
+                        // terminal and the session keeps running.
+                        out.detached().await;
+                    }
+                    return;
+                }
+            },
+            _ = exit_rx.changed(), if drain_deadline.is_none() => {
+                drain_deadline = Some(tokio::time::Instant::now() + VIEW_DRAIN_GRACE);
+            }
+            _ = async {
+                match drain_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // The formatter did not finish in time (it may ignore EOF):
+                // report the exit without the rest of the formatted output.
+                // The raw log is complete regardless.
+                let info = *exit_rx.borrow();
+                out.exit(info).await;
+                return;
+            }
+            _ = detach_requested(&mut out.detach_rx) => {
+                out.detached().await;
+                return;
+            }
+            _ = gone.notified() => return,
+        }
+    }
+}
+
 /// Owns the per-client view-cmd formatter and its two pump tasks. On drop
 /// (client detached/exited) it kills the formatter and aborts the pumps, so a
 /// formatter process/task never outlives the client it was serving.
 struct ViewChild {
+    /// Formatted output for the client. Closes when the formatter exits.
+    output: mpsc::Receiver<Vec<u8>>,
+    /// Signalled when the formatter fell too far behind the session.
+    lagged: Arc<Notify>,
     child: Option<tokio::process::Child>,
     pumps: [tokio::task::JoinHandle<()>; 2],
 }
@@ -822,27 +1049,20 @@ impl Drop for ViewChild {
 }
 
 /// Spawn `sh -c <view_cmd>` and splice it between the hub and an attached
-/// client: hub bytes are written to the formatter's stdin, and its stdout is
-/// forwarded to the client. Returns the display-byte receiver plus a
-/// `ViewChild` guard that tears everything down when dropped.
+/// client: hub bytes (backlog, then live output) are written to the
+/// formatter's stdin, and its stdout is forwarded to the client.
 ///
-/// `subscribe` is only invoked *after* the formatter has spawned and its
-/// stdio pipes are wired, so a spawn failure never registers (and then
-/// orphans) a client sender in the hub.
+/// The hub subscription is made only *after* the formatter has spawned and
+/// its stdio pipes are wired, so a spawn failure never registers a client.
 ///
-/// When `finite_backlog` is set the session has already exited: the hub
-/// delivers its whole backlog as a single pre-queued snapshot and will never
-/// broadcast again (its sender stays parked in the hub, so `recv` would block
-/// forever). In that case the feed task drains only what is already queued and
-/// then closes stdin, so the formatter sees EOF, flushes any buffered output,
-/// and exits — letting the drain task close the client channel to signal that
-/// the formatted backlog has been fully delivered.
+/// Once the session has ended (`exit_rx`), the feed writes what is still
+/// queued and closes stdin, so the formatter sees EOF, flushes any buffered
+/// output and exits, which closes the client's output channel.
 fn spawn_view_filter(
-    subscribe: impl FnOnce() -> mpsc::UnboundedReceiver<Vec<u8>>,
+    hub: &OutputHub,
     view_cmd: &str,
-    finite_backlog: bool,
-) -> Result<(mpsc::UnboundedReceiver<Vec<u8>>, ViewChild)> {
-    use tokio::io::AsyncReadExt;
+    mut exit_rx: watch::Receiver<Option<ExitInfo>>,
+) -> Result<ViewChild> {
     let mut child = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(view_cmd)
@@ -855,41 +1075,70 @@ fn spawn_view_filter(
     let mut stdin = child.stdin.take().context("view-cmd stdin")?;
     let mut stdout = child.stdout.take().context("view-cmd stdout")?;
     // All fallible setup is done; now it is safe to register with the hub.
-    let mut output = subscribe();
-    let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let mut output = hub.subscribe();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(VIEW_OUTPUT_QUEUE);
+    let lagged = Arc::new(Notify::new());
 
     // hub → formatter stdin. `write_all` already pushes each chunk into the
     // pipe, so no per-chunk `flush` is needed; dropping `stdin` at the end of
-    // this task closes the pipe and delivers EOF to the formatter.
-    let feed = tokio::spawn(async move {
-        if finite_backlog {
-            // Already-exited: drain only the pre-queued backlog snapshot
-            // (non-blocking) then fall through to drop stdin, delivering EOF.
-            // `recv().await` would block forever on the parked hub sender.
-            while let Ok(chunk) = output.try_recv() {
-                if stdin.write_all(&chunk).await.is_err() {
-                    break;
+    // this task closes the pipe and delivers EOF to the formatter. A write
+    // error (the formatter exited) ends the feed: the worker ignores SIGPIPE.
+    let feed = {
+        let lagged = lagged.clone();
+        tokio::spawn(async move {
+            let mut exited = exit_rx.borrow_and_update().is_some();
+            loop {
+                let item = if exited {
+                    match output.try_recv() {
+                        Some(item) => item,
+                        None => break,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        item = output.recv() => item,
+                        _ = exit_rx.changed() => {
+                            exited = true;
+                            continue;
+                        }
+                    }
+                };
+                match item {
+                    Received::Chunk(chunk) => {
+                        // A formatter that stops reading must still be
+                        // noticed when it falls too far behind.
+                        tokio::select! {
+                            written = stdin.write_all(&chunk.data) => {
+                                if written.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = output.lagged() => {
+                                lagged.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                    Received::Lagged => {
+                        lagged.notify_one();
+                        break;
+                    }
                 }
             }
-        } else {
-            while let Some(chunk) = output.recv().await {
-                if stdin.write_all(&chunk).await.is_err() {
-                    break;
-                }
-            }
-        }
-        // stdin dropped here → EOF to the formatter.
-    });
+            // stdin dropped here → EOF to the formatter.
+        })
+    };
 
     // formatter stdout → client. Ends when the formatter exits (EOF) or the
-    // client's receiver is dropped.
+    // client's receiver is dropped. The bounded channel makes a slow client
+    // slow down the formatter.
     let drain = tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
             match stdout.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
+                    if tx.send(buf[..n].to_vec()).await.is_err() {
                         break;
                     }
                 }
@@ -897,48 +1146,12 @@ fn spawn_view_filter(
         }
     });
 
-    Ok((
-        rx,
-        ViewChild {
-            child: Some(child),
-            pumps: [feed, drain],
-        },
-    ))
-}
-
-async fn write_log_range_frames<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
-    path: &Path,
-    start: u64,
-    end: u64,
-) -> Result<()> {
-    use std::io::{ErrorKind, SeekFrom};
-    if end < start {
-        return Err(anyhow!("invalid output range {start}..{end}"));
-    }
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("opening {}", path.display()))?;
-    file.seek(SeekFrom::Start(start)).await?;
-    let mut offset = start;
-    let mut buffer = vec![0; 64 * 1024];
-    while offset < end {
-        let wanted = usize::try_from((end - offset).min(buffer.len() as u64)).unwrap();
-        let read = file.read(&mut buffer[..wanted]).await?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                ErrorKind::UnexpectedEof,
-                format!("output log ended before offset {end}"),
-            )
-            .into());
-        }
-        let mut payload = Vec::with_capacity(8 + read);
-        payload.extend_from_slice(&offset.to_be_bytes());
-        payload.extend_from_slice(&buffer[..read]);
-        attach::write_frame(writer, S_OUTPUT_OFFSET, &payload).await?;
-        offset += read as u64;
-    }
-    Ok(())
+    Ok(ViewChild {
+        output: rx,
+        lagged,
+        child: Some(child),
+        pumps: [feed, drain],
+    })
 }
 
 /// Resize the session's terminal and record the size, so a screenshot rendered
@@ -1004,13 +1217,20 @@ pub fn cleanup(bs: &Babysit, session_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup, ensure_private_dir, last_n_lines, secure_socket, spawn_view_filter,
-        write_log_range_frames,
+        Handle, cleanup, ensure_private_dir, handle_attach, handle_conn, last_n_lines,
+        secure_socket,
     };
+    use crate::pane::{CLIENT_QUEUE_CAP, ExitInfo, OutputHub, Pane};
     use crate::{attach, paths::Babysit};
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, BufReader};
     use tokio::net::UnixListener;
+    use tokio::net::UnixStream;
     use tokio::sync::mpsc;
+    use tokio::sync::watch;
 
     #[tokio::test]
     async fn hashed_socket_for_long_root_binds_in_private_directory() {
@@ -1057,82 +1277,379 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn resumed_log_ranges_are_streamed_in_bounded_frames() {
-        let path = std::env::temp_dir().join(format!(
-            "babysit-resume-range-{}-{}.log",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        let expected: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
-        std::fs::write(&path, &expected).unwrap();
-        let (mut reader, mut writer) = tokio::io::duplex(1024);
-        let write_path = path.clone();
-        let sender = tokio::spawn(async move {
-            write_log_range_frames(&mut writer, &write_path, 0, 200_000)
-                .await
-                .unwrap();
-        });
+    /// A worker-side session for attach tests: a real hub and log, a `cat`
+    /// pane, and the channels the main loop would own.
+    struct TestSession {
+        root: std::path::PathBuf,
+        handle: Handle,
+        hub: Arc<OutputHub>,
+        exit_tx: watch::Sender<Option<ExitInfo>>,
+        detach_tx: Arc<watch::Sender<u64>>,
+    }
 
-        let mut actual = Vec::new();
-        let mut expected_offset = 0_u64;
+    impl TestSession {
+        fn new(label: &str, view_cmd: Option<&str>) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "babysit-{label}-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            let bs = Babysit::new(&root);
+            std::fs::create_dir_all(bs.session_dir("s")).unwrap();
+            let hub = OutputHub::new();
+            hub.configure_log(&bs.output_log_path("s")).unwrap();
+            let pane = Arc::new(
+                Pane::spawn(&["cat".into()], 24, 80, &[], None, OutputHub::new(), false).unwrap(),
+            );
+            let (action_tx, _) = mpsc::unbounded_channel();
+            let (exit_tx, exit_rx) = watch::channel(None);
+            let detach_tx = Arc::new(watch::channel(0).0);
+            let handle = Handle::new(
+                bs,
+                "s".into(),
+                pane,
+                action_tx,
+                hub.clone(),
+                exit_rx,
+                detach_tx.clone(),
+                Arc::new(AtomicUsize::new(0)),
+                view_cmd.map(String::from),
+            );
+            Self {
+                root,
+                handle,
+                hub,
+                exit_tx,
+                detach_tx,
+            }
+        }
+
+        /// Start serving an attach; returns the client end and the handler.
+        fn attach(
+            &self,
+            since: Option<u64>,
+            protocol: u8,
+        ) -> (UnixStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+            let (client, server) = UnixStream::pair().unwrap();
+            let (rd, wr) = server.into_split();
+            let task = tokio::spawn(handle_attach(
+                BufReader::new(rd),
+                wr,
+                self.handle.clone(),
+                0,
+                0,
+                since,
+                protocol,
+            ));
+            (client, task)
+        }
+
+        fn detach(&self) {
+            self.detach_tx.send_modify(|generation| *generation += 1);
+        }
+
+        fn exit(&self, code: i32) {
+            self.exit_tx.send_replace(Some(ExitInfo {
+                code: Some(code),
+                signaled: false,
+            }));
+        }
+    }
+
+    impl Drop for TestSession {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Output bytes that encode their own offset, so a gap or a duplicate
+    /// shows up as a mismatch.
+    fn pattern(offset: u64, len: usize) -> Vec<u8> {
+        (offset..offset + len as u64)
+            .map(|index| (index % 251) as u8)
+            .collect()
+    }
+
+    async fn next_frame(client: &mut UnixStream) -> (u8, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(10), attach::read_frame(client))
+            .await
+            .expect("timed out waiting for a frame")
+            .unwrap()
+            .expect("the attach closed")
+    }
+
+    async fn finished(task: tokio::task::JoinHandle<anyhow::Result<()>>) {
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("the attach handler did not end")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Read offset frames until EXIT, checking that they are contiguous from
+    /// `start` and carry the expected bytes. Returns the end offset and the
+    /// exit code.
+    async fn read_resumable_until_exit(client: &mut UnixStream, start: u64) -> (u64, i32) {
+        let mut next = start;
+        loop {
+            match next_frame(client).await {
+                (attach::S_OUTPUT_OFFSET, payload) => {
+                    let offset = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                    assert_eq!(offset, next, "gap or duplicate in the offset stream");
+                    let data = &payload[8..];
+                    assert!(
+                        data == pattern(offset, data.len()),
+                        "wrong bytes at {offset}"
+                    );
+                    next += data.len() as u64;
+                }
+                (attach::S_EXIT, payload) => return (next, attach::parse_exit(&payload)),
+                (tag, payload) => panic!(
+                    "unexpected frame {tag}: {}",
+                    String::from_utf8_lossy(&payload)
+                ),
+            }
+        }
+    }
+
+    /// A protocol-v1 client that stops reading falls behind the bounded
+    /// queue, then catches up from the log and rejoins the live stream: the
+    /// offsets stay exact across the switch (no gap, no duplicate), and EXIT
+    /// comes after all output.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lagging_resumable_client_catches_up_from_the_log_exactly() {
+        let session = TestSession::new("attach-lag", None);
+        session.hub.broadcast(&pattern(0, 1000));
+        let (mut client, task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
+        // Not reading: the handler blocks on the socket and the queue
+        // overflows several times over.
+        let mut offset = 1000;
+        while offset < 1000 + 3 * CLIENT_QUEUE_CAP as u64 {
+            session.hub.broadcast(&pattern(offset, 8192));
+            offset += 8192;
+        }
+        // Keep producing while the client catches up.
+        let hub = session.hub.clone();
+        let producer = std::thread::spawn(move || {
+            for round in 0..1024 {
+                hub.broadcast(&pattern(offset, 4096));
+                offset += 4096;
+                if round % 64 == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            offset
+        });
+        let reader = tokio::spawn(async move {
+            let result = read_resumable_until_exit(&mut client, 0).await;
+            (client, result)
+        });
+        let end = tokio::task::spawn_blocking(move || producer.join().unwrap())
+            .await
+            .unwrap();
+        session.exit(3);
+        let (_client, (received_end, code)) = reader.await.unwrap();
+        assert_eq!(received_end, end);
+        assert_eq!(code, 3);
+        finished(task).await;
+    }
+
+    /// A resume from an offset replays the log range in bounded frames, then
+    /// continues live.
+    #[tokio::test]
+    async fn a_resumed_attach_replays_the_log_range_then_live_output() {
+        let session = TestSession::new("attach-resume", None);
+        session.hub.broadcast(&pattern(0, 200_000));
+        let (mut client, task) = session.attach(Some(10), 1);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
+        session.hub.broadcast(&pattern(200_000, 5));
         let mut frames = 0;
-        while actual.len() < expected.len() {
-            let (tag, payload) = attach::read_frame(&mut reader).await.unwrap().unwrap();
+        let mut next = 10;
+        while next < 200_005 {
+            let (tag, payload) = next_frame(&mut client).await;
             assert_eq!(tag, attach::S_OUTPUT_OFFSET);
             let offset = u64::from_be_bytes(payload[..8].try_into().unwrap());
-            assert_eq!(offset, expected_offset);
-            actual.extend_from_slice(&payload[8..]);
-            expected_offset = actual.len() as u64;
+            assert_eq!(offset, next);
+            assert!(payload[8..] == pattern(offset, payload.len() - 8));
+            next += (payload.len() - 8) as u64;
             frames += 1;
         }
-        sender.await.unwrap();
-        assert_eq!(actual, expected);
-        assert!(
-            frames >= 4,
-            "large ranges should not be one allocation/frame"
-        );
-        let _ = std::fs::remove_file(path);
+        assert!(frames >= 4, "large ranges should not be one frame");
+        session.exit(0);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_EXIT);
+        finished(task).await;
     }
 
+    /// A protocol-0 client cannot resume, so falling behind disconnects it
+    /// with an error frame.
     #[tokio::test]
-    async fn view_filter_pipes_backlog_and_live_through_command() {
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        // Queue a backlog chunk plus a "live" chunk before the filter drains.
-        tx.send(b"abc".to_vec()).unwrap();
-        tx.send(b"def".to_vec()).unwrap();
-        // An uppercasing filter proves bytes actually flow through `sh -c`.
-        let (mut out, guard) = spawn_view_filter(|| rx, "tr a-z A-Z", false).unwrap();
-        // Close the hub side so the formatter sees EOF, flushes, and exits.
-        drop(tx);
-        let mut got = Vec::new();
-        while let Some(chunk) = out.recv().await {
-            got.extend_from_slice(&chunk);
+    async fn a_lagging_legacy_client_is_disconnected_with_an_error() {
+        let session = TestSession::new("attach-legacy-lag", None);
+        let (mut client, task) = session.attach(None, 0);
+        // Protocol 0 has no READY frame: let the handler subscribe.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut offset = 0;
+        while offset < 2 * CLIENT_QUEUE_CAP as u64 {
+            session.hub.broadcast(&pattern(offset, 8192));
+            offset += 8192;
         }
-        assert_eq!(got, b"ABCDEF");
-        drop(guard);
+        loop {
+            match next_frame(&mut client).await {
+                (attach::S_OUTPUT, _) => {}
+                (attach::S_ERROR, message) => {
+                    assert!(String::from_utf8_lossy(&message).contains("overflowed"));
+                    break;
+                }
+                (tag, _) => panic!("unexpected frame {tag}"),
+            }
+        }
+        finished(task).await;
     }
 
+    /// `babysit detach` removes a client whose socket stopped draining, both
+    /// in the live stream and while it replays a long range.
     #[tokio::test]
-    async fn view_filter_finite_backlog_closes_stdin_without_dropping_hub() {
-        // Simulate an already-exited session: the hub pre-queues the whole
-        // backlog as one snapshot and keeps its sender parked (never dropped).
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        tx.send(b"hello".to_vec()).unwrap();
-        // `cat` streams its input, but with stdin never reaching EOF it would
-        // block open forever. It exits (closing stdout, ending the receiver
-        // loop below) only once stdin is closed — proving the feed task closes
-        // stdin after the finite backlog even though the hub sender is still
-        // alive.
-        let (mut out, guard) = spawn_view_filter(|| rx, "cat", true).unwrap();
-        let mut got = Vec::new();
-        while let Some(chunk) = out.recv().await {
-            got.extend_from_slice(&chunk);
+    async fn detach_removes_a_client_whose_writes_are_stalled() {
+        let session = TestSession::new("attach-stalled", None);
+        // A long range to replay.
+        let mut offset = 0;
+        while offset < 4 << 20 {
+            session.hub.broadcast(&pattern(offset, 65536));
+            offset += 65536;
         }
-        assert_eq!(got, b"hello");
-        // The hub sender is deliberately kept alive the whole time.
-        drop(tx);
-        drop(guard);
+        let (_replaying, replay_task) = session.attach(Some(0), 1);
+        let (_live, live_task) = session.attach(None, 1);
+        session.hub.broadcast(&pattern(offset, 65536));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!replay_task.is_finished() && !live_task.is_finished());
+        session.detach();
+        finished(replay_task).await;
+        finished(live_task).await;
+    }
+
+    async fn read_view_until_end(client: &mut UnixStream) -> (Vec<u8>, u8, Vec<u8>) {
+        let mut text = Vec::new();
+        loop {
+            match next_frame(client).await {
+                (attach::S_READY, _) => {}
+                (attach::S_OUTPUT, bytes) => text.extend_from_slice(&bytes),
+                (tag, payload) => return (text, tag, payload),
+            }
+        }
+    }
+
+    /// Attaching with a view command to a session that already exited shows
+    /// the formatted backlog, then EXIT (it used to send EXIT at once).
+    #[tokio::test]
+    async fn a_view_attach_to_an_exited_session_gets_the_formatted_backlog() {
+        let session = TestSession::new("view-exited", Some("tr a-z A-Z"));
+        session.hub.broadcast(b"abc\n");
+        session.exit(4);
+        let (mut client, task) = session.attach(None, 1);
+        let (text, tag, payload) = read_view_until_end(&mut client).await;
+        assert_eq!(text, b"ABC\n");
+        assert_eq!(tag, attach::S_EXIT);
+        assert_eq!(attach::parse_exit(&payload), 4);
+        finished(task).await;
+    }
+
+    /// When the session ends while a view client is attached, the formatter
+    /// gets the rest of the output before EXIT.
+    #[tokio::test]
+    async fn a_view_attach_gets_the_formatted_tail_before_exit() {
+        let session = TestSession::new("view-tail", Some("tr a-z A-Z"));
+        let (mut client, task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
+        session.hub.broadcast(b"abc\n");
+        session.hub.broadcast(b"tail\n");
+        session.exit(0);
+        // `tr` writes to a pipe only at EOF, so this also shows that the
+        // formatter's stdin is closed once the session ends.
+        let (text, tag, _) = read_view_until_end(&mut client).await;
+        assert_eq!(text, b"ABC\nTAIL\n");
+        assert_eq!(tag, attach::S_EXIT);
+        finished(task).await;
+    }
+
+    /// A formatter that exits while the session runs detaches the client
+    /// cleanly (the worker ignores SIGPIPE from the feed).
+    #[tokio::test]
+    async fn a_view_formatter_that_exits_early_detaches_the_client() {
+        let session = TestSession::new("view-early", Some("exit 0"));
+        session.hub.broadcast(&vec![b'x'; 1 << 20]);
+        let (mut client, task) = session.attach(None, 1);
+        let feeder = {
+            let hub = session.hub.clone();
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    hub.broadcast(&[b'y'; 8192]);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let (_, tag, _) = read_view_until_end(&mut client).await;
+        assert_eq!(tag, attach::S_DETACHED);
+        finished(task).await;
+        feeder.await.unwrap();
+    }
+
+    /// A formatter that cannot keep up falls behind the bounded queue: the
+    /// client is disconnected with an error instead of growing the worker.
+    #[tokio::test]
+    async fn a_view_formatter_that_falls_behind_ends_the_attach() {
+        let session = TestSession::new("view-lag", Some("exec sleep 30"));
+        let (mut client, task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
+        let mut offset = 0;
+        while offset < 2 * CLIENT_QUEUE_CAP as u64 {
+            session.hub.broadcast(&pattern(offset, 8192));
+            offset += 8192;
+            tokio::task::yield_now().await;
+        }
+        let (_, tag, message) = read_view_until_end(&mut client).await;
+        assert_eq!(tag, attach::S_ERROR);
+        assert!(String::from_utf8_lossy(&message).contains("overflowed"));
+        finished(task).await;
+    }
+
+    /// After a log write failure a fresh attach still works (it needs only
+    /// the backlog); a resume that needs the missing range gets an error.
+    #[tokio::test]
+    async fn a_fresh_attach_works_after_a_log_write_failure() {
+        let session = TestSession::new("attach-log-error", None);
+        session.hub.broadcast(b"abc");
+        session
+            .hub
+            .break_log_for_test(&session.handle.bs.output_log_path("s"));
+        session.hub.broadcast(b"def");
+        let (mut fresh, fresh_task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut fresh).await.0, attach::S_READY);
+        let (tag, payload) = next_frame(&mut fresh).await;
+        assert_eq!(tag, attach::S_OUTPUT_OFFSET);
+        assert_eq!(&payload[..8], &0u64.to_be_bytes());
+        assert_eq!(&payload[8..], b"abcdef");
+        let (mut resumed, resumed_task) = session.attach(Some(0), 1);
+        assert_eq!(next_frame(&mut resumed).await.0, attach::S_READY);
+        let (tag, message) = next_frame(&mut resumed).await;
+        assert_eq!(tag, attach::S_ERROR);
+        assert!(String::from_utf8_lossy(&message).contains("unavailable"));
+        finished(resumed_task).await;
+        session.exit(0);
+        assert_eq!(next_frame(&mut fresh).await.0, attach::S_EXIT);
+        finished(fresh_task).await;
+    }
+
+    /// A connection that never sends its request line is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_without_a_request_is_dropped() {
+        let session = TestSession::new("request-timeout", None);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_conn(server, session.handle.clone()));
+        let mut buf = [0u8; 1];
+        let read = client.read(&mut buf).await.unwrap();
+        assert_eq!(read, 0);
+        task.await.unwrap().unwrap();
     }
 
     /// Once the main loop has stopped taking requests, kill and restart report
