@@ -51,13 +51,18 @@ async fn write_new(
     tokio::fs::create_dir_all(dir)
         .await
         .with_context(|| format!("creating {}", dir.display()))?;
+    // A fixed-length name: one built from `name` could exceed NAME_MAX even
+    // when `name` itself fits.
     let temp = dir.join(format!(
-        ".{name}.{}.{}.part",
+        ".put.{}.{}.part",
         std::process::id(),
         session::new_id()
     ));
     let result = async {
-        let mut file = tokio::fs::File::create(&temp)
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
             .await
             .with_context(|| format!("creating {}", temp.display()))?;
         tokio::io::copy(input, &mut file)
@@ -104,6 +109,26 @@ mod tests {
         assert_eq!(first("Makefile"), ["Makefile", "Makefile 2", "Makefile 3"]);
         assert_eq!(first(".env"), [".env", ".env 2", ".env 3"]);
         assert_eq!(first("x.tar.gz"), ["x.tar.gz", "x.tar 2.gz", "x.tar 3.gz"]);
+    }
+
+    /// A name near NAME_MAX (255 bytes) is stored: the temp file's name does
+    /// not grow with it.
+    #[tokio::test]
+    async fn stores_a_name_of_maximal_length() {
+        let dir = std::env::temp_dir().join(format!(
+            "babysit-put-long-{}-{}",
+            std::process::id(),
+            session::new_id()
+        ));
+        let name = format!("{}.txt", "n".repeat(250));
+        let path = write_new(&dir, &name, &mut &b"data"[..]).await;
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = path.unwrap();
+        assert_eq!(path, dir.join(&name));
+        assert_eq!(entries, [std::ffi::OsString::from(&name)]);
     }
 
     #[test]
