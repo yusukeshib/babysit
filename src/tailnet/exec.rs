@@ -126,6 +126,13 @@ where
     let _ = stream.shutdown().await;
 }
 
+/// The user's home directory, when it is one.
+fn home_dir() -> Option<std::path::PathBuf> {
+    directories::BaseDirs::new()
+        .map(|base| base.home_dir().to_path_buf())
+        .filter(|home| home.is_dir())
+}
+
 /// Server side: read the header, run `<exe> <args>`, relay until it exits or
 /// the connection is lost (then the process group gets SIGHUP, and SIGKILL
 /// two seconds later, like sshd).
@@ -176,6 +183,12 @@ where
         Some(term) => command.env("TERM", term),
         None => command.env_remove("TERM"),
     };
+    // Start in the home directory, as sshd does. A service manager starts
+    // serve in `/` (launchd always), and a command run without `--cwd`
+    // (`babysit run` starts there) would inherit it.
+    if let Some(home) = home_dir() {
+        command.current_dir(&home).env("PWD", &home);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -472,6 +485,21 @@ mod tests {
             assert_eq!(out, b"in\nxterm-test\n");
             assert_eq!(err, b"oops\n");
         }
+    }
+
+    /// The remote command starts in the home directory, as over SSH, not in
+    /// serve's own working directory (`/` under launchd).
+    #[tokio::test]
+    async fn runs_in_the_home_directory() {
+        let home = home_dir().expect("no home directory");
+        let (code, out, err) = run_with(&header("pwd -P; echo \"$PWD\""), b"").await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let expected = format!(
+            "{}\n{}\n",
+            home.canonicalize().unwrap().display(),
+            home.display()
+        );
+        assert_eq!(String::from_utf8_lossy(&out), expected);
     }
 
     /// Without stdin the remote command reads EOF at once, as with `ssh -n`.
