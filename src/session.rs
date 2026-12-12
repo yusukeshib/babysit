@@ -853,9 +853,16 @@ pub async fn resolve(bs: &Babysit, session: Option<String>) -> Result<String> {
     ))
 }
 
+/// `s` if it names an existing session directory. One `lstat` of that
+/// directory, not a listing of the whole registry: this runs on every
+/// command. A string that is not a valid id never names a session (and must
+/// not be joined to the sessions path).
 async fn resolve_one(bs: &Babysit, s: &str) -> Result<String> {
-    let ids = list_ids(bs).await?;
-    if ids.iter().any(|i| i == s) {
+    if validate_id(s).is_ok()
+        && tokio::fs::symlink_metadata(bs.session_dir(s))
+            .await
+            .is_ok_and(|m| m.is_dir())
+    {
         return Ok(s.to_string());
     }
     Err(anyhow!("no session matching `{s}`"))
@@ -930,6 +937,28 @@ mod tests {
         // Whitespace collapses before the length is measured.
         let spaced = format!("{}{}", " ".repeat(500), "x");
         assert_eq!(normalize_title(&spaced).as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn resolve_accepts_only_existing_session_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-session-resolve-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        tokio::fs::create_dir_all(bs.session_dir("live"))
+            .await
+            .unwrap();
+        tokio::fs::write(bs.sessions_dir().join("file"), b"x")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(bs.session_dir("live"), bs.sessions_dir().join("link")).unwrap();
+        assert_eq!(resolve(&bs, Some("live".into())).await.unwrap(), "live");
+        for bad in ["missing", "file", "link", "..", "../sessions/live", ""] {
+            assert!(resolve(&bs, Some(bad.into())).await.is_err(), "{bad}");
+        }
+        tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 
     #[tokio::test]
