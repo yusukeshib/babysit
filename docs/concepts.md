@@ -40,6 +40,56 @@ wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
 Without `--id`, `run` generates a random id of 12 lowercase letters and
 digits, unique across hosts in practice.
 
+## Idempotent send
+
+`send --key KEY` sends at most once per key, so a client that lost the
+answer (a dropped connection, a remote call that timed out) can repeat the
+same send safely. A key is 1 to 256 bytes of any text, chosen by the client;
+it is not interpreted. The session's worker keeps the outcome of each key in
+memory (the last 1024 keys, the oldest forgotten first; also across
+`restart`, not after the worker exits). A repeat of a key writes nothing and
+reports the first send's outcome as a duplicate. A repeat that arrives while
+the first send is still writing waits for it and reports its outcome.
+
+A key records its outcome once any byte may have been written. A send that
+failed after that (it timed out after writing part of the text) is recorded
+as failed: repeats fail with the same error, marked as a duplicate, and
+write nothing. A failure that wrote nothing (the command had closed its
+stdin, the send timed out while still waiting behind other input, the session
+does not exist or is not running) is not recorded, so the
+same key can be retried. babysit never completes a partial write: what was
+written stays as it is, and what to do about it (for example ending a
+half-written line before sending again with a new key) is up to the client,
+which knows the command's input format.
+
+A worker started by a babysit that predates `--key` keeps running the old
+binary after an upgrade. It rejects a keyed send before writing anything, and
+`send --key` then fails with an error saying that the worker of the session
+is too old for `send --key`; send without `--key` to such a session. A
+babysit CLI that predates `--key` rejects the flag as a usage error (exit 2,
+no JSON), also without writing.
+
+With `--json`, every outcome babysit decides prints exactly one JSON object
+on stdout. Success exits 0; every failure exits 1:
+
+- sent: `{"sent": N, "offset": O, "duplicate": false|true}`;
+- recorded failure, part of the input may have been written:
+  `{"error": "…", "written": "maybe", "duplicate": false|true}` (`false`
+  for the send that failed, `true` for repeats of its key);
+- failure that wrote nothing, not recorded (the same key may be retried):
+  `{"error": "…", "written": "none"}`;
+- worker too old for `--key`, nothing written:
+  `{"error": "…", "written": "none", "unsupported": "key"}`.
+
+No object is printed only when babysit cannot know the outcome: the
+connection to the worker broke after the request was sent, a remote call
+failed in transport (exit 255), or the CLI rejected its arguments, such as an empty or too long key (exit
+2).
+Repeating the send with the same key is then safe. The `error` text is for
+people; decide by the other fields. Without `--json`, errors go to stderr,
+a successful send prints nothing, and a duplicate success prints a note on
+stderr.
+
 ## Parents
 
 A session records the session it was started from as `parent`: `run` takes
@@ -116,7 +166,8 @@ reconnecting, or whose send failed when the connection broke is delivered
 once connected. Input that a dying connection had already accepted before the
 loss was detected (up to about 10 seconds over either transport) can be lost,
 so a protocol that must not lose requests needs its own acknowledgement and
-retry. A local `attach` forwards piped stdin byte for byte (the Ctrl-\
+retry; `send --key` (see [Idempotent send](#idempotent-send)) delivers one
+request without duplicating it when it has to be retried. A local `attach` forwards piped stdin byte for byte (the Ctrl-\
 Ctrl-\ detach hotkey is read only from a terminal) and writes only session
 output to piped stdout (no terminal cleanup sequences). The child's stderr
 shares the stream with stdout, and closing stdin does not close the child's

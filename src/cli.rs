@@ -478,9 +478,19 @@ pub enum Command {
         no_newline: bool,
         /// Emit JSON `{sent, offset}`. `offset` is the raw-log byte position
         /// just before the input was injected — pass it to `expect --since`
-        /// to wait for the response race-free.
+        /// to wait for the response race-free. With `--key`, also
+        /// `duplicate`, and failures print `{error, written}` (`written`
+        /// is `maybe` or `none`; see docs/concepts.md).
         #[arg(long)]
         json: bool,
+        /// Idempotency key (1 to 256 bytes): a repeat of the key writes
+        /// nothing and reports the first send's outcome (success, or a
+        /// failure after part of the text may have been written) as a
+        /// duplicate, so a send whose answer was lost can be retried. A
+        /// failure that wrote nothing is not recorded. The worker keeps the
+        /// last 1024 keys in memory
+        #[arg(long, value_name = "KEY", value_parser = parse_send_key)]
+        key: Option<String>,
     },
     /// Send named keys to the wrapped command (Enter, Tab, Esc, Up, Down,
     /// Left, Right, Home, End, PageUp, PageDown, Delete, Backspace, Space,
@@ -730,6 +740,11 @@ pub enum TailnetAction {
     Login,
 }
 
+fn parse_send_key(raw: &str) -> Result<String, String> {
+    crate::send_keys::validate(raw)?;
+    Ok(raw.to_owned())
+}
+
 fn parse_env(raw: &str) -> Result<(String, String), String> {
     let (name, value) = raw.split_once('=').ok_or("expected NAME=VALUE")?;
     if name.is_empty() || name.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
@@ -796,6 +811,7 @@ mod tests {
                 no_newline,
                 json,
                 sel,
+                key: None,
             } => (text, no_newline, json, sel.session),
             other => panic!("{other:?}"),
         };
@@ -823,6 +839,31 @@ mod tests {
             expect(&["expect", "-s", "x", "--timeout", "5s", "-->"]),
             ("-->".into(), false)
         );
+    }
+
+    #[test]
+    fn send_takes_a_bounded_non_empty_key() {
+        let key = |args: &[&str]| match parse(args).unwrap() {
+            Command::Send { text, key, .. } => (text, key),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            key(&["send", "-s", "x", "--key", "k1", "hello"]),
+            ("hello".into(), Some("k1".into()))
+        );
+        assert_eq!(
+            key(&["send", "-s", "x", "--key=-k", "--", "-y"]),
+            ("-y".into(), Some("-k".into()))
+        );
+        assert_eq!(key(&["send", "-s", "x", "hello"]), ("hello".into(), None));
+        let long = "k".repeat(257);
+        for args in [
+            &["send", "-s", "x", "--key=", "hello"][..],
+            &["send", "-s", "x", "--key", &long, "hello"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
+        parse(&["send", "-s", "x", "--key", &"k".repeat(256), "hello"]).unwrap();
     }
 
     #[test]

@@ -432,7 +432,18 @@ async fn run() -> Result<()> {
             text,
             no_newline,
             json,
+            key: None,
         } => bs.send(sel.session, text, !no_newline, json).await,
+        cli::Command::Send {
+            sel,
+            text,
+            no_newline,
+            json,
+            key: Some(key),
+        } => {
+            bs.send_keyed(sel.session, text, !no_newline, key, json)
+                .await
+        }
         cli::Command::Key { sel, keys, json } => bs.key(sel.session, keys, json).await,
         cli::Command::Expect {
             sel,

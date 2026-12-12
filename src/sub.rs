@@ -403,6 +403,77 @@ impl Babysit {
         Ok(())
     }
 
+    /// `send --key`: send at most once per idempotency key. A repeat of the
+    /// key writes nothing and reports the first send's outcome as a
+    /// duplicate (`"duplicate": true` in the JSON, a note on stderr
+    /// otherwise). With `json`, every outcome babysit decides prints one
+    /// object: `{sent, offset, duplicate}`, `{error, written: "maybe",
+    /// duplicate}` (recorded failure), `{error, written: "none"}` (nothing
+    /// written, not recorded) or `{error, written: "none", unsupported:
+    /// "key"}` (worker too old). Only a connection lost after the request
+    /// was sent prints nothing.
+    pub async fn send_keyed(
+        &self,
+        session: Option<String>,
+        text: String,
+        newline: bool,
+        key: String,
+        json: bool,
+    ) -> Result<()> {
+        let unwritten = |error: anyhow::Error, unsupported: bool| -> Result<()> {
+            if json {
+                let mut object = serde_json::json!({
+                    "error": format!("{error:#}"),
+                    "written": "none",
+                });
+                if unsupported {
+                    object["unsupported"] = "key".into();
+                }
+                println!("{object}");
+            }
+            Err(error)
+        };
+        let id = match session::resolve(self, session).await {
+            Ok(id) => id,
+            Err(error) => return unwritten(error, false),
+        };
+        if let Err(error) = crate::send_keys::validate(&key) {
+            return unwritten(anyhow!(error), false);
+        }
+        let req = Request::SendKeyed {
+            text,
+            newline,
+            key: key.clone(),
+        };
+        // A worker that cannot be reached got nothing; once the request is
+        // sent, a lost answer leaves the outcome unknown (no JSON).
+        let stream = match attach::connect_session(self, &id, Duration::from_secs(1)).await {
+            Ok(connected) => connected.stream(&id),
+            Err(error) => Err(error),
+        };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                let error = dead_worker_error(self, &id, "send", error).await;
+                return unwritten(error, false);
+            }
+        };
+        let response = exchange(stream, &id, &req).await?;
+        let report = keyed_report(&id, &key, response);
+        if json {
+            println!("{}", report.json);
+        }
+        match report.result {
+            Ok(note) => {
+                if !json && let Some(note) = note {
+                    eprintln!("babysit: {note}");
+                }
+                Ok(())
+            }
+            Err(error) => Err(anyhow!(error)),
+        }
+    }
+
     /// Send one or more named keys (e.g. `Down Down Enter`, `C-c`) to the
     /// wrapped command by encoding them to their terminal byte sequences and
     /// writing them raw (no trailing newline).
@@ -1190,6 +1261,84 @@ async fn operate(bs: &Babysit, id: &str, req: &Request, action: &str) -> Result<
     }
 }
 
+/// What `send --key` reports for a worker's answer.
+struct KeyedReport {
+    /// The `--json` object.
+    json: serde_json::Value,
+    /// Success with an optional stderr note (plain output), or the error.
+    result: std::result::Result<Option<String>, String>,
+}
+
+fn keyed_report(id: &str, key: &str, response: Response) -> KeyedReport {
+    let duplicate = response.data.get("duplicate").and_then(|v| v.as_bool());
+    if response.ok {
+        let note = (duplicate == Some(true)).then(|| {
+            let sent = response.data.get("sent").and_then(|v| v.as_u64());
+            format!(
+                "duplicate key `{key}`: its first send already wrote {} bytes; \
+                 nothing was written again",
+                sent.unwrap_or_default()
+            )
+        });
+        return KeyedReport {
+            json: response.data,
+            result: Ok(note),
+        };
+    }
+    let error = response.error.unwrap_or_else(|| "send failed".into());
+    if worker_predates_send_keys(&error) {
+        let error = worker_too_old_for_keys(id);
+        return KeyedReport {
+            json: serde_json::json!({
+                "error": error,
+                "written": "none",
+                "unsupported": "key",
+            }),
+            result: Err(error),
+        };
+    }
+    match duplicate {
+        // The key recorded the failure: part of the input may be written.
+        Some(duplicate) => KeyedReport {
+            json: serde_json::json!({
+                "error": error,
+                "written": "maybe",
+                "duplicate": duplicate,
+            }),
+            result: Err(if duplicate {
+                format!(
+                    "duplicate key `{key}`: its first send failed and nothing was written \
+                     again: {error}"
+                )
+            } else {
+                format!(
+                    "{error} (part of the input may have been written; a retry with key \
+                     `{key}` reports this failure)"
+                )
+            }),
+        },
+        // A failure that wrote nothing.
+        None => KeyedReport {
+            json: serde_json::json!({ "error": error, "written": "none" }),
+            result: Err(error),
+        },
+    }
+}
+
+/// Whether a worker rejected a keyed send as an unknown op: it was started by
+/// a babysit that predates `send --key`, and wrote nothing.
+fn worker_predates_send_keys(error: &str) -> bool {
+    error.starts_with("invalid request:") && error.contains("unknown variant `send_keyed`")
+}
+
+/// The error for a session whose worker predates `send --key`.
+fn worker_too_old_for_keys(id: &str) -> String {
+    format!(
+        "the worker of session {id} is too old for `send --key` (it was started by an \
+         older babysit); nothing was written. Send without --key instead"
+    )
+}
+
 /// Explain why a control op couldn't reach the worker: a finished session, or a
 /// worker that's gone. Falls back to the underlying error if state is
 /// unreadable.
@@ -1281,9 +1430,14 @@ async fn current_screen_text(bs: &Babysit, id: &str) -> String {
 pub(crate) async fn request(bs: &Babysit, id: &str, req: &Request) -> Result<Response> {
     // ~1s: covers fork+exec+tokio+PTY spawn before the worker binds, without
     // hanging on a truly absent worker.
-    let mut stream = attach::connect_session(bs, id, Duration::from_secs(1))
+    let stream = attach::connect_session(bs, id, Duration::from_secs(1))
         .await?
         .stream(id)?;
+    exchange(stream, id, req).await
+}
+
+/// Send one request on a connected control socket and read its response.
+async fn exchange(mut stream: tokio::net::UnixStream, id: &str, req: &Request) -> Result<Response> {
     let mut bytes = serde_json::to_vec(req)?;
     bytes.push(b'\n');
     stream.write_all(&bytes).await?;
@@ -1409,9 +1563,83 @@ fn format_age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 mod tests {
     use super::{
         clip_capture_rows, complete_lines_end, grep_filter, keep_window, key_to_bytes,
-        last_visible_line, truncate_cols,
+        keyed_report, last_visible_line, truncate_cols, worker_predates_send_keys,
     };
+    use crate::control::{Request, Response};
+
+    /// Every answer a worker gives a keyed send maps to one JSON object.
+    #[test]
+    fn keyed_reports_follow_the_json_contract() {
+        let report = |response: Response| keyed_report("s1", "k", response);
+        let ok = report(Response::ok(
+            serde_json::json!({ "sent": 3, "offset": 7, "duplicate": true }),
+        ));
+        assert_eq!(
+            ok.json,
+            serde_json::json!({ "sent": 3, "offset": 7, "duplicate": true })
+        );
+        assert!(ok.result.unwrap().unwrap().contains("duplicate key `k`"));
+
+        let recorded = report(Response {
+            ok: false,
+            error: Some("timed out".into()),
+            data: serde_json::json!({ "duplicate": false }),
+        });
+        assert_eq!(
+            recorded.json,
+            serde_json::json!({ "error": "timed out", "written": "maybe", "duplicate": false })
+        );
+        assert!(recorded.result.is_err());
+
+        let unwritten = report(Response::err("writing to the command's input: Broken pipe"));
+        assert_eq!(
+            unwritten.json,
+            serde_json::json!({
+                "error": "writing to the command's input: Broken pipe",
+                "written": "none",
+            })
+        );
+
+        // What a worker that predates `send_keyed` answers.
+        let old = report(Response::err(
+            "invalid request: unknown variant `send_keyed`, expected one of `status`, `send` \
+             at line 1 column 17",
+        ));
+        assert_eq!(old.json["written"], "none");
+        assert_eq!(old.json["unsupported"], "key");
+        assert!(old.json["error"].as_str().unwrap().contains("too old"));
+        assert!(old.result.is_err());
+    }
     use regex::Regex;
+
+    /// A worker that predates `send --key` parses requests with an enum that
+    /// lacks `send_keyed`; its "invalid request" error is recognized.
+    #[test]
+    fn a_worker_without_send_keyed_is_recognized() {
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OldRequest {
+            Status,
+            Send { text: String, newline: bool },
+        }
+        let line = serde_json::to_string(&Request::SendKeyed {
+            text: "hi".into(),
+            newline: true,
+            key: "k".into(),
+        })
+        .unwrap();
+        let error = serde_json::from_str::<OldRequest>(&line).unwrap_err();
+        // The old worker's control loop wraps it like this.
+        assert!(
+            worker_predates_send_keys(&format!("invalid request: {error}")),
+            "{error}"
+        );
+        assert!(!worker_predates_send_keys("the key must not be empty"));
+        assert!(!worker_predates_send_keys(
+            "writing to the command's input: Broken pipe (os error 32)"
+        ));
+    }
 
     #[test]
     fn complete_lines_end_leaves_an_unfinished_line() {

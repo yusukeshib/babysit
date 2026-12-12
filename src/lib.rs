@@ -27,6 +27,7 @@ pub mod rawlog;
 pub mod remote;
 pub mod render;
 pub mod run;
+mod send_keys;
 pub mod session;
 pub mod sub;
 #[cfg(feature = "tailnet")]
