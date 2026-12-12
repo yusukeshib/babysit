@@ -8,6 +8,7 @@ use crate::paths::Babysit;
 use crate::session::{self, State};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -517,7 +518,7 @@ fn spawn_bridge(host: &str, id: &str) -> Result<Child> {
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .context("starting ssh attach bridge")
+        .context("starting the remote attach bridge")
 }
 
 #[derive(Clone, Copy)]
@@ -647,6 +648,63 @@ async fn reconnect_after_loss(
     Ok(false)
 }
 
+/// Why a remote attach connection ended, and the error to fail with when it
+/// is not resumed.
+struct Loss {
+    /// Shown while reconnecting.
+    reason: String,
+    /// The error when reconnecting is off (`attach --no-reconnect`).
+    fatal: anyhow::Error,
+    /// The error when no connection was ready yet (default: `fatal`).
+    initial: Option<anyhow::Error>,
+    /// Whether a stream without stable offsets (`--view-cmd`) makes the loss
+    /// fatal.
+    needs_resumable: bool,
+}
+
+impl Loss {
+    fn new(reason: impl Into<String>, fatal: impl Into<anyhow::Error>) -> Self {
+        Self {
+            reason: reason.into(),
+            fatal: fatal.into(),
+            initial: None,
+            needs_resumable: true,
+        }
+    }
+
+    /// A loss of the stream after the handshake: fatal without reconnects.
+    fn disconnected(reason: impl Into<String>) -> Self {
+        Self::new(
+            reason,
+            anyhow::anyhow!("remote attach transport disconnected"),
+        )
+    }
+
+    /// A loss before the session acknowledged the attach: `error` when no
+    /// connection was ready yet.
+    fn in_handshake(mut self, error: impl Into<anyhow::Error>) -> Self {
+        self.initial = Some(error.into());
+        self.needs_resumable = false;
+        self
+    }
+}
+
+/// Writes to a bridge that died must fail with EPIPE, so the attach
+/// reconnects (and keeps the input it could not send), instead of SIGPIPE
+/// killing the client with the terminal still in raw mode. A no-op handler
+/// rather than SIG_IGN: exec resets it, so the transport keeps the default.
+fn survive_broken_pipes() {
+    extern "C" fn ignore(_: nix::libc::c_int) {}
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+    let action = SigAction::new(
+        SigHandler::Handler(ignore),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    // SAFETY: the handler does nothing, so it is async-signal-safe.
+    let _ = unsafe { sigaction(Signal::SIGPIPE, &action) };
+}
+
 /// Attach to a remote session. `since`: start at this raw-log offset instead
 /// of replaying the backlog (later reconnects resume from the last offset
 /// either way).
@@ -660,6 +718,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
         }
     }
 
+    survive_broken_pipes();
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
         use std::io::Read;
@@ -697,422 +756,278 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
     // stdin reached EOF: stop selecting on it (a closed channel is always
     // ready and would spin the loops below).
     let mut stdin_open = true;
+    // Piped input (already through the detach filter) whose write to a
+    // bridge failed: sent first once the next connection is ready. Input
+    // that a dead transport accepted before the loss was detected cannot be
+    // recovered here.
+    let mut unsent: VecDeque<Vec<u8>> = VecDeque::new();
 
-    'reconnect: loop {
+    loop {
         let mut child = spawn_bridge(host, &id)?;
-        let mut child_in = child.stdin.take().context("ssh stdin unavailable")?;
-        let child_out = child.stdout.take().context("ssh stdout unavailable")?;
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        let hello = serde_json::to_vec(&Request::Attach {
-            cols,
-            rows,
-            since: cursor,
-            protocol: REMOTE_PROTOCOL as u8,
-        })?;
-        child_in.write_all(&hello).await?;
-        child_in.write_all(b"\n").await?;
-        child_in.flush().await?;
-        // Cancel-safe: stdin and timers win the selects below mid-frame.
-        let mut reader = attach::FrameReader::new(BufReader::new(child_out));
+        let loss = 'connection: {
+            let mut child_in = child
+                .stdin
+                .take()
+                .context("remote attach bridge stdin unavailable")?;
+            let child_out = child
+                .stdout
+                .take()
+                .context("remote attach bridge stdout unavailable")?;
+            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            let hello = serde_json::to_vec(&Request::Attach {
+                cols,
+                rows,
+                since: cursor,
+                protocol: REMOTE_PROTOCOL as u8,
+            })?;
+            let mut request = hello;
+            request.push(b'\n');
+            if let Err(error) = child_in.write_all(&request).await {
+                // The transport exited at once (ssh without a network).
+                let reason = format!("failed to send the attach request: {error}");
+                break 'connection Loss::disconnected(reason.clone())
+                    .in_handshake(anyhow::anyhow!(reason));
+            }
+            // Cancel-safe: stdin and timers win the selects below mid-frame.
+            let mut reader = attach::FrameReader::new(BufReader::new(child_out));
 
-        let ready = tokio::time::timeout(Duration::from_secs(20), async {
+            let ready = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    tokio::select! {
+                        frame = reader.next() => match frame? {
+                            Some((S_READY, payload)) => {
+                                return Ok::<(u8, bool), std::io::Error>((1, ready_uses_tty(&payload)));
+                            }
+                            Some((S_ERROR, payload)) => {
+                                return Err(std::io::Error::other(format!(
+                                    "remote attach failed: {}",
+                                    String::from_utf8_lossy(&payload)
+                                )));
+                            }
+                            Some(_) => continue,
+                            None => return Ok((0, true)),
+                        },
+                        chunk = stdin_rx.recv(), if interactive && stdin_open => {
+                            match chunk {
+                                Some(bytes) => {
+                                    let (_, detach) = filter.push(&bytes);
+                                    if detach { return Ok((2, true)); }
+                                }
+                                None => stdin_open = false,
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+
+            match ready {
+                Ok(Ok((1, remote_tty))) => {
+                    established_once = true;
+                    cleanup.0 = true;
+                    delay = Duration::from_millis(250);
+                    visual_reconnect = local_stdout_is_terminal && remote_tty;
+                    if reconnect_status.take().is_some() && visual_reconnect {
+                        clear_reconnect_display();
+                    }
+                    // The ready frame can win select while stdin chunks are already
+                    // queued. Drain them too: nothing typed before readiness may
+                    // leak into the resumed program, but detach must still work.
+                    if interactive && discard_queued_input(&mut stdin_rx, &mut filter) {
+                        let _ = child.kill().await;
+                        attach::restore_terminal_modes();
+                        cleanup.0 = false;
+                        return Ok(0);
+                    }
+                    if interactive {
+                        filter.discard_pending();
+                    }
+                }
+                Ok(Ok((2, _))) => {
+                    let _ = child.kill().await;
+                    if reconnect_status.take().is_some() && visual_reconnect {
+                        clear_reconnect_display();
+                    }
+                    attach::restore_terminal_modes();
+                    cleanup.0 = false;
+                    return Ok(0);
+                }
+                Ok(Ok(_)) => {
+                    break 'connection Loss::disconnected(
+                        "remote attach bridge closed before the attach handshake completed",
+                    )
+                    .in_handshake(anyhow::anyhow!(
+                        "remote attach bridge closed before the remote session was ready"
+                    ));
+                }
+                Ok(Err(error)) => {
+                    let mut loss = Loss::new(format!("attach handshake failed: {error}"), error);
+                    loss.needs_resumable = false;
+                    break 'connection loss;
+                }
+                Err(_) => {
+                    break 'connection Loss::new(
+                        "timed out waiting for the attach handshake",
+                        anyhow::anyhow!("remote attach transport timed out"),
+                    )
+                    .in_handshake(anyhow::anyhow!(
+                        "timed out waiting for remote attach handshake"
+                    ));
+                }
+            }
+
+            // Input the previous connection could not take goes first.
+            while let Some(bytes) = unsent.front() {
+                if let Err(error) = attach::write_frame(&mut child_in, C_INPUT, bytes).await {
+                    break 'connection Loss::disconnected(format!(
+                        "failed to send remote input: {error}"
+                    ));
+                }
+                unsent.pop_front();
+            }
+
+            let escape_timeout = tokio::time::sleep(Duration::from_secs(24 * 60 * 60));
+            tokio::pin!(escape_timeout);
             loop {
                 tokio::select! {
-                    frame = reader.next() => match frame? {
-                        Some((S_READY, payload)) => {
-                            return Ok::<(u8, bool), std::io::Error>((1, ready_uses_tty(&payload)));
-                        }
-                        Some((S_ERROR, payload)) => {
-                            return Err(std::io::Error::other(format!(
-                                "remote attach failed: {}",
-                                String::from_utf8_lossy(&payload)
-                            )));
-                        }
-                        Some(_) => continue,
-                        None => return Ok((0, true)),
-                    },
-                    chunk = stdin_rx.recv(), if interactive && stdin_open => {
-                        match chunk {
-                            Some(bytes) => {
-                                let (_, detach) = filter.push(&bytes);
-                                if detach { return Ok((2, true)); }
-                            }
-                            None => stdin_open = false,
-                        }
-                    }
-                }
-            }
-        })
-        .await;
-
-        match ready {
-            Ok(Ok((1, remote_tty))) => {
-                established_once = true;
-                cleanup.0 = true;
-                delay = Duration::from_millis(250);
-                visual_reconnect = local_stdout_is_terminal && remote_tty;
-                if reconnect_status.take().is_some() && visual_reconnect {
-                    clear_reconnect_display();
-                }
-                // The ready frame can win select while stdin chunks are already
-                // queued. Drain them too: nothing typed before readiness may
-                // leak into the resumed program, but detach must still work.
-                if interactive && discard_queued_input(&mut stdin_rx, &mut filter) {
-                    let _ = child.kill().await;
-                    attach::restore_terminal_modes();
-                    cleanup.0 = false;
-                    return Ok(0);
-                }
-                if interactive {
-                    filter.discard_pending();
-                }
-            }
-            Ok(Ok((2, _))) => {
-                let _ = child.kill().await;
-                if reconnect_status.take().is_some() && visual_reconnect {
-                    clear_reconnect_display();
-                }
-                attach::restore_terminal_modes();
-                cleanup.0 = false;
-                return Ok(0);
-            }
-            Ok(Ok(_)) => {
-                let _ = child.kill().await;
-                if !established_once {
-                    bail!("SSH attach bridge closed before the remote session was ready");
-                }
-                if !reconnect {
-                    bail!("remote attach transport disconnected");
-                }
-                if reconnect_after_loss(
-                    &mut reconnect_status,
-                    ReconnectTarget {
-                        host,
-                        id: &id,
-                        visual: visual_reconnect,
-                        interactive,
-                    },
-                    "SSH bridge closed before the attach handshake completed".into(),
-                    cursor,
-                    delay,
-                    &mut stdin_rx,
-                    &mut filter,
-                )
-                .await?
-                {
-                    attach::restore_terminal_modes();
-                    cleanup.0 = false;
-                    return Ok(0);
-                }
-                if visual_reconnect {
-                    cursor = None;
-                }
-                delay = (delay * 2).min(Duration::from_secs(5));
-                continue;
-            }
-            Ok(Err(error)) => {
-                let _ = child.kill().await;
-                if !established_once || !reconnect {
-                    return Err(error.into());
-                }
-                if reconnect_after_loss(
-                    &mut reconnect_status,
-                    ReconnectTarget {
-                        host,
-                        id: &id,
-                        visual: visual_reconnect,
-                        interactive,
-                    },
-                    format!("attach handshake failed: {error}"),
-                    cursor,
-                    delay,
-                    &mut stdin_rx,
-                    &mut filter,
-                )
-                .await?
-                {
-                    attach::restore_terminal_modes();
-                    cleanup.0 = false;
-                    return Ok(0);
-                }
-                if visual_reconnect {
-                    cursor = None;
-                }
-                delay = (delay * 2).min(Duration::from_secs(5));
-                continue;
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                if !established_once {
-                    bail!("timed out waiting for remote attach handshake");
-                }
-                if !reconnect {
-                    bail!("remote attach transport timed out");
-                }
-                if reconnect_after_loss(
-                    &mut reconnect_status,
-                    ReconnectTarget {
-                        host,
-                        id: &id,
-                        visual: visual_reconnect,
-                        interactive,
-                    },
-                    "timed out waiting for the attach handshake".into(),
-                    cursor,
-                    delay,
-                    &mut stdin_rx,
-                    &mut filter,
-                )
-                .await?
-                {
-                    attach::restore_terminal_modes();
-                    cleanup.0 = false;
-                    return Ok(0);
-                }
-                if visual_reconnect {
-                    cursor = None;
-                }
-                delay = (delay * 2).min(Duration::from_secs(5));
-                continue;
-            }
-        }
-
-        let escape_timeout = tokio::time::sleep(Duration::from_secs(24 * 60 * 60));
-        tokio::pin!(escape_timeout);
-        loop {
-            tokio::select! {
-                frame = reader.next() => match frame {
-                    Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
-                        let start = u64::from_be_bytes(payload[..8].try_into().unwrap());
-                        let bytes = &payload[8..];
-                        let (skip, next) = match offset_frame_progress(cursor, start, bytes.len()) {
-                            Ok(progress) => progress,
-                            Err((expected, received)) => {
-                                let _ = child.kill().await;
-                                if !reconnect {
-                                    bail!("remote output gap: expected offset {expected}, received {received}");
-                                }
-                                if reconnect_after_loss(
-                                    &mut reconnect_status,
-                                    ReconnectTarget {
-                                        host,
-                                        id: &id,
-                                        visual: visual_reconnect,
-                                        interactive,
-                                    },
-                                    format!(
+                    frame = reader.next() => match frame {
+                        Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
+                            let start = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                            let bytes = &payload[8..];
+                            let (skip, next) = match offset_frame_progress(cursor, start, bytes.len()) {
+                                Ok(progress) => progress,
+                                Err((expected, received)) => {
+                                    let gap = format!(
                                         "remote output gap: expected offset {expected}, received {received}"
-                                    ),
-                                    cursor,
-                                    delay,
-                                    &mut stdin_rx,
-                                    &mut filter,
-                                )
-                                .await?
-                                {
-                                    attach::restore_terminal_modes();
-                                    cleanup.0 = false;
-                                    return Ok(0);
+                                    );
+                                    let mut loss = Loss::new(gap.clone(), anyhow::anyhow!(gap));
+                                    loss.needs_resumable = false;
+                                    break 'connection loss;
                                 }
-                                if visual_reconnect {
-                                    cursor = None;
-                                }
-                                delay = (delay * 2).min(Duration::from_secs(5));
-                                continue 'reconnect;
+                            };
+                            std::io::stdout().write_all(&bytes[skip..])?;
+                            std::io::stdout().flush()?;
+                            cursor = Some(next);
+                        }
+                        Ok(Some((S_OUTPUT, payload))) => {
+                            std::io::stdout().write_all(&payload)?;
+                            std::io::stdout().flush()?;
+                            cursor = None;
+                            resumable = false;
+                        }
+                        Ok(Some((S_ERROR, payload))) => {
+                            let _ = child.kill().await;
+                            bail!("remote attach failed: {}", String::from_utf8_lossy(&payload));
+                        }
+                        Ok(Some((S_EXIT, payload))) => {
+                            let _ = child.kill().await;
+                            cleanup.0 = false;
+                            return Ok(attach::parse_exit(&payload));
+                        }
+                        Ok(Some((S_DETACHED, _))) => {
+                            let _ = child.kill().await;
+                            attach::restore_terminal_modes();
+                            cleanup.0 = false;
+                            return Ok(0);
+                        }
+                        Ok(Some((S_READY, _))) | Ok(Some(_)) => {}
+                        Ok(None) => break 'connection Loss::disconnected("remote attach stream closed"),
+                        Err(error) => {
+                            break 'connection Loss::disconnected(format!(
+                                "remote attach stream failed: {error}"
+                            ));
+                        }
+                    },
+                    chunk = stdin_rx.recv(), if stdin_open => if let Some(bytes) = chunk {
+                        let (forward, detach) = filter.push(&bytes);
+                        if !forward.is_empty()
+                            && let Err(error) = attach::write_frame(&mut child_in, C_INPUT, &forward).await
+                        {
+                            if !interactive {
+                                unsent.push_back(forward);
                             }
-                        };
-                        std::io::stdout().write_all(&bytes[skip..])?;
-                        std::io::stdout().flush()?;
-                        cursor = Some(next);
-                    }
-                    Ok(Some((S_OUTPUT, payload))) => {
-                        std::io::stdout().write_all(&payload)?;
-                        std::io::stdout().flush()?;
-                        cursor = None;
-                        resumable = false;
-                    }
-                    Ok(Some((S_ERROR, payload))) => {
-                        let _ = child.kill().await;
-                        bail!("remote attach failed: {}", String::from_utf8_lossy(&payload));
-                    }
-                    Ok(Some((S_EXIT, payload))) => {
-                        let _ = child.kill().await;
-                        cleanup.0 = false;
-                        return Ok(attach::parse_exit(&payload));
-                    }
-                    Ok(Some((S_DETACHED, _))) => {
-                        let _ = child.kill().await;
-                        attach::restore_terminal_modes();
-                        cleanup.0 = false;
-                        return Ok(0);
-                    }
-                    Ok(Some((S_READY, _))) | Ok(Some(_)) => {}
-                    result @ (Ok(None) | Err(_)) => {
-                        let _ = child.kill().await;
-                        if !reconnect { bail!("remote attach transport disconnected"); }
-                        if !resumable {
-                            bail!("remote reconnect is unavailable for --view-cmd streams");
+                            break 'connection Loss::disconnected(format!(
+                                "failed to send remote input: {error}"
+                            ));
                         }
-                        let reason = match result {
-                            Ok(None) => "remote attach stream closed".into(),
-                            Err(error) => format!("remote attach stream failed: {error}"),
-                            _ => unreachable!(),
-                        };
-                        if reconnect_after_loss(
-                            &mut reconnect_status,
-                            ReconnectTarget {
-                                host,
-                                id: &id,
-                                visual: visual_reconnect,
-                                interactive,
-                            },
-                            reason,
-                            cursor,
-                            delay,
-                            &mut stdin_rx,
-                            &mut filter,
-                        )
-                        .await?
-                        {
+                        if detach {
+                            let _ = child.kill().await;
                             attach::restore_terminal_modes();
                             cleanup.0 = false;
                             return Ok(0);
                         }
-                        if visual_reconnect {
-                            cursor = None;
+                        if filter.has_partial_escape() {
+                            escape_timeout.as_mut().reset(
+                                tokio::time::Instant::now() + Duration::from_millis(10),
+                            );
                         }
-                        delay = (delay * 2).min(Duration::from_secs(5));
-                        continue 'reconnect;
-                    }
-                },
-                chunk = stdin_rx.recv(), if stdin_open => if let Some(bytes) = chunk {
-                    let (forward, detach) = filter.push(&bytes);
-                    if !forward.is_empty()
-                        && let Err(error) = attach::write_frame(&mut child_in, C_INPUT, &forward).await
-                    {
-                        let _ = child.kill().await;
-                        if !reconnect { bail!("remote attach transport disconnected"); }
-                        if !resumable {
-                            bail!("remote reconnect is unavailable for --view-cmd streams");
-                        }
-                        if reconnect_after_loss(
-                            &mut reconnect_status,
-                            ReconnectTarget {
-                                host,
-                                id: &id,
-                                visual: visual_reconnect,
-                                interactive,
-                            },
-                            format!("failed to send remote input: {error}"),
-                            cursor,
-                            delay,
-                            &mut stdin_rx,
-                            &mut filter,
-                        )
-                        .await?
+                    } else {
+                        stdin_open = false;
+                    },
+                    _ = &mut escape_timeout, if filter.has_partial_escape() => {
+                        let forward = filter.flush_partial_escape();
+                        if !forward.is_empty()
+                            && let Err(error) = attach::write_frame(&mut child_in, C_INPUT, &forward).await
                         {
-                            attach::restore_terminal_modes();
-                            cleanup.0 = false;
-                            return Ok(0);
+                            if !interactive {
+                                unsent.push_back(forward);
+                            }
+                            break 'connection Loss::disconnected(format!(
+                                "failed to flush remote input: {error}"
+                            ));
                         }
-                        if visual_reconnect {
-                            cursor = None;
-                        }
-                        delay = (delay * 2).min(Duration::from_secs(5));
-                        continue 'reconnect;
-                    }
-                    if detach {
-                        let _ = child.kill().await;
-                        attach::restore_terminal_modes();
-                        cleanup.0 = false;
-                        return Ok(0);
-                    }
-                    if filter.has_partial_escape() {
-                        escape_timeout.as_mut().reset(
-                            tokio::time::Instant::now() + Duration::from_millis(10),
-                        );
-                    }
-                } else {
-                    stdin_open = false;
-                },
-                _ = &mut escape_timeout, if filter.has_partial_escape() => {
-                    let forward = filter.flush_partial_escape();
-                    if !forward.is_empty()
-                        && let Err(error) = attach::write_frame(&mut child_in, C_INPUT, &forward).await
-                    {
-                        let _ = child.kill().await;
-                        if !reconnect { bail!("remote attach transport disconnected"); }
-                        if !resumable {
-                            bail!("remote reconnect is unavailable for --view-cmd streams");
-                        }
-                        if reconnect_after_loss(
-                            &mut reconnect_status,
-                            ReconnectTarget {
-                                host,
-                                id: &id,
-                                visual: visual_reconnect,
-                                interactive,
-                            },
-                            format!("failed to flush remote input: {error}"),
-                            cursor,
-                            delay,
-                            &mut stdin_rx,
-                            &mut filter,
+                    },
+                    _ = winch.recv() => if let Ok((cols, rows)) = crossterm::terminal::size()
+                        && let Err(error) = attach::write_frame(
+                            &mut child_in,
+                            C_RESIZE,
+                            &attach::resize_payload(cols, rows),
                         )
-                        .await?
-                        {
-                            attach::restore_terminal_modes();
-                            cleanup.0 = false;
-                            return Ok(0);
-                        }
-                        if visual_reconnect {
-                            cursor = None;
-                        }
-                        delay = (delay * 2).min(Duration::from_secs(5));
-                        continue 'reconnect;
-                    }
-                },
-                _ = winch.recv() => if let Ok((cols, rows)) = crossterm::terminal::size()
-                    && let Err(error) = attach::write_frame(
-                        &mut child_in,
-                        C_RESIZE,
-                        &attach::resize_payload(cols, rows),
-                    )
-                    .await
-                {
-                    let _ = child.kill().await;
-                    if !reconnect { bail!("remote attach transport disconnected"); }
-                    if !resumable {
-                        bail!("remote reconnect is unavailable for --view-cmd streams");
-                    }
-                    if reconnect_after_loss(
-                        &mut reconnect_status,
-                        ReconnectTarget {
-                            host,
-                            id: &id,
-                            visual: visual_reconnect,
-                            interactive,
-                        },
-                        format!("failed to resize the remote terminal: {error}"),
-                        cursor,
-                        delay,
-                        &mut stdin_rx,
-                        &mut filter,
-                    )
-                    .await?
+                        .await
                     {
-                        attach::restore_terminal_modes();
-                        cleanup.0 = false;
-                        return Ok(0);
+                        break 'connection Loss::disconnected(format!(
+                            "failed to resize the remote terminal: {error}"
+                        ));
                     }
-                    if visual_reconnect {
-                        cursor = None;
-                    }
-                    delay = (delay * 2).min(Duration::from_secs(5));
-                    continue 'reconnect;
                 }
             }
+        };
+
+        // The connection is lost: resume it, or fail.
+        let _ = child.kill().await;
+        if !established_once {
+            return Err(loss.initial.unwrap_or(loss.fatal));
         }
+        if !reconnect {
+            return Err(loss.fatal);
+        }
+        if loss.needs_resumable && !resumable {
+            bail!("remote reconnect is unavailable for --view-cmd streams");
+        }
+        if reconnect_after_loss(
+            &mut reconnect_status,
+            ReconnectTarget {
+                host,
+                id: &id,
+                visual: visual_reconnect,
+                interactive,
+            },
+            loss.reason,
+            cursor,
+            delay,
+            &mut stdin_rx,
+            &mut filter,
+        )
+        .await?
+        {
+            attach::restore_terminal_modes();
+            cleanup.0 = false;
+            return Ok(0);
+        }
+        if visual_reconnect {
+            cursor = None;
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
     }
 }
 
