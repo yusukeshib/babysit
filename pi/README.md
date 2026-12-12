@@ -437,8 +437,11 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   are delivered as soon as the agent settles. Status comes from the registry's
   persistent `babysit events` stream on every host, so polling spawns nothing per
   tick; a finished session's output is read once with `babysit log`. Background process calls emitted
-  together in one assistant message automatically share a notification group;
-  an explicit `notificationGroup` overrides this. Group members wait for every
+  together in one assistant message automatically share a notification group
+  when they end the turn and end on their own: runs with `timeout: "none"` or
+  `continueAfterStart: true` are left out, so a server started next to a test
+  run cannot hold back the test's completion. An explicit `notificationGroup`
+  overrides this and requires a finite timeout. Group members wait for every
   currently running member to stop and then share one notification even when
   their exits span multiple polls.
   Finished sessions with nothing left to deliver are skipped by later polls,

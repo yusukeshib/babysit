@@ -3953,6 +3953,24 @@ export function activeToolsWithoutDirectBash(activeTools: string[], allowDirectB
 	return allowDirectBash ? activeTools : activeTools.filter((name) => name !== "bash");
 }
 
+/**
+ * Whether a babysit_run call may join an automatic notification group: a
+ * background process run that ends the turn (no `continueAfterStart`) and
+ * ends on its own (a finite timeout). A grouped completion waits for every
+ * running member, so a `timeout: "none"` member (a server, a watcher) would
+ * withhold the others' completions indefinitely.
+ */
+export function joinsAutomaticNotificationGroup(args: Record<string, unknown>): boolean {
+	return (
+		typeof args.command === "string" &&
+		args.command.length > 0 &&
+		args.profile !== "subagent" &&
+		args.foreground !== true &&
+		args.continueAfterStart !== true &&
+		!(typeof args.timeout === "string" && args.timeout.trim().toLowerCase() === "none")
+	);
+}
+
 export function automaticNotificationGroup(entry: unknown): string | undefined {
 	const candidate = entry as {
 		id?: unknown;
@@ -3980,13 +3998,7 @@ export function automaticNotificationGroup(entry: unknown): string | undefined {
 		const existing = typeof args.notificationGroup === "string"
 			? args.notificationGroup.trim()
 			: "";
-		return (
-			typeof args.command === "string" &&
-			args.command.length > 0 &&
-			args.profile !== "subagent" &&
-			args.foreground !== true &&
-			(existing === "" || existing === group)
-		);
+		return joinsAutomaticNotificationGroup(args) && (existing === "" || existing === group);
 	});
 	return runs.length >= 2 ? group : undefined;
 }
@@ -4670,16 +4682,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (event.toolName === "babysit_run") {
-			const input = event.input as {
-				command?: unknown;
-				profile?: unknown;
-				foreground?: unknown;
-				notificationGroup?: unknown;
-			};
+			const input = event.input as Record<string, unknown>;
 			if (
-				typeof input.command === "string" &&
-				input.profile !== "subagent" &&
-				input.foreground !== true &&
+				joinsAutomaticNotificationGroup(input) &&
 				(typeof input.notificationGroup !== "string" || input.notificationGroup.trim() === "")
 			) {
 				const group = automaticNotificationGroup(ctx.sessionManager.getLeafEntry());
@@ -4845,7 +4850,7 @@ export default function (pi: ExtensionAPI) {
 			notificationGroup: Type.Optional(
 				Type.String({
 					description:
-						"Process mode: defer automatic completion until every running process with this group has stopped, then send one batched notification. Sibling background runs are auto-grouped when omitted.",
+						"Process mode: defer automatic completion until every running process with this group has stopped, then send one batched notification. Requires a finite timeout. Sibling background runs with a finite timeout and without continueAfterStart are auto-grouped when omitted.",
 				}),
 			),
 			continueAfterStart: Type.Optional(
@@ -4910,6 +4915,16 @@ export default function (pi: ExtensionAPI) {
 			if (isSubagent && params.notificationGroup) {
 				return {
 					content: [{ type: "text", text: "`notificationGroup` is available only in process mode." }],
+					isError: true,
+					details: {},
+				};
+			}
+			if (params.notificationGroup?.trim() && timeout === "none") {
+				return {
+					content: [{
+						type: "text",
+						text: "`notificationGroup` requires a finite timeout: a group is notified only after every member stops, so a `timeout: \"none\"` member would hold back the others' completions indefinitely.",
+					}],
 					isError: true,
 					details: {},
 				};
