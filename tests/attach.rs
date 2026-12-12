@@ -12,10 +12,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+const S_OUTPUT: u8 = 1;
 const S_EXIT: u8 = 2;
+const S_DETACHED: u8 = 3;
 const S_OUTPUT_OFFSET: u8 = 4;
 const S_READY: u8 = 5;
 const C_INPUT: u8 = 1;
+
+/// What a terminal is left with after a client cleaned up the modes the
+/// wrapped program may have enabled (the first sequence: leave alt-screen).
+const CLEANUP_START: &[u8] = b"\x1b[?1049l";
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_babysit")
@@ -317,4 +323,427 @@ fn remote_bridge_holds_input_until_the_session_is_ready() {
     assert_eq!(read_frame(&mut out).unwrap(), (S_READY, vec![0]));
     assert_eq!(read_frame(&mut out).unwrap(), (S_EXIT, vec![0, 0, 0, 0, 0]));
     assert!(status.success(), "{status}");
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A session directory with `meta.json` (and `status.json`, if given) whose
+/// control socket is served by `script`, run on the first connection.
+fn scripted_session(
+    root: &Path,
+    id: &str,
+    meta: &str,
+    script: impl FnOnce(UnixStream) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let dir = root.join(".babysit/sessions").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("meta.json"), meta).unwrap();
+    let listener = UnixListener::bind(dir.join("control.sock")).unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        script(stream);
+    })
+}
+
+/// Reads the request line byte by byte, so nothing after it is consumed.
+fn read_line(stream: &mut UnixStream) -> String {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while byte[0] != b'\n' {
+        stream.read_exact(&mut byte).unwrap();
+        line.push(byte[0]);
+    }
+    String::from_utf8(line).unwrap()
+}
+
+fn exit_frame(signaled: bool, code: i32) -> Vec<u8> {
+    let mut payload = vec![u8::from(signaled)];
+    payload.extend_from_slice(&code.to_be_bytes());
+    frame(S_EXIT, &payload)
+}
+
+/// When the worker has closed its end (after EXIT), a client write that fails
+/// does not turn into an I/O error: the client still reads EXIT and returns
+/// the command's exit code.
+#[test]
+fn a_failed_input_write_does_not_lose_the_exit_code() {
+    let root = temp_root("wrfail");
+    let server = scripted_session(&root, "fake", r#"{"tty":false}"#, |mut stream| {
+        read_line(&mut stream);
+        stream.write_all(&frame(S_READY, &[])).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(read_frame(&mut stream).unwrap().0, C_INPUT);
+        // Stop reading: the client, which has input to send all the time,
+        // fills the socket buffer and blocks in a write. Then end the attach
+        // as the worker does, EXIT and close: that write fails with EPIPE
+        // while EXIT waits unread.
+        std::thread::sleep(Duration::from_millis(300));
+        stream.write_all(&exit_frame(false, 7)).unwrap();
+    });
+    let mut child = Command::new(bin())
+        .env("HOME", &root)
+        .args(["attach", "-s", "fake", "--since", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = std::thread::spawn(move || while stdin.write_all(&[b'x'; 4096]).is_ok() {});
+    let status = wait_child(&mut child);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    server.join().unwrap();
+    pump.join().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(status.code(), Some(7), "stderr: {stderr}");
+}
+
+/// Piped stdin is data: a doubled Ctrl-\, escape bytes and a trailing Ctrl-\
+/// are forwarded unchanged, and on DETACHED piped stdout gets no terminal
+/// cleanup sequences.
+#[test]
+fn a_piped_attach_forwards_input_unchanged_and_writes_no_terminal_codes() {
+    const INPUT: &[u8] = b"a\x1c\x1cb\x1b[x\x1bc\x1c";
+    let root = temp_root("piped");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let server = scripted_session(&root, "fake", r#"{"tty":false}"#, move |mut stream| {
+        read_line(&mut stream);
+        stream.write_all(&frame(S_READY, &[])).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < INPUT.len() {
+            match read_frame(&mut stream) {
+                Ok((C_INPUT, payload)) => seen.extend_from_slice(&payload),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = stream.write_all(&frame(S_DETACHED, &[]));
+        seen_tx.send(seen).unwrap();
+    });
+    let mut child = Command::new(bin())
+        .env("HOME", &root)
+        .args(["attach", "-s", "fake", "--since", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(INPUT).unwrap();
+    drop(stdin);
+    let status = wait_child(&mut child);
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    server.join().unwrap();
+    let seen = seen_rx.recv().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(seen, INPUT, "input forwarded: {seen:?}");
+    assert!(stdout.is_empty(), "stdout got {stdout:?}");
+    assert!(status.success(), "{status}");
+}
+
+/// A pty session running `babysit attach -s fake`: the client sees a real
+/// terminal on stdin and stdout and enters raw mode. `after_ready` runs once
+/// the fake session sent READY, with the client's pid. Returns the client's
+/// exit code and everything it wrote to the terminal.
+fn attach_in_pty(
+    root: &Path,
+    meta: &str,
+    script: impl FnOnce(&mut UnixStream) + Send + 'static,
+    after_ready: impl FnOnce(u32),
+) -> (u32, Vec<u8>) {
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+    use std::sync::{Arc, Mutex};
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server = scripted_session(root, "fake", meta, move |mut stream| {
+        read_line(&mut stream);
+        stream.write_all(&frame(S_READY, &[])).unwrap();
+        let _ = ready_tx.send(());
+        script(&mut stream);
+    });
+    let pair = NativePtySystem::default()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(bin());
+    command.args(["attach", "-s", "fake", "--since", "0"]);
+    command.env("HOME", root);
+    command.env_remove("BABYSIT_SESSION_ID");
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    {
+        let output = output.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                output.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+    }
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    after_ready(child.process_id().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("attach did not finish");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Let the reader collect what the client wrote last.
+    std::thread::sleep(Duration::from_millis(200));
+    server.join().unwrap();
+    let output = output.lock().unwrap().clone();
+    (status.exit_code(), output)
+}
+
+/// A terminal attached to a `--no-tty` session shows its lines at column 0:
+/// the bare `\n` of pipe output is shown as `\r\n` (raw mode turns the
+/// terminal's own translation off). A normal exit writes no cleanup.
+#[test]
+fn a_terminal_attach_to_a_no_tty_session_shows_lines_at_column_zero() {
+    let root = temp_root("notty");
+    let (code, output) = attach_in_pty(
+        &root,
+        r#"{"tty":false}"#,
+        |stream| {
+            stream.write_all(&frame(S_OUTPUT, b"one\ntwo\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            stream.write_all(&exit_frame(false, 0)).unwrap();
+        },
+        |_| {},
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, 0, "{:?}", String::from_utf8_lossy(&output));
+    assert!(
+        contains(&output, b"one\r\ntwo\r\n"),
+        "{:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(!contains(&output, CLEANUP_START));
+}
+
+/// A tty session's output reaches the terminal unchanged.
+#[test]
+fn a_terminal_attach_to_a_tty_session_passes_output_through() {
+    let root = temp_root("tty");
+    let (code, output) = attach_in_pty(
+        &root,
+        r#"{"tty":true}"#,
+        |stream| {
+            stream.write_all(&frame(S_OUTPUT, b"one\ntwo\r\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            stream.write_all(&exit_frame(false, 0)).unwrap();
+        },
+        |_| {},
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, 0);
+    assert!(
+        contains(&output, b"one\ntwo\r\n"),
+        "{:?}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
+/// A command killed by a signal (`kill`, `--timeout`) never reset its
+/// terminal modes; the client cleans up on a signaled EXIT.
+#[test]
+fn a_terminal_attach_cleans_up_after_a_killed_command() {
+    let root = temp_root("killed");
+    let (code, output) = attach_in_pty(
+        &root,
+        r#"{"tty":true}"#,
+        |stream| {
+            stream.write_all(&frame(S_OUTPUT, b"\x1b[?1049h")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            stream.write_all(&exit_frame(true, 137)).unwrap();
+        },
+        |_| {},
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, 137);
+    assert!(
+        contains(&output, CLEANUP_START),
+        "{:?}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
+/// SIGTERM and SIGHUP end the attach through the normal path: the terminal
+/// is cleaned up and the exit code is the shell's 128 + signal.
+#[test]
+fn a_terminal_attach_cleans_up_on_sigterm_and_sighup() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    for (signal, expected) in [(Signal::SIGTERM, 143), (Signal::SIGHUP, 129)] {
+        let root = temp_root("signal");
+        let (code, output) = attach_in_pty(
+            &root,
+            r#"{"tty":true}"#,
+            |stream| {
+                // Until the client goes away.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                while read_frame(stream).is_ok() {}
+            },
+            |pid| {
+                // The client registers its handlers before raw mode, right
+                // after the hello; give it a moment past READY.
+                std::thread::sleep(Duration::from_millis(300));
+                kill(Pid::from_raw(pid as i32), signal).unwrap();
+            },
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(code, expected, "{signal}");
+        assert!(
+            contains(&output, CLEANUP_START),
+            "{signal}: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+}
+
+/// A finished session's attach replays what a live attach would: at most the
+/// last 1 MiB (the backlog), or the log from `--since`, and returns the
+/// recorded exit code.
+#[test]
+fn a_finished_session_attach_replays_the_backlog_or_from_since() {
+    const BACKLOG: usize = 1 << 20;
+    let root = temp_root("finished");
+    let dir = root.join(".babysit/sessions/done");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("meta.json"),
+        r#"{"id":"done","cmd":["x"],"babysit_pid":1,"started_at":"2025-01-01T00:00:00Z","tty":true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("status.json"),
+        r#"{"state":"exited","child_pid":null,"exit_code":3,"last_change":"2025-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let log: Vec<u8> = (0..BACKLOG + BACKLOG / 2)
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    std::fs::write(dir.join("output.log"), &log).unwrap();
+
+    let attach = |args: &[&str]| {
+        Command::new(bin())
+            .env("HOME", &root)
+            .env_remove("BABYSIT_SESSION_ID")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let backlog = attach(&["attach", "-s", "done"]);
+    let since = attach(&["attach", "-s", "done", "--since", "100"]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(backlog.status.code(), Some(3));
+    assert_eq!(backlog.stdout.len(), BACKLOG);
+    assert!(backlog.stdout == log[log.len() - BACKLOG..]);
+    assert_eq!(since.status.code(), Some(3));
+    assert!(since.stdout == log[100..]);
+}
+
+/// A session recorded as running whose supervisor is dead is reported as
+/// such at once, instead of retrying the socket and failing with a generic
+/// connection error.
+#[test]
+fn an_attach_to_a_session_whose_supervisor_died_says_so() {
+    let root = temp_root("dead");
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead_pid = gone.id();
+    gone.wait().unwrap();
+    let dir = root.join(".babysit/sessions/dead");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("meta.json"),
+        format!(
+            r#"{{"id":"dead","cmd":["x"],"babysit_pid":{dead_pid},"started_at":"2025-01-01T00:00:00Z","tty":true}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("status.json"),
+        r#"{"state":"running","child_pid":null,"exit_code":null,"last_change":"2025-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    // Before, the client retried for 3 s and then failed with "could not
+    // connect to session"; the message tells the two paths apart without
+    // depending on timing.
+    let output = Command::new(bin())
+        .env("HOME", &root)
+        .env_remove("BABYSIT_SESSION_ID")
+        .args(["attach", "-s", "dead"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("supervisor is not running"), "{stderr}");
+}
+
+/// `babysit detach` reports a refusal or a missing response as an error
+/// instead of printing success.
+#[test]
+fn detach_checks_the_response() {
+    for reply in [Some(r#"{"ok":false,"error":"nope"}"#), None] {
+        let root = temp_root("detach");
+        let server = scripted_session(&root, "fake", r#"{"tty":true}"#, move |mut stream| {
+            let request = read_line(&mut stream);
+            assert!(request.contains("\"detach\""), "{request}");
+            if let Some(reply) = reply {
+                stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            }
+        });
+        let output = Command::new(bin())
+            .env("HOME", &root)
+            .env_remove("BABYSIT_SESSION_ID")
+            .args(["detach", "-s", "fake"])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "reply {reply:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "reply {reply:?}");
+        if reply.is_some() {
+            assert!(stderr.contains("nope"), "{stderr}");
+        }
+    }
 }

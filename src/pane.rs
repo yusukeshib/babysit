@@ -22,7 +22,7 @@ use std::time::Duration;
 /// Maximum bytes of recent PTY output retained for replay to a freshly
 /// attached client, so attaching shows the current screen/context. Older
 /// output is still on disk in the session log.
-const BACKLOG_CAP: usize = 1 << 20; // 1 MiB
+pub(crate) const BACKLOG_CAP: usize = 1 << 20; // 1 MiB
 
 /// Maximum bytes queued for one client that is not keeping up. Past this the
 /// client lags: its queue is dropped and it must catch up from the log (or

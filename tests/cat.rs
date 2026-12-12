@@ -100,5 +100,13 @@ fn cat_prints_files_by_absolute_home_and_session_relative_paths() {
     assert!(!missing.status.success());
     assert!(missing.stdout.is_empty());
 
+    // An unknown session is an error for absolute paths too, as for relative
+    // ones.
+    for path in [abs.to_str().unwrap(), "sub/data.bin"] {
+        let typo = cli_in(&root, &root, &["cat", "-s", "nosuch", path]);
+        assert!(!typo.status.success(), "cat -s nosuch {path} succeeded");
+        assert!(typo.stdout.is_empty());
+    }
+
     let _ = cli_in(&root, &root, &["kill", "-s", "catter"]);
 }

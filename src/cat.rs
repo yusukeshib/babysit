@@ -11,11 +11,15 @@ use crate::session;
 
 /// Prints the file at `path` to stdout. A relative path starts at the
 /// working directory of `session` when given, else at the current directory.
+/// A given `session` must exist, whatever the path.
 pub async fn cat(bs: &Babysit, session: Option<String>, path: &str) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let base = match session {
-        Some(s) if is_relative(path) => {
-            let id = session::resolve(bs, Some(s)).await?;
+    let id = match session {
+        Some(s) => Some(session::resolve(bs, Some(s)).await?),
+        None => None,
+    };
+    let base = match id {
+        Some(id) if is_relative(path) => {
             let meta = session::read_meta(bs, &id).await?;
             Some(meta.cwd.ok_or_else(|| {
                 anyhow!(

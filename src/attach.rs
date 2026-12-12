@@ -20,14 +20,14 @@
 //! Enhanced keyboard protocols are decoded here too: applications such as pi
 //! enable Kitty CSI-u reporting, so Ctrl-\ no longer arrives as byte 0x1c.
 
-use crate::pane::ExitInfo;
+use crate::pane::{BACKLOG_CAP, ExitInfo};
 use crate::paths::Babysit;
 use crate::session::{self, State, Status};
 use anyhow::{Context, Result, anyhow};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::IsTerminal;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -194,10 +194,18 @@ pub fn exit_payload(info: Option<ExitInfo>) -> Vec<u8> {
 }
 
 pub(crate) fn parse_exit(payload: &[u8]) -> i32 {
+    parse_exit_status(payload).1
+}
+
+/// An EXIT payload as (killed by a signal, exit code).
+pub(crate) fn parse_exit_status(payload: &[u8]) -> (bool, i32) {
     if payload.len() == 5 {
-        i32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]])
+        (
+            payload[0] != 0,
+            i32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]),
+        )
     } else {
-        0
+        (false, 0)
     }
 }
 
@@ -212,19 +220,18 @@ pub(crate) fn resize_payload(cols: u16, rows: u16) -> Vec<u8> {
 /// subcommand). Tells the worker to drop its currently-attached clients.
 pub async fn detach(bs: &Babysit, session: Option<String>, json: bool) -> Result<()> {
     let id = session::resolve(bs, session).await?;
-    let path = bs.control_socket_path(&id);
-    let legacy = bs.legacy_control_socket_path(&id);
-    let mut stream = match UnixStream::connect(&path).await {
-        Ok(stream) => stream,
-        Err(_) => UnixStream::connect(&legacy)
-            .await
-            .with_context(|| format!("connecting to session {id}"))?,
-    };
-    stream.write_all(b"{\"op\":\"detach\"}\n").await?;
-    stream.flush().await?;
-    // Best-effort: drain the one-line response.
-    let mut buf = [0u8; 256];
-    let _ = stream.read(&mut buf).await;
+    let response = crate::sub::request(bs, &id, &crate::control::Request::Detach)
+        .await
+        .with_context(|| format!("detaching clients of session {id}"))?;
+    if !response.ok {
+        return Err(anyhow!(
+            "detaching clients of session {id}: {}",
+            response
+                .error
+                .as_deref()
+                .unwrap_or("the session refused the request")
+        ));
+    }
     if json {
         println!("{}", serde_json::json!({ "detached": true }));
     } else {
@@ -271,7 +278,7 @@ pub async fn attach_from(bs: &Babysit, session: Option<String>, start: Start) ->
 /// Ctrl-\), or `babysit detach` kicks us off. Returns the wrapped command's
 /// exit code on exit, else 0.
 ///
-/// Does not pre-check that the session exists: `connect_retry` waits for the
+/// Does not pre-check that the session exists: `connect_session` waits for the
 /// worker to bind its socket, so this is safe to call right after spawning a
 /// worker (the `babysit run` path) before the session dir is written.
 pub async fn attach_to(bs: &Babysit, id: String) -> Result<i32> {
@@ -281,15 +288,15 @@ pub async fn attach_to(bs: &Babysit, id: String) -> Result<i32> {
 /// `since`: stream only output from this raw-log offset on, without the
 /// backlog replay.
 async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i32> {
-    let stream = match connect_retry(bs, &id).await? {
-        Some(s) => s,
+    let mut stream = match connect_session(bs, &id, ATTACH_CONNECT_PATIENCE).await? {
+        Connection::Connected(stream) => stream,
         // Session already finished before we could attach: print whatever the
         // log captured and report the recorded exit code.
-        None => return fallback_finished(bs, &id, since).await,
+        Connection::Finished => return fallback_finished(bs, &id, since).await,
+        Connection::SupervisorGone => return Err(supervisor_gone(&id)),
     };
 
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let mut stream = stream;
     let mut hello = serde_json::json!({"op": "attach", "cols": cols, "rows": rows, "protocol": 1});
     if let Some(since) = since {
         hello["since"] = since.into();
@@ -298,17 +305,47 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
     stream.write_all(hello.as_bytes()).await?;
     stream.flush().await?;
 
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    let stdout_is_terminal = std::io::stdout().is_terminal();
+    let session_tty = session::read_tty(bs, &id).await.unwrap_or(true);
+
+    // Registered before raw mode is entered: from here on these signals end
+    // the attach through the normal path, which restores the terminal.
+    let mut winch = signal(SignalKind::window_change())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+
     // Raw mode only when stdin is a real terminal (skipped under pipes/tests).
-    let _raw = if std::io::stdin().is_terminal() {
+    let raw = if stdin_is_terminal {
         RawGuard::enter().ok()
     } else {
         None
+    };
+    // A `--no-tty` session's output has bare `\n` line ends. In raw mode the
+    // terminal no longer turns them into `\r\n` (output processing is off),
+    // so translate them as a PTY would have, like the worker does for its
+    // virtual screen. Piped stdout gets the bytes unchanged.
+    let translate_newlines = raw.is_some() && stdout_is_terminal && !session_tty;
+    // Terminal cleanup is written only to a terminal: piped stdout carries
+    // the session's output and nothing else.
+    let clean_terminal = stdout_is_terminal;
+    let show = |bytes: &[u8]| -> bool {
+        if translate_newlines {
+            stdout_closed(&crate::render::onlcr(bytes))
+        } else {
+            stdout_closed(bytes)
+        }
     };
 
     let (rd, mut wr) = stream.into_split();
     // Cancel-safe: input and timers win the select below mid-frame.
     let mut frames = FrameReader::new(rd);
     let mut stdin_open = true;
+    // False once a write to the session failed: the worker closed the
+    // connection (it sent EXIT or DETACHED, which may still be unread). Input
+    // and resizes are then dropped, and frames are read until EXIT, DETACHED
+    // or EOF, so the exit code is not lost.
+    let mut input_open = true;
 
     // Blocking stdin lives on a std thread; it streams chunks to the async
     // side over a channel.
@@ -330,17 +367,19 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
         }
     });
 
-    let mut winch = signal(SignalKind::window_change())?;
     // Carries a first Ctrl-\ and partial enhanced-key escape sequences across
-    // stdin chunks. A short timeout keeps a lone Escape responsive.
-    let mut detach_filter = DetachFilter::default();
+    // stdin chunks. A short timeout keeps a lone Escape responsive. Only for a
+    // terminal: piped stdin is data, forwarded byte for byte, and the hotkey
+    // and escape handling would swallow or regroup it.
+    let mut detach_filter = stdin_is_terminal.then(DetachFilter::default);
     let escape_timeout = tokio::time::sleep(Duration::from_secs(24 * 60 * 60));
     tokio::pin!(escape_timeout);
     let exit_code: i32;
-    // Whether we left the session running (detached / worker vanished) vs the
-    // command actually exiting. On the former the wrapped program is still
-    // holding terminal modes (alt-screen, enhanced keyboard, …) that it never
-    // tore down for us, so we clean the terminal ourselves afterwards.
+    // Whether the wrapped program may still hold terminal modes (alt-screen,
+    // enhanced keyboard, …) that it never tore down for us: we left it
+    // running (detached, worker vanished, the client got SIGTERM or SIGHUP)
+    // or a signal killed it (`kill`, `--timeout`, `--idle-timeout`). Then we
+    // clean the terminal ourselves afterwards.
     let mut restore_terminal = false;
     // Nothing is sent until the session has read the hello line. The client
     // writes the hello and then input as separate frames; a session that is
@@ -358,16 +397,21 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                 Ok(Some((S_READY, _))) => ready = true,
                 Ok(Some((S_OUTPUT, payload))) => {
                     ready = true;
-                    if stdout_closed(&payload) { exit_code = STDOUT_CLOSED_EXIT; break; }
+                    if show(&payload) { exit_code = STDOUT_CLOSED_EXIT; break; }
                 }
                 Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
                     ready = true;
-                    if stdout_closed(&payload[8..]) { exit_code = STDOUT_CLOSED_EXIT; break; }
+                    if show(&payload[8..]) { exit_code = STDOUT_CLOSED_EXIT; break; }
                 }
                 Ok(Some((S_ERROR, payload))) => {
                     return Err(anyhow!("attach failed: {}", String::from_utf8_lossy(&payload)));
                 }
-                Ok(Some((S_EXIT, payload))) => { exit_code = parse_exit(&payload); break; }
+                Ok(Some((S_EXIT, payload))) => {
+                    let (signaled, code) = parse_exit_status(&payload);
+                    exit_code = code;
+                    restore_terminal = signaled;
+                    break;
+                }
                 Ok(Some((S_DETACHED, _))) => { exit_code = 0; restore_terminal = true; break; }
                 Ok(Some(_)) => ready = true,
                 Ok(None) | Err(_) if !ready => {
@@ -390,41 +434,81 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                     ATTACH_HANDSHAKE_TIMEOUT.as_secs()
                 ));
             },
+            // Read even after the input side closed, so the detach hotkey
+            // keeps working; the bytes are dropped then.
             chunk = stdin_rx.recv(), if stdin_open && ready => match chunk {
                 Some(bytes) => {
-                    let (forward, do_detach) = detach_filter.push(&bytes);
-                    if !forward.is_empty() {
-                        write_frame(&mut wr, C_INPUT, &forward).await?;
-                    }
+                    let Some(filter) = detach_filter.as_mut() else {
+                        send_input(&mut wr, &mut input_open, C_INPUT, &bytes).await;
+                        continue;
+                    };
+                    let (forward, do_detach) = filter.push(&bytes);
+                    send_input(&mut wr, &mut input_open, C_INPUT, &forward).await;
                     if do_detach { exit_code = 0; restore_terminal = true; break; }
-                    if detach_filter.has_partial_escape() {
+                    if filter.has_partial_escape() {
                         escape_timeout.as_mut().reset(
                             tokio::time::Instant::now() + ESCAPE_SEQUENCE_TIMEOUT,
                         );
                     }
                 }
-                // stdin closed; keep streaming output.
-                None => stdin_open = false,
+                // stdin closed; keep streaming output. A held-back first
+                // Ctrl-\ or escape prefix is input too: send it.
+                None => {
+                    stdin_open = false;
+                    if let Some(filter) = detach_filter.as_mut() {
+                        let rest = filter.flush_partial_escape();
+                        send_input(&mut wr, &mut input_open, C_INPUT, &rest).await;
+                    }
+                }
             },
-            _ = &mut escape_timeout, if detach_filter.has_partial_escape() => {
-                let forward = detach_filter.flush_partial_escape();
-                if !forward.is_empty() {
-                    write_frame(&mut wr, C_INPUT, &forward).await?;
+            _ = &mut escape_timeout, if detach_filter.as_ref().is_some_and(DetachFilter::has_partial_escape) => {
+                if let Some(filter) = detach_filter.as_mut() {
+                    let forward = filter.flush_partial_escape();
+                    send_input(&mut wr, &mut input_open, C_INPUT, &forward).await;
                 }
             },
             _ = winch.recv(), if ready => {
                 if let Ok((c, r)) = crossterm::terminal::size() {
-                    write_frame(&mut wr, C_RESIZE, &resize_payload(c, r)).await?;
+                    send_input(&mut wr, &mut input_open, C_RESIZE, &resize_payload(c, r)).await;
                 }
+            }
+            _ = sigterm.recv() => {
+                exit_code = SIGNAL_EXIT_BASE + SignalKind::terminate().as_raw_value();
+                restore_terminal = true;
+                break;
+            }
+            _ = sighup.recv() => {
+                exit_code = SIGNAL_EXIT_BASE + SignalKind::hangup().as_raw_value();
+                restore_terminal = true;
+                break;
             }
         }
     }
 
-    if restore_terminal {
+    if restore_terminal && clean_terminal {
         restore_terminal_modes();
     }
+    drop(raw);
     Ok(exit_code)
 }
+
+/// Write one client frame to the session unless an earlier write failed.
+/// A failed write means the worker closed the connection; `open` turns false
+/// and later input is dropped, while the caller keeps reading frames.
+async fn send_input<W: AsyncWriteExt + Unpin>(
+    wr: &mut W,
+    open: &mut bool,
+    tag: u8,
+    payload: &[u8],
+) {
+    if *open && !payload.is_empty() && write_frame(wr, tag, payload).await.is_err() {
+        *open = false;
+    }
+}
+
+/// Exit codes for a client ended by a signal: what a shell reports for a
+/// process killed by it (128 + signal number).
+const SIGNAL_EXIT_BASE: i32 = 128;
 
 /// Exit code when stdout's reader went away: what a shell reports for a
 /// process killed by SIGPIPE (128 + 13).
@@ -457,29 +541,93 @@ pub(crate) fn restore_terminal_modes() {
     let _ = out.flush();
 }
 
-/// Connect to the worker's socket, retrying briefly while it binds. Returns
-/// `Ok(None)` if the session has already reached a terminal state (so the
-/// caller should fall back to the on-disk log + status).
-pub(crate) async fn connect_retry(bs: &Babysit, id: &str) -> Result<Option<UnixStream>> {
+/// How long an attach waits for a session's worker to bind its socket.
+pub(crate) const ATTACH_CONNECT_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Outcome of [`connect_session`].
+pub(crate) enum Connection {
+    /// Connected to the worker's control socket.
+    Connected(UnixStream),
+    /// The session reached a terminal state; no socket is coming. Its log and
+    /// status on disk are final.
+    Finished,
+    /// The session is recorded as live, but its supervisor process is gone
+    /// (it crashed or was killed), so no socket is coming either.
+    SupervisorGone,
+}
+
+impl Connection {
+    /// The stream, or the error a one-shot request reports for a session that
+    /// cannot be reached.
+    pub(crate) fn stream(self, id: &str) -> Result<UnixStream> {
+        match self {
+            Connection::Connected(stream) => Ok(stream),
+            Connection::Finished => Err(anyhow!("session {id} is no longer running")),
+            Connection::SupervisorGone => Err(supervisor_gone(id)),
+        }
+    }
+}
+
+pub(crate) fn supervisor_gone(id: &str) -> anyhow::Error {
+    anyhow!("session {id} supervisor is not running")
+}
+
+/// Connect to a session's control socket, retrying for up to `patience`
+/// while the worker is still binding it (fork, exec and PTY spawn right after
+/// `run`). Stops retrying as soon as the session is finished or its
+/// supervisor is dead. Probes the legacy socket location too, so upgraded
+/// clients reach older workers.
+pub(crate) async fn connect_session(
+    bs: &Babysit,
+    id: &str,
+    patience: Duration,
+) -> Result<Connection> {
+    const RETRY: Duration = Duration::from_millis(40);
     let paths = [
         bs.control_socket_path(id),
         bs.legacy_control_socket_path(id),
     ];
-    for _ in 0..75 {
+    let deadline = tokio::time::Instant::now() + patience;
+    let mut last_error = None;
+    loop {
         for path in &paths {
-            if let Ok(stream) = UnixStream::connect(path).await {
-                return Ok(Some(stream));
+            match UnixStream::connect(path).await {
+                Ok(stream) => return Ok(Connection::Connected(stream)),
+                Err(error) => last_error = Some(error),
             }
         }
-        if session_finished(bs, id).await {
-            return Ok(None);
+        if let Some(outcome) = unreachable_session(bs, id).await {
+            return Ok(outcome);
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        if tokio::time::Instant::now() + RETRY > deadline {
+            break;
+        }
+        tokio::time::sleep(RETRY).await;
     }
-    if session_finished(bs, id).await {
-        Ok(None)
-    } else {
-        Err(anyhow!("could not connect to session {id}"))
+    let error = last_error.unwrap_or_else(|| std::io::ErrorKind::NotFound.into());
+    Err(anyhow::Error::new(error).context(format!(
+        "could not connect to session {id} (control sockets {} or {})",
+        paths[0].display(),
+        paths[1].display()
+    )))
+}
+
+/// Why session `id` will never bind its socket, if that is known: it
+/// finished, or its supervisor died while the session is recorded as live.
+async fn unreachable_session(bs: &Babysit, id: &str) -> Option<Connection> {
+    let status = session::read_status(bs, id).await.ok()?;
+    if status.state.is_terminal() {
+        return Some(Connection::Finished);
+    }
+    let meta = session::read_meta(bs, id).await.ok()?;
+    if session::is_pid_alive(meta.babysit_pid) {
+        return None;
+    }
+    // The worker writes its terminal state before it exits; read the status
+    // again so a worker that just finished is not reported as dead.
+    match session::read_status(bs, id).await {
+        Ok(status) if status.state.is_terminal() => Some(Connection::Finished),
+        _ => Some(Connection::SupervisorGone),
     }
 }
 
@@ -504,18 +652,23 @@ fn exit_code_from_status(status: Option<Status>) -> i32 {
     }
 }
 
-/// The session finished before we attached: dump the captured log and return
-/// the recorded exit code, so `babysit run -- <quick cmd>` still behaves.
+/// The session finished before we attached: print the captured log and
+/// return the recorded exit code, so `babysit run -- <quick cmd>` still
+/// behaves. Like a live attach, output starts at `since`, or else replays at
+/// most the last [`BACKLOG_CAP`] bytes; it is streamed, not loaded whole.
 async fn fallback_finished(bs: &Babysit, id: &str, since: Option<u64>) -> Result<i32> {
-    if let Ok(bytes) = tokio::fs::read(bs.output_log_path(id)).await {
-        use std::io::Write;
-        let start = since
-            .and_then(|offset| usize::try_from(offset).ok())
-            .unwrap_or(0)
-            .min(bytes.len());
-        let mut out = std::io::stdout();
-        let _ = out.write_all(&bytes[start..]);
-        let _ = out.flush();
+    if let Ok(mut file) = tokio::fs::File::open(bs.output_log_path(id)).await {
+        let len = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+        let start = match since {
+            Some(offset) => offset.min(len),
+            None => len.saturating_sub(BACKLOG_CAP as u64),
+        };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+            let mut out = tokio::io::stdout();
+            // Best effort, as before: a reader that went away just ends it.
+            let _ = tokio::io::copy(&mut file.take(len - start), &mut out).await;
+            let _ = out.flush().await;
+        }
     }
     Ok(recorded_exit_code(bs, id).await)
 }
