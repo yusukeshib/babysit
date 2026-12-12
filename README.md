@@ -183,8 +183,12 @@ dials the peer, so it must run on the client too.
   chunk, so streamed output such as `attach` and `log --follow` arrives
   without delay) when both ends run 0.24 or later; older peers on either
   side keep working uncompressed.
-- **Current limits of tailscale-rs:** all traffic goes through DERP relays.
-  After a peer's serve restarts, connections to it can fail for about a
+- **Paths:** traffic goes directly between the two nodes over UDP when
+  NAT traversal succeeds (as between a Mac on a home network and a GCP
+  VM), and through DERP relays otherwise, with more latency and less
+  throughput. tailscale-rs still calls its NAT traversal a work in
+  progress, so it falls back to DERP in more cases than Tailscale does.
+- **Current limits of tailscale-rs:** after a peer's serve restarts, connections to it can fail for about a
   minute before they recover on their own.
 
 `babysit hosts` lists the babysit nodes you can reach (same owner, untagged)
