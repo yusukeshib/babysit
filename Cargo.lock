@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "babysit"
-version = "0.24.8"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "chrono",
