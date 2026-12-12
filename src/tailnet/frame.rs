@@ -100,27 +100,32 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -
 }
 
 /// Read one frame. `Ok(None)` means the stream ended cleanly between frames.
+/// The 5-byte header is read in one call when the reader has it, so a
+/// buffered reader serves a whole frame in two reads.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>> {
-    let mut kind = [0u8; 1];
-    if reader.read(&mut kind).await? == 0 {
+    let mut header = [0u8; 5];
+    let first = reader.read(&mut header).await?;
+    if first == 0 {
         return Ok(None);
     }
-    let mut len = [0u8; 4];
-    reader.read_exact(&mut len).await?;
-    let len = u32::from_be_bytes(len) as usize;
+    reader.read_exact(&mut header[first..]).await?;
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len > MAX_PAYLOAD {
         bail!("frame payload too large: {len} bytes");
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
     Ok(Some(Frame {
-        kind: kind[0],
+        kind: header[0],
         payload,
     }))
 }
 
 /// Read one `\n`-terminated line byte by byte, so nothing past it is consumed
 /// (the rest of the stream is frames or a raw relay). Bounded to 1 MiB.
+/// Each byte is one read call: on a stream where reads are expensive (the
+/// tailnet netstack), wrap it in a `BufReader` and keep reading the frames
+/// that follow through the same buffer.
 pub async fn read_line<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<String>> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -189,6 +194,50 @@ mod tests {
         a.write_all(&[STDOUT, 0, 0, 0, 9, b'x']).await.unwrap();
         drop(a);
         assert!(read_frame(&mut b).await.is_err());
+    }
+
+    /// Counts read calls on the wrapped reader.
+    struct Counting<R> {
+        inner: R,
+        reads: usize,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Counting<R> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.reads += 1;
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    /// A frame header takes one read, not a 1-byte and a 4-byte one.
+    #[tokio::test]
+    async fn a_frame_takes_two_reads() {
+        let mut bytes = Vec::new();
+        for payload in [&b"abc"[..], b"", b"xyz"] {
+            let frame = Frame::new(STDOUT, payload.to_vec());
+            write_frame(&mut bytes, &frame).await.unwrap();
+        }
+        let mut reader = Counting {
+            inner: &bytes[..],
+            reads: 0,
+        };
+        for _ in 0..3 {
+            read_frame(&mut reader).await.unwrap().unwrap();
+        }
+        // One for each header and non-empty payload, one for the clean EOF.
+        assert!(read_frame(&mut reader).await.unwrap().is_none());
+        assert_eq!(reader.reads, 3 + 2 + 1);
+    }
+
+    /// A header cut short is still an error, not a clean EOF.
+    #[tokio::test]
+    async fn a_cut_header_is_an_error() {
+        let mut reader = &[STDOUT, 0, 0][..];
+        assert!(read_frame(&mut reader).await.is_err());
     }
 
     #[tokio::test]

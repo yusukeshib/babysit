@@ -11,10 +11,13 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+
+/// Read buffer for the exec stream (see `serve`).
+const READ_BUFFER: usize = 64 * 1024;
 
 /// Exit code for any transport failure, like ssh.
 pub const TRANSPORT_FAILURE: i32 = 255;
@@ -140,7 +143,10 @@ pub async fn serve<S>(stream: S, exe: &Path, keepalive: Keepalive) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let (mut read_half, write_half) = tokio::io::split(stream);
+    let (read_half, write_half) = tokio::io::split(stream);
+    // Every read on a netstack stream is a round trip to its actor: read the
+    // header line and the frames after it through one buffer.
+    let mut read_half = BufReader::with_capacity(READ_BUFFER, read_half);
     let header = tokio::time::timeout(keepalive.timeout, frame::read_line(&mut read_half))
         .await
         .context("timed out waiting for the exec header")??
@@ -337,7 +343,7 @@ where
         }
     }
 
-    let mut incoming = spawn_frame_reader(read_half);
+    let mut incoming = spawn_frame_reader(BufReader::with_capacity(READ_BUFFER, read_half));
     let mut ticker = tokio::time::interval(keepalive.interval);
     let mut last_seen = Instant::now();
     // One zstd stream per output, started by its first compressed frame.
@@ -763,6 +769,84 @@ mod tests {
             assert_eq!(session.await.unwrap(), 0);
             server.await.unwrap().unwrap();
         }
+    }
+
+    /// A stream that counts the read calls made on it.
+    struct CountingStream {
+        inner: UnixStream,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CountingStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Reads on a netstack stream are actor round trips: a long header (and
+    /// the frames after it) must not cost one read per byte.
+    #[tokio::test]
+    async fn the_server_reads_the_header_and_frames_through_a_buffer() {
+        let (server, client_end) = UnixStream::pair().unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = CountingStream {
+            inner: server,
+            reads: reads.clone(),
+        };
+        let server = tokio::spawn(async move {
+            serve(counted, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+        });
+        let padding = "x".repeat(20_000);
+        let script = format!(": {padding}; cat >/dev/null; echo done");
+        let (code, out, _) = {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = client(
+                client_end,
+                &header(&script),
+                Some(&b"input\n"[..]),
+                &mut out,
+                &mut err,
+                Keepalive::default(),
+            )
+            .await;
+            (code, out, err)
+        };
+        server.await.unwrap().unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out, b"done\n");
+        let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reads < 100, "{reads} reads for a 20 kB header");
     }
 
     #[tokio::test]
