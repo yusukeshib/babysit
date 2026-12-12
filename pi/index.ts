@@ -49,7 +49,7 @@ import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents";
 import { RegistryChannel } from "./registry-channel";
-import installSelfReaper from "./self-reap";
+import installSelfReaper, { parseDuration, parseDurationMs, reapGraceMs } from "./self-reap";
 import {
 	ACTIVE_LEASE_PREFIX,
 	AUTOMATIC_GC_INTERVAL_MS,
@@ -338,16 +338,20 @@ function bs(
 			? (opts.maxStdoutBytes ?? 32_000)
 			: undefined;
 		let truncated = false;
-		child.stdout?.on("data", (d) => {
-			stdout += d.toString();
+		// Decode across chunk boundaries: decoding each pipe chunk on its own
+		// splits a multibyte character that straddles two chunks into U+FFFD.
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
+		child.stdout?.on("data", (d: string) => {
+			stdout += d;
 			// Drain output but bound log/screen memory even for a huge single line.
 			if (stdoutBound !== undefined && Buffer.byteLength(stdout) > stdoutBound) {
 				stdout = Buffer.from(stdout).subarray(-stdoutBound).toString("utf8").replace(/^\uFFFD+/, "");
 				truncated = true;
 			}
 		});
-		child.stderr?.on("data", (d) => {
-			stderr += d.toString();
+		child.stderr?.on("data", (d: string) => {
+			stderr += d;
 		});
 		child.on("error", (e) => {
 			const installHint = babysitSpawnInstallHint(e);
@@ -700,7 +704,24 @@ async function listSessions(
 		return [];
 	});
 	await Promise.all([...new Set(known.map(({ host }) => host))].map(async (host) => {
-		const tracked = known.filter((entry) => entry.host === host);
+		let tracked = known.filter((entry) => entry.host === host);
+		if (options.poll) {
+			// The poller never needs a finished session with nothing left to
+			// deliver, even before it has observed it once (settledSessionIds
+			// starts empty, for example when a Pi session is resumed).
+			tracked = tracked.filter(({ meta }) => !(isResolvedState(meta.remoteTerminalState) && isSettledSession(meta)));
+			if (tracked.length === 0) return;
+		} else if (!options.ids) {
+			// A full listing reports a persisted terminal state as is: it is final,
+			// and contacting a host that only has finished sessions (perhaps one
+			// that has since gone away) could stall every listing for the
+			// registry connect timeout. Targeted lookups still contact it.
+			for (const { id, meta } of tracked) {
+				if (isResolvedState(meta.remoteTerminalState)) sessions.push(persistedSession(id, host, meta)!);
+			}
+			tracked = tracked.filter(({ meta }) => !isResolvedState(meta.remoteTerminalState));
+			if (tracked.length === 0) return;
+		}
 		const backoff = hostBackoff.get(host);
 		if (options.poll && backoff && Date.now() < backoff.nextAt) {
 			const retry = Math.ceil((backoff.nextAt - Date.now()) / 1000);
@@ -814,6 +835,20 @@ async function statusOf(id: string): Promise<BsSession | null> {
 	return (await lookupStatus(id)).session;
 }
 
+/**
+ * Why a tool cannot act on `id`, or null when it is a session of this Pi
+ * session. Commands run with `-s <id>` against the host's registry, which is
+ * shared with other Pi sessions and manual use, so an untracked id would reach
+ * a session this Pi session does not own.
+ */
+export function untrackedSessionError(id: string): string | null {
+	if (trackedMetadata([id]).length > 0) return null;
+	const owner = trackedMetadata().find((entry) => babysitIdOf(entry.id, entry.meta) === id);
+	return owner
+		? `${id} is the babysit id of session ${owner.id}; the tools take the session id "${owner.id}".`
+		: `No session ${id} in this Pi session. Tools act only on sessions started here; list them with babysit_check { description, state: "all" }.`;
+}
+
 export function validateKillResponse(stdout: string): string | null {
 	try {
 		const response = JSON.parse(stdout);
@@ -904,7 +939,7 @@ export function terminatedOnQuit(
 ): boolean {
 	if (policy === "terminate" || !meta) return true;
 	if (meta.timeoutMs !== undefined) return false;
-	return meta.kind !== "subagent" || parseDurMs(meta.reapAfter) === null;
+	return meta.kind !== "subagent" || reapGraceMs(meta.reapAfter) === null;
 }
 
 async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
@@ -918,11 +953,16 @@ async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
 		const tracked = new Set(trackedMetadata().map(({ id, meta }) => babysitIdOf(id, meta)));
 		const local = await registrySnapshot(LOCAL_HOST, currentNamespace());
 		if (local.error) console.error(`Babysit shutdown cleanup unknown on ${hostLabel(LOCAL_HOST)}: ${local.error}`);
-		for (const session of local.sessions) {
-			if (session.state !== "running" || tracked.has(session.id)) continue;
-			const result = await bs(["kill", "-s", session.id, "--json"]);
-			if (result.code !== 0) console.error(`Cleanup failed for untracked ${session.id}: ${result.stderr.trim()}`);
-		}
+		// Concurrently, like the tracked sessions below, so quitting does not
+		// wait for one kill after another.
+		await Promise.allSettled(
+			local.sessions
+				.filter((session) => session.state === "running" && !tracked.has(session.id))
+				.map(async (session) => {
+					const result = await bs(["kill", "-s", session.id, "--json"]);
+					if (result.code !== 0) console.error(`Cleanup failed for untracked ${session.id}: ${result.stderr.trim()}`);
+				}),
+		);
 	} catch (error) {
 		console.error(`Babysit shutdown cleanup unknown: ${error instanceof Error ? error.message : String(error)}`);
 		return;
@@ -942,7 +982,8 @@ async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
 				}
 				const result = await bs(["kill", "-s", session.id, "--json"]);
 				const terminal = await awaitConfirmedTermination(session.id);
-				if (!terminal || !isConfirmedTerminalState(terminal.state)) {
+				// `dead` has no live worker left, as for babysit_kill.
+				if (!terminal || !(isConfirmedTerminalState(terminal.state) || terminal.state === "dead")) {
 					console.error(`Cleanup unverified for ${session.id} on ${hostLabel(session.host ?? LOCAL_HOST)}: ${result.stderr || "terminal state unavailable"}`);
 					return;
 				}
@@ -1226,6 +1267,9 @@ export function runGcWorker(options: BabysitGcOptions): Promise<BabysitGcResult>
 		});
 		let stdout = "";
 		let stderr = "";
+		// Root names in the result may be non-ASCII; decode across chunks.
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
 		child.stdout?.on("data", (data) => {
 			stdout += data;
 		});
@@ -1247,23 +1291,26 @@ export function runGcWorker(options: BabysitGcOptions): Promise<BabysitGcResult>
 	});
 }
 
-function cleanupMessageTempDirs(id: string, meta: Meta, agentEnds: number): void {
-	if (!meta.messageTempDirs?.length) return;
-	const keep: NonNullable<Meta["messageTempDirs"]> = [];
-	for (const entry of meta.messageTempDirs) {
-		if (entry.afterAgentEnd > agentEnds) {
-			keep.push(entry);
-			continue;
+/**
+ * One-time cleanup at session start of the task-message temp directories that
+ * pi-babysit versions before inline tasks recorded in `messageTempDirs`.
+ * Nothing records them any more. A worker that has stopped (persisted terminal
+ * state) cannot read them again, so they are removed with the field; a session
+ * still running keeps them until a later start finds it stopped.
+ */
+function cleanupLegacyMessageTempDirs(): void {
+	for (const { id, meta } of trackedMetadata()) {
+		if (!meta.messageTempDirs?.length || !isResolvedState(meta.remoteTerminalState)) continue;
+		for (const entry of meta.messageTempDirs) {
+			try {
+				fs.rmSync(entry.dir, { recursive: true, force: true });
+			} catch {
+				/* best-effort */
+			}
 		}
-		try {
-			fs.rmSync(entry.dir, { recursive: true, force: true });
-		} catch {
-			/* best-effort */
-		}
+		delete meta.messageTempDirs;
+		writeMeta(id, meta);
 	}
-	if (keep.length > 0) meta.messageTempDirs = keep;
-	else delete meta.messageTempDirs;
-	writeMeta(id, meta);
 }
 
 export function shouldDeliverProcessCompletion(
@@ -1364,7 +1411,7 @@ async function sendRpc(
 	id: string,
 	cmd: Record<string, unknown>,
 ): Promise<{ offset: number } | { error: string }> {
-	const r = await bs(["send", "-s", id, "--json", JSON.stringify(cmd)]);
+	const r = await bs(["send", "-s", id, "--json", "--", JSON.stringify(cmd)]);
 	if (r.code !== 0) return { error: r.stderr || r.stdout || "send failed" };
 	try {
 		return { offset: JSON.parse(r.stdout).offset as number };
@@ -1550,6 +1597,7 @@ async function expectRpcResponse(
 			String(from),
 			"--timeout",
 			remainingMs === undefined ? timeout : `${remainingMs}ms`,
+			"--",
 			rpcResponsePattern(command),
 		],
 		{ signal },
@@ -1590,14 +1638,12 @@ async function expectRpcResponse(
 	}
 }
 
-// "5m" / "30s" / "2h" → milliseconds (null = no limit).
-function parseDurMs(s?: string): number | null {
-	if (!s || s === "none" || s === "0") return null;
-	const m = /^(\d+)(ms|s|m|h)?$/.exec(s.trim());
-	if (!m) return null;
-	const n = Number(m[1]);
-	const u = m[2] ?? "s";
-	return n * (u === "ms" ? 1 : u === "s" ? 1000 : u === "m" ? 60_000 : 3_600_000);
+// "5m" / "30s" / "2h" / "1d" → milliseconds (null = no limit, or not a
+// duration). The grammar is the shared one in self-reap.ts.
+export function parseDurMs(s?: string): number | null {
+	const value = s?.trim().toLowerCase();
+	if (!value || value === "none" || value === "0") return null;
+	return parseDurationMs(value);
 }
 
 const QUICK_COMMAND_GRACE_MS = parseDurMs(process.env.PI_BABYSIT_QUICK_GRACE ?? "2s") ?? 2_000;
@@ -1630,7 +1676,7 @@ const SUBAGENT_BUDGET_GRACE_MS =
 const SUBAGENT_REAP_AFTER =
 	process.env.PI_BABYSIT_REAP_AFTER ?? process.env.PI_SUBAGENT_REAP_AFTER ?? "120s";
 export function subagentReuseHint(reapAfter = SUBAGENT_REAP_AFTER): string {
-	return ["0", "off", "none"].includes(reapAfter)
+	return reapGraceMs(reapAfter) === null
 		? "Session remains available until its absolute timeout."
 		: `Session remains available for follow-ups during the ${reapAfter} idle grace.`;
 }
@@ -1672,7 +1718,8 @@ async function searchLog(
 	signal?: AbortSignal,
 	maxBytes = TAIL_MAX_BYTES,
 ): Promise<{ text: string; error?: string }> {
-	const result = await bs(["log", "-s", id, "--grep", pattern, "--tail", String(maxLines)], { signal });
+	// `--grep=` keeps a pattern that starts with `-` from being read as an option.
+	const result = await bs(["log", "-s", id, `--grep=${pattern}`, "--tail", String(maxLines)], { signal });
 	if (signal?.aborted) return { text: "", error: "Log search was interrupted." };
 	return result.code === 0
 		? { text: clip(result.stdout.trimEnd(), maxBytes) }
@@ -1693,13 +1740,26 @@ export function shouldInlineCompleteOutput(outputBytes: number, maxBytes: number
 	return maxBytes > 0 && outputBytes <= maxBytes;
 }
 
+/**
+ * Whether a log of `rawBytes` (with ANSI escapes) is too large for its
+ * ANSI-stripped output to fit `maxBytes`, so it is not read at all. Stripping
+ * can shrink terminal output a lot, hence the generous margin; reading a
+ * multi-gigabyte log only to find it does not fit held up every completion.
+ */
+export function rawLogExceedsInlineLimit(rawBytes: number | undefined, maxBytes: number): boolean {
+	return typeof rawBytes === "number" && rawBytes > Math.max(1_048_576, maxBytes * 64);
+}
+
 /** The complete output when it fits the inline limit; otherwise where to read it. */
 async function inlineOutput(
 	id: string,
-	_status: BsSession,
+	status: BsSession,
 	maxBytes = INLINE_OUTPUT_MAX_BYTES,
 ): Promise<string> {
 	if (maxBytes <= 0) return "\nOutput omitted (inline limit 0).";
+	if (rawLogExceedsInlineLimit(status.output_bytes, maxBytes)) {
+		return `\nOutput omitted (exceeds inline limit ${maxBytes} bytes).`;
+	}
 	const result = await readSessionLog(id, undefined, undefined, maxBytes + 1);
 	if (result.code !== 0) return `\nOutput unavailable: ${clip(result.stderr || result.stdout, maxBytes)}`;
 	const output = result.stdout.trimEnd();
@@ -1728,7 +1788,7 @@ async function selectedProcessOutput(
 	const lines = Math.min(Math.max(1, Math.floor(selection.lines ?? 30)), 200);
 	if (selection.pattern) {
 		const result = await searchLog(id, selection.pattern, lines, signal, maxBytes);
-		if (result.error) return `\nOutput filter failed: ${result.error}`;
+		if (result.error) return `\nOutput filter failed (returnPattern is a Rust regex): ${result.error}`;
 		const body = result.text || `(no output matching /${selection.pattern}/)`;
 		return `\n\nSelected output /${selection.pattern}/:\n${clip(body, maxBytes)}`;
 	}
@@ -2015,6 +2075,7 @@ type ParkedMessage = {
 		status?: string | { id?: string; state?: string };
 		results?: Array<{ id?: string; kind?: string }>;
 		first?: { id?: string; kind?: string };
+		alsoFinished?: Array<{ id?: string; kind?: string }>;
 	};
 };
 
@@ -2039,7 +2100,7 @@ function isParkedMessages(messages: ParkedMessage[] | undefined): boolean {
 			) {
 				addTerminal(status.id);
 			}
-			for (const result of message.details?.results ?? []) {
+			for (const result of [...(message.details?.results ?? []), ...(message.details?.alsoFinished ?? [])]) {
 				if (result.kind === "exited" && typeof result.id === "string") addTerminal(result.id);
 			}
 			const first = message.details?.first;
@@ -2686,10 +2747,6 @@ function taskProgressOf(id: string): { progress: Progress; offset: number } {
 	if (currentMeta?.budgetKilled && currentMeta.budgetReason) {
 		cached.progress.errorMsg = `Subagent budget exceeded: ${currentMeta.budgetReason}`;
 	}
-	if (cached.progress.agentEnds > 0) {
-		const meta = currentMeta;
-		if (meta) cleanupMessageTempDirs(id, meta, cached.progress.agentEnds);
-	}
 	// If the writer was observed mid-record, let `babysit expect --since` start
 	// before that partial line so a split agent_settled marker cannot be missed.
 	return {
@@ -2738,15 +2795,11 @@ export function resolveRunTimeout(timeout: string | undefined, isSubagent: boole
 	}
 	// babysit also accepts empty/zero/off/never as infinite deadlines. Do not
 	// forward those aliases: unbounded execution must be an explicit "none".
-	const match = /^(\d+)\s*(ms|s|m|h|d)?$/.exec(value);
-	const amount = match ? Number(match[1]) : NaN;
-	const unit = match?.[2] ?? "s";
-	const multipliers: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
-	const multiplier = multipliers[unit]!;
-	if (!Number.isSafeInteger(amount * multiplier) || amount <= 0) {
+	const duration = parseDuration(value);
+	if (!duration || duration.ms <= 0) {
 		throw new Error('Invalid timeout: use a positive duration (e.g. "60s", "10m") or explicit "none" for a background run.');
 	}
-	return `${amount}${unit}`;
+	return `${duration.amount}${duration.unit}`;
 }
 
 interface ProcOpts {
@@ -2868,10 +2921,21 @@ async function launchRegisteredSession(
 	bsArgs: string[],
 ): Promise<{ ok: true } | { error: string }> {
 	const r = await bs(bsArgs, { host });
-	// Exit 255 is an SSH transport failure: the reply was lost, but the worker
-	// may have registered. The registry decides.
-	const recovered = r.code === 255 && (await registrySnapshot(host, namespace)).sessions.some((session) => session.id === id);
-	const launchError = recovered ? undefined :
+	// Exit 255 from a remote host (SSH or tailnet) is a transport failure: the
+	// reply was lost, but the worker may have registered. The registry decides.
+	// Only a remote host has a transport; any other failure, including babysit reporting that the
+	// command could not be started, is the CLI's final answer.
+	const registered = host !== LOCAL_HOST && r.code === 255
+		? (await registrySnapshot(host, namespace)).sessions.find((session) => session.id === id)
+		: undefined;
+	// babysit keeps a record of a command it could not start: exited, with the
+	// note "babysit: failed to start the command: <cause>". That is a failed
+	// launch, not a lost reply.
+	const notStarted = registered?.state === "exited" && registered.note && /failed to start the command/.test(registered.note)
+		? registered.note
+		: undefined;
+	const recovered = registered !== undefined && notStarted === undefined;
+	const launchError = recovered ? undefined : notStarted !== undefined ? notStarted :
 		r.code !== 0
 			? remoteVersionHint(host, (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and its state root is writable`)
 			: (() => {
@@ -2884,7 +2948,9 @@ async function launchRegisteredSession(
 	if (launchError) {
 		return {
 			error: `Launch on ${hostLabel(host)} failed and is not tracked: ${launchError}` +
-				(r.code === 255 ? `\nIf the host may still have started it, inspect it there: ${commandFor(host, "status", id)}` : ""),
+				(host !== LOCAL_HOST && r.code === 255 && notStarted === undefined
+					? `\nIf the host may still have started it, inspect it there: ${commandFor(host, "status", id)}`
+					: ""),
 		};
 	}
 	// Make every later snapshot include the new worker before it is tracked.
@@ -2935,11 +3001,15 @@ interface SubagentOpts {
 async function spawnSubagent(
 	opts: SubagentOpts,
 ): Promise<{ id: string; model?: string } | { error: string }> {
-	const reapAfter = opts.reapAfter?.trim() ?? SUBAGENT_REAP_AFTER;
-	if (opts.reapAfter !== undefined && !["0", "off", "none"].includes(reapAfter) &&
-		(!/^\d+(ms|s|m|h)?$/.test(reapAfter) || !Number.isFinite(parseDurMs(reapAfter)))) {
+	const requestedReapAfter = opts.reapAfter?.trim() ?? SUBAGENT_REAP_AFTER;
+	if (opts.reapAfter !== undefined && !["off", "none"].includes(requestedReapAfter.toLowerCase()) &&
+		parseDurationMs(requestedReapAfter) === null) {
 		return { error: "Invalid reapAfter: use a duration such as 30s or 5m, or none/off/0 to disable." };
 	}
+	// A zero duration disables reaping like "0". Hand the worker "none", which
+	// every pi-babysit version (including an older one on an SSH host) reads as
+	// disabled rather than as "exit right after the first settle".
+	const reapAfter = reapGraceMs(requestedReapAfter) === null ? "none" : requestedReapAfter;
 	validateProcessHost(opts.host);
 	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
 	const remote = host !== LOCAL_HOST;
@@ -3084,6 +3154,7 @@ async function spawnSubagent(
 		String(resp.offset),
 		"--timeout",
 		"500ms",
+		"--",
 		'(?m)^\\{"type":"(?:message_end|error|extension_error|agent_settled)"',
 	]);
 	if (startupProbe.code === 0) {
@@ -3301,7 +3372,8 @@ function attachCmd(id: string): string {
 
 interface WaitOutcome {
 	id: string;
-	kind: "done" | "exited" | "timeout" | "interrupted";
+	/** `error`: the wait itself failed (for example an invalid expect regex). */
+	kind: "done" | "exited" | "timeout" | "interrupted" | "error";
 	ok: boolean;
 	text: string;
 	status?: BsSession | null;
@@ -3783,10 +3855,15 @@ async function waitForExit(
 	expectPattern?: string,
 	outputSelection?: ProcessOutputSelection,
 ): Promise<WaitOutcome> {
-	const t = limitMs != null ? `${Math.ceil(limitMs / 1000)}s` : "0";
+	// "0" (and any zero duration) means no limit to babysit, so a finite limit
+	// is at least 1ms, kept in milliseconds so sub-second limits stay exact.
+	const t = limitMs != null ? `${Math.max(1, Math.ceil(limitMs))}ms` : "0";
+	/** Why `babysit expect` failed, other than a timeout or the session ending. */
+	let expectFailure: string | undefined;
 
 	if (expectPattern) {
-		const e = await bs(["expect", "-s", id, "--timeout", t, expectPattern], { signal });
+		// `--`: a pattern such as "--- PASS" is a regex, not an option.
+		const e = await bs(["expect", "-s", id, "--timeout", t, "--", expectPattern], { signal });
 		if (signal?.aborted) {
 			return { id, kind: "interrupted", ok: false, text: `wait for ${id} was interrupted.` };
 		}
@@ -3811,6 +3888,23 @@ async function waitForExit(
 				kind: "timeout",
 				ok: false,
 				text: `⏱ wait timed out; /${expectPattern}/ not seen in ${id} output yet (still running).`,
+				status: st0,
+			};
+		}
+		// babysit expect exits 1 both when the session ends first and on errors
+		// (an invalid Rust regex, a rejected argument); only the latter say so.
+		// Newer babysit says "worker died" when the worker vanished first.
+		if (e.code !== 124 && e.code !== 130 && !/ (?:ended|worker died) before matching /.test(e.stderr)) {
+			expectFailure = (e.stderr || e.stdout).trim() || `babysit expect exited ${e.code}`;
+		}
+		if (expectFailure && st0?.state === "running") {
+			return {
+				id,
+				kind: "error",
+				ok: false,
+				text:
+					`Waiting for /${expectPattern}/ in ${id} failed (the process is still running): ${expectFailure}\n` +
+					`The pattern is a Rust regex. Log: ${logPath(id)}`,
 				status: st0,
 			};
 		}
@@ -3870,6 +3964,13 @@ async function waitForExit(
 			status: st,
 		};
 	}
+	if (signal?.aborted) {
+		// Cancelled while confirming the exit (a losing `mode: "any"` waiter, an
+		// interrupt). Nobody may report this result, so leave the completion to
+		// the automatic notification instead of claiming it.
+		if (!expectPattern) updateWaitReservation(id, "abandon");
+		return { id, kind: "interrupted", ok: false, text: `wait for ${id} was interrupted.` };
+	}
 	if (expectPattern) suppressNotify(id);
 	else updateWaitReservation(id, "claim"); // the agent sees the exit here; don't notify again
 	const meta = readMeta(id);
@@ -3888,6 +3989,7 @@ async function waitForExit(
 				? "worker-dead: the babysit supervisor disappeared without an exit status"
 				: ok ? "completed successfully" : `exited with code ${st.exit_code ?? "?"}`) +
 			`${runtime ? ` after ${runtime}` : ""}${expectPattern ? ` before /${expectPattern}/ appeared` : ""}.` +
+			(expectFailure ? ` Waiting for the pattern failed: ${expectFailure}` : "") +
 			(workerDead
 				? " The supervisor disappeared without recording an exit; possible causes include host process cleanup, endpoint security, or a supervisor crash. The command may have started, so retry only if it is safe and idempotent."
 				: "") +
@@ -3953,6 +4055,24 @@ export function activeToolsWithoutDirectBash(activeTools: string[], allowDirectB
 	return allowDirectBash ? activeTools : activeTools.filter((name) => name !== "bash");
 }
 
+/**
+ * Whether a babysit_run call may join an automatic notification group: a
+ * background process run that ends the turn (no `continueAfterStart`) and
+ * ends on its own (a finite timeout). A grouped completion waits for every
+ * running member, so a `timeout: "none"` member (a server, a watcher) would
+ * withhold the others' completions indefinitely.
+ */
+export function joinsAutomaticNotificationGroup(args: Record<string, unknown>): boolean {
+	return (
+		typeof args.command === "string" &&
+		args.command.length > 0 &&
+		args.profile !== "subagent" &&
+		args.foreground !== true &&
+		args.continueAfterStart !== true &&
+		!(typeof args.timeout === "string" && args.timeout.trim().toLowerCase() === "none")
+	);
+}
+
 export function automaticNotificationGroup(entry: unknown): string | undefined {
 	const candidate = entry as {
 		id?: unknown;
@@ -3980,13 +4100,7 @@ export function automaticNotificationGroup(entry: unknown): string | undefined {
 		const existing = typeof args.notificationGroup === "string"
 			? args.notificationGroup.trim()
 			: "";
-		return (
-			typeof args.command === "string" &&
-			args.command.length > 0 &&
-			args.profile !== "subagent" &&
-			args.foreground !== true &&
-			(existing === "" || existing === group)
-		);
+		return joinsAutomaticNotificationGroup(args) && (existing === "" || existing === group);
 	});
 	return runs.length >= 2 ? group : undefined;
 }
@@ -4110,39 +4224,58 @@ export default function (pi: ExtensionAPI) {
 		if (declaredToolErrors.delete(event.toolCallId)) return { isError: true };
 	});
 
-	async function enforceSubagentBudgets(sessions: BsSession[]): Promise<void> {
-		// Independent workers must not serialize 3-second RPC probes and delay
-		// unrelated completion notifications. Per-session RPC locks still preserve
-		// ordering within each worker.
-		await Promise.all(
-			sessions
-				.filter((session) => session.state === "running")
-				.map((session) =>
-					withSessionRpcLock(session.id, async () => {
-						const meta = readMeta(session.id);
-						if (meta?.kind !== "subagent") return;
-						const now = Date.now();
-						const deadlineAt = subagentDeadline(meta);
-						const timeWarningDue =
-							meta.timeWarnedAt == null && subagentTimeWarningDue(deadlineAt, meta.timeoutMs, now);
-						const budgetActive = meta.budget !== undefined && !meta.budgetKilled;
-						if (!budgetActive && !timeWarningDue) return;
+	// Subagents whose budget/time enforcement from an earlier poll tick is still
+	// running (a steer acknowledgement, a verified kill).
+	const budgetEnforcementInFlight = new Set<string>();
 
-						let progress: Progress;
-						try {
-							progress = taskProgressOf(session.id).progress;
-						} catch {
-							return;
-						}
-						if (progress.done) return;
-						// A hard budget steer or kill supersedes the time warning.
-						if (budgetActive && (await enforceSubagentBudget(session.id, meta, progress, now))) return;
-						if (timeWarningDue && deadlineAt !== undefined) {
-							await warnSubagentTime(session.id, meta, deadlineAt, now);
-						}
-					}),
-				),
-		);
+	/**
+	 * Start budget and time-limit enforcement for running subagents. The poll
+	 * tick does not wait for it: a 3-second steer acknowledgement or a verified
+	 * kill must not delay unrelated notifications and status updates. A worker
+	 * still being handled from an earlier tick is skipped; per-session RPC locks
+	 * keep the order within each worker.
+	 */
+	function enforceSubagentBudgets(sessions: BsSession[]): Promise<void> {
+		return Promise.all(
+			sessions
+				.filter((session) => session.state === "running" && !budgetEnforcementInFlight.has(session.id))
+				.map(async (session) => {
+					budgetEnforcementInFlight.add(session.id);
+					try {
+						await enforceSubagentLimits(session);
+					} catch {
+						// Best effort; the next tick retries.
+					} finally {
+						budgetEnforcementInFlight.delete(session.id);
+					}
+				}),
+		).then(() => undefined);
+	}
+
+	function enforceSubagentLimits(session: BsSession): Promise<void> {
+		return withSessionRpcLock(session.id, async () => {
+			const meta = readMeta(session.id);
+			if (meta?.kind !== "subagent") return;
+			const now = Date.now();
+			const deadlineAt = subagentDeadline(meta);
+			const timeWarningDue =
+				meta.timeWarnedAt == null && subagentTimeWarningDue(deadlineAt, meta.timeoutMs, now);
+			const budgetActive = meta.budget !== undefined && !meta.budgetKilled;
+			if (!budgetActive && !timeWarningDue) return;
+
+			let progress: Progress;
+			try {
+				progress = taskProgressOf(session.id).progress;
+			} catch {
+				return;
+			}
+			if (progress.done) return;
+			// A hard budget steer or kill supersedes the time warning.
+			if (budgetActive && (await enforceSubagentBudget(session.id, meta, progress, now))) return;
+			if (timeWarningDue && deadlineAt !== undefined) {
+				await warnSubagentTime(session.id, meta, deadlineAt, now);
+			}
+		});
 	}
 
 	/** Applies cost/turn/tool/token budgets; returns true when a hard limit owns this tick. */
@@ -4297,8 +4430,17 @@ export default function (pi: ExtensionAPI) {
 
 		// Output loading above is asynchronous. Refresh sessions and metadata
 		// immediately before the single send so concurrent wait/kill calls and newly
-		// started notification-group members are honored.
-		const refreshed = await listSessions();
+		// started notification-group members are honored. Only the notified
+		// sessions and their group members are looked up, so an unrelated
+		// unreachable host cannot delay the notification.
+		const groups = new Set(ready.map(({ meta }) => meta.notificationGroup).filter((group) => group !== undefined));
+		const refreshIds = new Set(prepared.map((notice) => notice.id));
+		if (groups.size > 0) {
+			for (const { id, meta } of trackedMetadata()) {
+				if (meta.notificationGroup !== undefined && groups.has(meta.notificationGroup)) refreshIds.add(id);
+			}
+		}
+		const refreshed = await listSessions({ ids: [...refreshIds] });
 		const finalSessions = refreshed.sessions;
 		const metadataById = new Map<string, Meta>();
 		const notices = prepared.flatMap((notice) => {
@@ -4384,7 +4526,10 @@ export default function (pi: ExtensionAPI) {
 	let sessionStatus: string | undefined;
 	const refreshStatus = async (ctx: ExtensionContext, snapshot?: BsSession[]) => {
 		if (ctx.mode !== "tui") return;
-		const all = snapshot ?? (await listSessions()).sessions;
+		// The status line shows running sessions: the poller's view (pushed
+		// snapshots, unsettled sessions, backoff for failing hosts) is enough,
+		// and a full fresh listing would contact every registry ever used.
+		const all = snapshot ?? (await listSessions({ poll: true })).sessions;
 		const links = getCapabilities().hyperlinks;
 		const items = activeSessions(all, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionStatusItem => {
 			const meta = readMeta(session.id);
@@ -4533,6 +4678,7 @@ export default function (pi: ExtensionAPI) {
 		settledSessionIds.clear();
 		closeRegistryChannels();
 		hostBackoff.clear();
+		cleanupLegacyMessageTempDirs();
 		armPolling();
 		// Republish links once this machine's tailnet host is known.
 		selfHostChanged = () => runPollTick();
@@ -4611,7 +4757,8 @@ export default function (pi: ExtensionAPI) {
 					session.state === "running" || session.transportError || !settledSessionIds.has(session.id),
 			);
 			await syncTaskProgress(snapshot);
-			await enforceSubagentBudgets(snapshot);
+			// Not awaited: enforcement must not hold back this tick's notifications.
+			void enforceSubagentBudgets(snapshot);
 			await Promise.all([
 				notifyEndedProcesses(ctx, snapshot),
 				notifySettledSubagents(ctx, snapshot),
@@ -4670,16 +4817,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (event.toolName === "babysit_run") {
-			const input = event.input as {
-				command?: unknown;
-				profile?: unknown;
-				foreground?: unknown;
-				notificationGroup?: unknown;
-			};
+			const input = event.input as Record<string, unknown>;
 			if (
-				typeof input.command === "string" &&
-				input.profile !== "subagent" &&
-				input.foreground !== true &&
+				joinsAutomaticNotificationGroup(input) &&
 				(typeof input.notificationGroup !== "string" || input.notificationGroup.trim() === "")
 			) {
 				const group = automaticNotificationGroup(ctx.sessionManager.getLeafEntry());
@@ -4845,7 +4985,7 @@ export default function (pi: ExtensionAPI) {
 			notificationGroup: Type.Optional(
 				Type.String({
 					description:
-						"Process mode: defer automatic completion until every running process with this group has stopped, then send one batched notification. Sibling background runs are auto-grouped when omitted.",
+						"Process mode: defer automatic completion until every running process with this group has stopped, then send one batched notification. Requires a finite timeout. Sibling background runs with a finite timeout and without continueAfterStart are auto-grouped when omitted.",
 				}),
 			),
 			continueAfterStart: Type.Optional(
@@ -4914,6 +5054,16 @@ export default function (pi: ExtensionAPI) {
 					details: {},
 				};
 			}
+			if (params.notificationGroup?.trim() && timeout === "none") {
+				return {
+					content: [{
+						type: "text",
+						text: "`notificationGroup` requires a finite timeout: a group is notified only after every member stops, so a `timeout: \"none\"` member would hold back the others' completions indefinitely.",
+					}],
+					isError: true,
+					details: {},
+				};
+			}
 			if (isSubagent && params.lifecycle) {
 				return {
 					content: [{ type: "text", text: "`lifecycle` is available only in process mode." }],
@@ -4959,17 +5109,9 @@ export default function (pi: ExtensionAPI) {
 			// --- process mode ---
 			if (!isSubagent) {
 				const lifecycle = resolveProcessLifecycle(params.lifecycle, waitsInline);
-				if (params.returnPattern) {
-					try {
-						new RegExp(params.returnPattern);
-					} catch (error) {
-						return {
-							content: [{ type: "text", text: `Invalid returnPattern: ${String(error)}` }],
-							isError: true,
-							details: {},
-						};
-					}
-				}
+				// returnPattern is a Rust regex applied by `babysit log --grep`, which
+				// reports an invalid one; JavaScript's RegExp accepts and rejects
+				// different syntax (it rejects `(?i)`), so it cannot validate it.
 				const outputSelection: ProcessOutputSelection | undefined =
 					params.returnPattern || params.returnLines != null || params.maxBytes != null
 						? { pattern: params.returnPattern, lines: params.returnLines, maxBytes: params.maxBytes }
@@ -5576,7 +5718,7 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 				if (params.keys?.length) {
-					const r = await bs(["key", "-s", params.id, ...params.keys]);
+					const r = await bs(["key", "-s", params.id, "--", ...params.keys]);
 					if (r.code !== 0) {
 						return {
 							content: [{ type: "text", text: r.stderr || "key send failed" }],
@@ -5588,7 +5730,8 @@ export default function (pi: ExtensionAPI) {
 				if (params.text != null) {
 					const args = ["send", "-s", params.id];
 					if (params.noNewline) args.push("--no-newline");
-					args.push(params.text);
+					// `--`: text such as "-h" or "--yes" is input, not an option.
+					args.push("--", params.text);
 					const r = await bs(args);
 					if (r.code !== 0) {
 						return {
@@ -5700,40 +5843,28 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (mode === "task") {
 				// New task → new bookkeeping window, so check/wait track THIS task.
+				// Keep every session field and reset only the per-task ones, so a
+				// field added to Meta later is not silently dropped here.
 				writeMeta(params.id, {
-					kind: "subagent",
-					host: meta?.host,
-					namespace: meta?.namespace,
-					babysitId: meta?.babysitId,
-					remoteId: meta?.remoteId,
-					registryDir: meta?.registryDir,
-					timeoutMs: meta?.timeoutMs,
+					...(readMeta(params.id) ?? meta),
 					deadlineAt,
 					timeWarnedAt: subagentTimeWarningDue(deadlineAt, meta.timeoutMs, taskStartedAt)
 						? taskStartedAt
 						: undefined,
-					name: meta?.name,
-					description: meta?.description,
-					launchCommand: meta?.launchCommand,
-					reapAfter: meta?.reapAfter,
-					startedAt: meta?.startedAt,
-					cwd: meta?.cwd,
 					task: params.text,
 					// Start after the prompt-acceptance response. This excludes a
 					// preceding run that settled between `send` and RPC acceptance.
 					promptOffset: resp.offset,
-					model: meta?.model,
-					tools: meta?.tools,
-					depth: meta?.depth,
-					maxDepth: meta?.maxDepth,
-					budget: meta?.budget,
-					// Each follow-up task receives fresh budget and usage-accounting windows.
+					// Each follow-up task receives fresh budget, usage-accounting and
+					// collection windows (the latter are keyed by promptOffset).
 					budgetWarnedAt: undefined,
 					budgetWarningReason: undefined,
 					budgetExceededAt: undefined,
 					budgetReason: undefined,
 					budgetKilled: undefined,
 					usageReportedOffset: undefined,
+					subagentCollectedOffset: undefined,
+					subagentNotifiedOffset: undefined,
 				});
 			}
 			return {
@@ -5829,8 +5960,12 @@ export default function (pi: ExtensionAPI) {
 			const multiResultMaxBytes = params.maxBytes ?? INLINE_OUTPUT_MAX_BYTES;
 			if (params.timeout !== undefined && limitMs === null) {
 				throw new Error(
-					`Invalid timeout ${JSON.stringify(params.timeout)}; use an integer with ms, s, m, or h (for example "90s" or "5m").`,
+					`Invalid timeout ${JSON.stringify(params.timeout)}; use an integer with ms, s, m, h, or d (for example "90s" or "5m").`,
 				);
+			}
+			const untracked = ids.map(untrackedSessionError).filter((error) => error !== null);
+			if (untracked.length > 0) {
+				return { content: [{ type: "text", text: untracked.join("\n") }], isError: true, details: {} };
 			}
 
 			// Steering is delivered only after this tool call returns. Cancel only our
@@ -5922,47 +6057,55 @@ export default function (pi: ExtensionAPI) {
 				else waitSignal.addEventListener("abort", onOuterAbort, { once: true });
 				try {
 					const waits = ids.map((i) => waitFor(i, limitMs, ctrl.signal, params.expect));
-					let first = await Promise.race(waits);
-					if (steeringInterrupted(first)) {
-						// Every waiter was cancelled together. Report the first session that
-						// had already finished; probe sequentially so no other completion
-						// is claimed without being reported.
-						for (const wait of waits) {
-							const settled = await settleSteered(await wait);
-							if (!steeringInterrupted(settled)) {
-								first = settled;
-								break;
-							}
-						}
-					}
-					if (steeringInterrupted(first)) {
+					const winner = await Promise.race(waits);
+					// Cancel the other waiters and collect what each returns: one that was
+					// already past its wait when cancelled reports a finished session (its
+					// completion is claimed), so it is reported here rather than dropped.
+					ctrl.abort();
+					const outcomes: WaitOutcome[] = [];
+					// Probe sequentially after steering so no completion is claimed in
+					// parallel with the decision about which one comes first.
+					for (const wait of waits) outcomes.push(await settleSteered(await wait));
+					const first = steeringInterrupted(winner)
+						? outcomes.find((outcome) => !steeringInterrupted(outcome))
+						: outcomes.find((outcome) => outcome.id === winner.id);
+					if (!first) {
 						return {
 							content: [{ type: "text" as const, text: steeringInterruptedWaitText(ids) }],
 							isError: false,
 							details: { remaining: ids, steeringPending: true, completions: [] },
 						};
 					}
-					const others = ids.filter((i) => i !== first.id);
-					collectSubagentOutcome(first);
-					const usage = claimOutcomeUsage(first);
+					const alsoFinished = outcomes.filter(
+						(outcome) => outcome.id !== first.id && (outcome.kind === "done" || outcome.kind === "exited"),
+					);
+					const reported = [first, ...alsoFinished];
+					const others = ids.filter((i) => !reported.some((outcome) => outcome.id === i));
+					reported.forEach(collectSubagentOutcome);
+					const usage = sumNestedUsage(reported.map(claimOutcomeUsage));
 					return {
 						content: [
 							{
 								type: "text",
 								text: clipMultiWaitResult(
 									`First to finish: ${first.id} [${first.kind}]` +
+										(alsoFinished.length ? ` — also finished: ${alsoFinished.map((outcome) => outcome.id).join(", ")}` : "") +
 										(others.length ? ` — still waiting-able: ${others.join(", ")}` : "") +
-										`\n\n${first.text}`,
+										`\n\n${first.text}` +
+										alsoFinished.map((outcome) => `\n\n── ${outcome.id} [${outcome.kind}] ──\n${outcome.text}`).join(""),
 									multiResultMaxBytes,
 								),
 							},
 						],
-						isError: !first.ok,
+						isError: !reported.every((outcome) => outcome.ok),
 						usage,
 						details: {
 							first: { id: first.id, kind: first.kind, ok: first.ok },
+							...(alsoFinished.length
+								? { alsoFinished: alsoFinished.map((outcome) => ({ id: outcome.id, kind: outcome.kind, ok: outcome.ok })) }
+								: {}),
 							remaining: others,
-							completions: timedWaitCompletions([first]),
+							completions: timedWaitCompletions(reported),
 						},
 					};
 				} finally {
@@ -5996,6 +6139,10 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			await requireBabysit();
+			const untracked = untrackedSessionError(params.id);
+			if (untracked) {
+				return { content: [{ type: "text" as const, text: untracked }], isError: true, details: { id: params.id } };
+			}
 			// Prevent the exit poller racing a requested kill, but restore delivery
 			// on every failure. Permanent suppression happens only after terminal
 			// state is independently confirmed.

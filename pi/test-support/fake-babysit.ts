@@ -1,0 +1,233 @@
+// Test double for the babysit CLI, plus a runner for scenarios that load the
+// extension in a fresh process (its module-level state must not leak between
+// tests). Not shipped: package.json lists the published files explicitly.
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+/**
+ * A fake `babysit` with a JSON state file (FAKE_STATE):
+ * - `sessions[host][babysitId]`: registry records, streamed by `events`.
+ * - `calls`: every invocation's argv (after `--host H` was removed) and host.
+ * - `logs[babysitId]`: log text (default "output of <id>").
+ * - `run`: `{ code, stderr, record? }` makes `run -d` fail; `record` is
+ *   registered first (babysit keeps a record of a command that could not
+ *   start).
+ * - `waitExit[babysitId]`: exit code a `wait` records before returning.
+ * - `logDelayMs`: delay before every `log` answer.
+ * - `splitLogAt`: plain `log` output is written in two chunks split at this byte.
+ * - `expect`: `{ code, stderr }` result of `expect` (default exit 124), after
+ *   `expectDelayMs`.
+ * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
+ * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
+ *   (default `{ state: 'killed', alive: false }`).
+ * Positional values that start with `-` and are not after `--` are rejected
+ * as clap does (`-h` prints help and exits 0), so tests notice a missing `--`.
+ */
+export const FAKE_BABYSIT = `#!/usr/bin/env bun
+import fs from 'node:fs';
+const file = process.env.FAKE_STATE;
+const lock = file + '.lock';
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch { Atomics.wait(sleeper, 0, 0, 5); } } };
+const release = () => fs.rmdirSync(lock);
+const update = (fn) => { acquire(); try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); const r = fn(s); fs.writeFileSync(file + '.tmp', JSON.stringify(s)); fs.renameSync(file + '.tmp', file); return r; } finally { release(); } };
+const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+let args = process.argv.slice(2);
+let host = 'local';
+if (args[0] === '--host') { host = args[1]; args = args.slice(2); }
+update((s) => { s.calls.push({ host, args }); });
+const command = args[0];
+const sep = args.indexOf('--');
+const before = sep < 0 ? args : args.slice(0, sep);
+const id = before.includes('-s') ? before[before.indexOf('-s') + 1] : undefined;
+const positionals = sep < 0 ? [] : args.slice(sep + 1);
+const flagValue = (name) => { const i = before.indexOf(name); if (i >= 0) return before[i + 1]; const eq = before.find((a) => a.startsWith(name + '=')); return eq?.slice(name.length + 1); };
+// clap reads a hyphen-leading value before '--' as an option.
+if (['send', 'expect', 'key'].includes(command)) {
+	const valued = new Set(['-s', '--since', '--timeout']);
+	const bare = new Set(['--json', '--no-newline', '-n', '--raw', '--from-now', '--screen']);
+	for (let i = 1; i < before.length; i++) {
+		const arg = before[i];
+		if (valued.has(arg)) { i++; continue; }
+		if (bare.has(arg) || !arg.startsWith('-')) continue;
+		if (arg === '-h' || arg === '--help') { console.log('Usage: babysit ' + command + ' [OPTIONS]'); process.exit(0); }
+		console.error("error: unexpected argument '" + arg + "' found"); process.exit(2);
+	}
+}
+if (command === 'log') {
+	const i = before.indexOf('--grep');
+	if (i >= 0 && before[i + 1]?.startsWith('-')) { console.error("error: a value is required for '--grep <GREP>'"); process.exit(2); }
+}
+const sessions = () => read().sessions[host] ?? {};
+const exit = (code, stderr) => { if (stderr) console.error(stderr); process.exit(code); };
+if (command === '--version') { console.log('babysit 0.29.0'); process.exit(0); }
+if (command === 'events' && (read().hangEvents ?? []).includes(host)) {
+	// A host that silently drops packets: no reply until the reader gives up.
+	await new Promise(() => {});
+}
+if (command === 'events') {
+	const emit = (value) => console.log(JSON.stringify(value));
+	emit({ type: 'hello', protocol: 1 });
+	emit({ type: 'snapshot', sessions: Object.values(sessions()) });
+	// Push changes like babysit does, and answer sync barriers.
+	let last = JSON.stringify(sessions());
+	setInterval(() => {
+		const now = sessions();
+		const text = JSON.stringify(now);
+		if (text === last) return;
+		last = text;
+		for (const session of Object.values(now)) emit({ type: 'changed', session });
+	}, 100);
+	const rl = (await import('node:readline')).createInterface({ input: process.stdin });
+	rl.on('line', (line) => { for (const session of Object.values(sessions())) emit({ type: 'changed', session }); emit({ type: 'synced', sync: JSON.parse(line).sync }); });
+	await new Promise((resolve) => rl.on('close', resolve));
+	process.exit(0);
+}
+if (command === 'run') {
+	const rid = flagValue('--id');
+	const failure = read().run;
+	update((s) => {
+		const record = failure ? failure.record : { state: 'running', alive: true };
+		if (record) (s.sessions[host] ??= {})[rid] = { id: rid, ...record };
+	});
+	if (failure) exit(failure.code, failure.stderr);
+	console.log(JSON.stringify({ id: rid }));
+	process.exit(0);
+}
+const session = id === undefined ? undefined : sessions()[id];
+if (command === 'title') process.exit(0);
+if (!session) exit(1, 'error: no such session: ' + id);
+if (command === 'wait') {
+	const code = read().waitExit?.[id];
+	if (session.state === 'running' && code === undefined) exit(124);
+	if (session.state === 'running') update((s) => Object.assign(s.sessions[host][id], { state: 'exited', alive: false, exit_code: code }));
+	process.exit(0);
+}
+if (command === 'kill') {
+	const delay = read().killDelayMs ?? 0;
+	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+	update((s) => Object.assign(s.sessions[host][id], s.killResult ?? { state: 'killed', alive: false }));
+	console.log(JSON.stringify({ killed: true, confirmed: true }));
+	process.exit(0);
+}
+if (command === 'log') {
+	const delay = read().logDelayMs ?? 0;
+	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+	let text = read().logs?.[id] ?? 'output of ' + id + '\\n';
+	const grep = flagValue('--grep');
+	if (grep !== undefined) {
+		let re;
+		try { re = new RegExp(grep); } catch { exit(1, 'error: invalid --grep regex'); }
+		text = text.split('\\n').filter((line) => re.test(line)).join('\\n');
+	}
+	const bytes = Buffer.from(text);
+	const since = Math.max(0, Number(flagValue('--since') ?? 0) || 0);
+	if (before.includes('--json')) { console.log(JSON.stringify({ text: bytes.subarray(since).toString(), offset: bytes.length, done: session.state !== 'running' })); process.exit(0); }
+	if (before.includes('--follow')) { process.stdout.write(bytes.subarray(since), () => process.exit(0)); await new Promise(() => {}); }
+	const split = read().splitLogAt;
+	if (split === undefined) { process.stdout.write(bytes); process.exit(0); }
+	// Two pipe writes, so the reader gets two chunks split at byte 'split'.
+	process.stdout.write(bytes.subarray(0, split));
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	process.stdout.write(bytes.subarray(split), () => process.exit(0));
+	await new Promise(() => {});
+}
+if (command === 'expect') {
+	const delay = read().expectDelayMs ?? 0;
+	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+	const configured = read().expect;
+	if (configured) exit(configured.code, configured.stderr);
+	// Search the log from --since like babysit (JavaScript syntax suffices for
+	// the patterns pi-babysit uses).
+	const pattern = positionals.at(-1) ?? before.at(-1);
+	const flags = pattern.startsWith('(?m)') ? 'm' : '';
+	const log = Buffer.from(read().logs?.[id] ?? '').subarray(Math.max(0, Number(flagValue('--since') ?? 0) || 0)).toString();
+	exit(new RegExp(flags ? pattern.slice(4) : pattern, flags).test(log) ? 0 : 124);
+}
+if (command === 'send' || command === 'key') {
+	// An RPC command (a JSON object with a type) gets pi's response appended
+	// to the log; the reply carries the log offset before it, like babysit.
+	const payload = positionals.at(-1) ?? before.at(-1);
+	let rpc;
+	try { rpc = JSON.parse(payload); } catch {}
+	const offset = update((s) => {
+		const current = s.logs?.[id] ?? '';
+		if (rpc && typeof rpc.type === 'string') {
+			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}) };
+			(s.logs ??= {})[id] = current + JSON.stringify(response) + '\\n';
+		}
+		return Buffer.byteLength(current);
+	});
+	console.log(JSON.stringify({ sent: true, offset }));
+	process.exit(0);
+}
+if (command === 'screenshot') { console.log('screen'); process.exit(0); }
+exit(1, 'unexpected ' + args.join(' '));
+`;
+
+/**
+ * Run `body` (top-level await allowed) in a fresh bun process with the
+ * extension loaded and the fake babysit on PI_BABYSIT_CLI. The body sees:
+ * `tools`, `hooks`, `messages`, `ctx`, `call(name, args, signal?)`,
+ * `read()`/`set(values)` for the fake's state, `meta(id)`, `writeMeta(id, value)`,
+ * `startSession()` (runs session_start: namespace `pi/fake`, poller on), and
+ * `assert`. Returns the process result.
+ */
+export function runFakeScenario(
+	body: string,
+	initialState: Record<string, unknown> = {},
+	options: { env?: Record<string, string>; timeoutMs?: number } = {},
+): { status: number | null; stdout: string; stderr: string } {
+	const dir = mkdtempSync(path.join(tmpdir(), "pi-babysit-fake-"));
+	try {
+		const fake = path.join(dir, "babysit");
+		writeFileSync(fake, FAKE_BABYSIT, { mode: 0o755 });
+		const state = path.join(dir, "state.json");
+		writeFileSync(state, JSON.stringify({ sessions: {}, calls: [], ...initialState }));
+		const script = path.join(dir, "scenario.ts");
+		writeFileSync(script, `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import extension from ${JSON.stringify(path.join(import.meta.dir, "..", "index.ts"))};
+const tools = new Map(); const hooks = new Map(); const messages = [];
+extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage: (m) => messages.push(m) });
+const ctx = { hasUI: true, mode: 'rpc', cwd: ${JSON.stringify(dir)}, isIdle: () => true, ui: { setStatus() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'fake', getSessionFile: () => undefined, getLeafEntry: () => undefined }, model: { provider: 'test', id: 'test' } };
+const call = async (name, args, signal) => { args = { description: 'Exercise babysit_' + name, ...args }; try { return await tools.get('babysit_' + name).execute('call', args, signal, undefined, ctx); } catch (e) { return { isError: true, content: [{ type: 'text', text: e.message }], details: {}, thrown: true }; } };
+const read = () => JSON.parse(fs.readFileSync(process.env.FAKE_STATE, 'utf8'));
+const set = (values) => fs.writeFileSync(process.env.FAKE_STATE, JSON.stringify({ ...read(), ...values }));
+// Metadata lives in PI_BABYSIT_DIR until session_start moves it to <dir>/fake.
+let metaRoot = process.env.PI_BABYSIT_DIR;
+const startSession = async () => { await hooks.get('session_start')({}, ctx); metaRoot = process.env.PI_BABYSIT_DIR + '/fake'; };
+const metaFile = (id) => metaRoot + '/meta/' + id + '.json';
+const meta = (id) => fs.existsSync(metaFile(id)) ? JSON.parse(fs.readFileSync(metaFile(id), 'utf8')) : null;
+const writeMeta = (id, value) => { fs.mkdirSync(metaRoot + '/meta', { recursive: true }); fs.writeFileSync(metaFile(id), JSON.stringify(value)); };
+const text = (result) => result.content.map((part) => part.text ?? '').join('');
+${body}
+console.log('scenario passed');
+process.exit(0);
+`);
+		const env: Record<string, string | undefined> = {
+			...process.env,
+			PI_BABYSIT_CLI: fake,
+			PI_BABYSIT_DIR: path.join(dir, "root"),
+			PI_BABYSIT_RETENTION_DAYS: "0",
+			PI_BABYSIT_VIEW_CMD: "",
+			PI_BABYSIT_QUICK_GRACE: "200ms",
+			FAKE_STATE: state,
+			...options.env,
+		};
+		// The parent pi's own scope must not leak into the extension under test.
+		for (const name of ["BABYSIT_NAMESPACE", "BABYSIT_SESSION_ID", "PI_BABYSIT_SUBAGENT"]) delete env[name];
+		const result = spawnSync(process.execPath, [script], {
+			cwd: path.join(import.meta.dir, ".."),
+			env: env as NodeJS.ProcessEnv,
+			encoding: "utf8",
+			timeout: options.timeoutMs ?? 30_000,
+		});
+		return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}

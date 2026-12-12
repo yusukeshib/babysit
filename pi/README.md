@@ -189,13 +189,15 @@ never listed, adopted, or killed. Resume the same Pi session to reconnect.
 Remote logs stay on the host and are never deleted by pi-babysit.
 
 A registry connection failure (for example SSH) is **unknown status**, not
-process exit. Workers may survive disconnects. If the reply to a launch is
-lost, the registry decides whether the worker exists; a failed launch is
-reported with a `babysit … status` command for inspecting the host, and nothing
-is persisted. Attached foreground interruption stops the transport immediately
-(the CLI runs in its own process group), then explicitly kills the worker and
-claims cleanup only after terminal-state confirmation; unreachable cleanup is
-reported as unverified. Detached waits do not own the worker. Pi quit attempts
+process exit. Workers may survive disconnects. If the reply to a launch on an
+SSH host is lost (exit 255), the registry decides whether the worker exists; a
+failed launch is reported with a `babysit … status` command for inspecting the
+host, and nothing is persisted. A command babysit could not start (for example
+a missing working directory) is reported as a failed launch with babysit's
+error, on every host, and is not tracked. Attached foreground interruption
+stops the transport immediately (the CLI runs in its own process group), then
+explicitly kills the worker and claims cleanup only after terminal-state
+confirmation; unreachable cleanup is reported as unverified. Detached waits do not own the worker. Pi quit attempts
 cleanup of tracked workers that would never end on their own (all tracked
 workers with `PI_BABYSIT_ON_QUIT=terminate`; see
 [shutdown](#process-ownership-interruption-shutdown-and-reload)) and of
@@ -226,7 +228,9 @@ The background poller only connects to registries that still have unsettled
 tracked sessions. When a host's connection keeps failing, the poller re-dials it
 at most once every 2.5s, with backoff (free for two consecutive failures, then
 5s doubling up to 60s), and sleeps while such sessions are the only pending
-work. Explicit `babysit_check`/`wait`/`kill` calls always query the registry.
+work. Explicit `babysit_check`/`wait`/`kill` calls for a session always query
+its registry; session lists, the status line and quit cleanup report persisted
+terminal states without contacting hosts that have nothing else running.
 
 ## Commands (human)
 
@@ -437,8 +441,11 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   are delivered as soon as the agent settles. Status comes from the registry's
   persistent `babysit events` stream on every host, so polling spawns nothing per
   tick; a finished session's output is read once with `babysit log`. Background process calls emitted
-  together in one assistant message automatically share a notification group;
-  an explicit `notificationGroup` overrides this. Group members wait for every
+  together in one assistant message automatically share a notification group
+  when they end the turn and end on their own: runs with `timeout: "none"` or
+  `continueAfterStart: true` are left out, so a server started next to a test
+  run cannot hold back the test's completion. An explicit `notificationGroup`
+  overrides this and requires a finite timeout. Group members wait for every
   currently running member to stop and then share one notification even when
   their exits span multiple polls.
   Finished sessions with nothing left to deliver are skipped by later polls,
@@ -468,7 +475,8 @@ grace window using the same parked-turn rule, so a subagent waiting on a long
 build is never false-killed. Callers can set `reapAfter: "5m"` on
 `babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`. Omission uses
 `PI_BABYSIT_REAP_AFTER`, then `PI_SUBAGENT_REAP_AFTER`, then 120s.
-`reapAfter: "none"` (also `"off"` or `"0"`) disables idle reaping; the absolute
+`reapAfter: "none"` (also `"off"`, `"0"`, or any zero duration such as `"0s"`)
+disables idle reaping; the absolute
 `timeout` still applies. Follow-up tasks cancel the idle timer. This differs
 from `idleTimeout`, which kills based on lack of output, even during work. Give bounded
 recon/review tasks at least one cost, turn, tool-call, or token budget; omit
@@ -500,7 +508,7 @@ the remaining time in its prompt instead. `timeout: "none"` adds neither.
 | `PI_BABYSIT_CLI` | `babysit` | babysit binary |
 | `PI_BABYSIT_VIEW_CMD` | bundled `format-stream.mjs` | live-attach pretty printer for subagent JSONL (`""` disables) |
 | `PI_BABYSIT_QUICK_GRACE` | `2s` | interactive process grace before a still-running command is returned as background work; use `foreground: true` to wait explicitly |
-| `PI_BABYSIT_REAP_AFTER` | `120s` | idle grace before a finished subagent self-exits (`off`/`none`/`0` disables) |
+| `PI_BABYSIT_REAP_AFTER` | `120s` | idle grace before a finished subagent self-exits (`off`/`none`/`0` or any zero duration disables) |
 | `PI_BABYSIT_BUDGET_GRACE` | `90s` | grace after a subagent budget is exceeded before verified termination |
 | `PI_BABYSIT_RETENTION_DAYS` | `3` | at most once per day, remove safe terminal roots older than this (in a background child process, so session start never waits); set `0` to disable automatic retention |
 | `PI_BABYSIT_TAIL_MAX_BYTES` | `4000` | default cap for explicit log tails/screens returned by `babysit_check`; override per call with `maxBytes` |

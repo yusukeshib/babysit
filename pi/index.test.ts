@@ -19,6 +19,7 @@ import extension, {
 	subagentReuseHint,
 	activeToolsWithoutDirectBash,
 	automaticNotificationGroup,
+	joinsAutomaticNotificationGroup,
 	babysitSpawnInstallHint,
 	buildProcessCompletionMessage,
 	buildSubagentDoneResult,
@@ -1478,6 +1479,67 @@ test("parallel background runs inherit one automatic notification group", () => 
 	expect(automaticNotificationGroup(entry)).toBeUndefined();
 });
 
+test("automatic notification groups exclude runs that never end or do not end the turn", () => {
+	// A grouped completion waits for every running member: a server started
+	// with timeout "none" next to a test run withheld the test's completion
+	// for as long as the server lived.
+	const entryWith = (second: Record<string, unknown>) => ({
+		type: "message",
+		id: "abcd1234",
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", name: "babysit_run", arguments: { command: "bun test", timeout: "10m" } },
+				{ type: "toolCall", name: "babysit_run", arguments: { command: "bun run dev", ...second } },
+			],
+		},
+	});
+	expect(automaticNotificationGroup(entryWith({ timeout: "none" }))).toBeUndefined();
+	expect(automaticNotificationGroup(entryWith({ timeout: " NONE " }))).toBeUndefined();
+	expect(automaticNotificationGroup(entryWith({ continueAfterStart: true }))).toBeUndefined();
+	expect(automaticNotificationGroup(entryWith({ timeout: "2d" }))).toBe("turn-abcd1234");
+	expect(automaticNotificationGroup(entryWith({}))).toBe("turn-abcd1234");
+	expect(joinsAutomaticNotificationGroup({ command: "bun run dev", timeout: "none" })).toBe(false);
+	expect(joinsAutomaticNotificationGroup({ command: "bun test" })).toBe(true);
+});
+
+test("the tool_call hook leaves unbounded and continuing runs out of the turn's group", async () => {
+	const leaf = {
+		type: "message",
+		id: "feed0001",
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", name: "babysit_run", arguments: { command: "bun test" } },
+				{ type: "toolCall", name: "babysit_run", arguments: { command: "bun run lint" } },
+				{ type: "toolCall", name: "babysit_run", arguments: { command: "bun run dev", timeout: "none" } },
+			],
+		},
+	};
+	const hookCtx = { ...interactiveCtx, sessionManager: { ...interactiveCtx.sessionManager, getLeafEntry: () => leaf } };
+	const grouped = { command: "bun test" } as Record<string, unknown>;
+	const server = { command: "bun run dev", timeout: "none" } as Record<string, unknown>;
+	const continuing = { command: "bun run lint", continueAfterStart: true } as Record<string, unknown>;
+	for (const input of [grouped, server, continuing]) {
+		await hooks.get("tool_call")({ toolName: "babysit_run", input }, hookCtx);
+	}
+	expect(grouped.notificationGroup).toBe("turn-feed0001");
+	expect(server.notificationGroup).toBeUndefined();
+	expect(continuing.notificationGroup).toBeUndefined();
+});
+
+test("an explicit notification group requires a finite timeout", async () => {
+	const result = await tools.get("babysit_run").execute(
+		"grouped-server",
+		{ description: "Start a grouped server", command: "sleep 1", timeout: "none", notificationGroup: "checks" },
+		undefined,
+		undefined,
+		interactiveCtx,
+	);
+	expect(result.isError).toBe(true);
+	expect(result.content[0]?.text).toContain("`notificationGroup` requires a finite timeout");
+});
+
 test("notification groups wait for every running member", () => {
 	const metadata = new Map([
 		["build", { kind: "process" as const, notificationGroup: "checks" }],
@@ -2080,6 +2142,19 @@ test("foreground mode filters noisy output without a second check turn", async (
 	expect(text.split("Selected output").at(-1)).not.toContain("noise");
 	expect(Buffer.byteLength(text)).toBeLessThan(2_000);
 
+	// returnPattern is a Rust regex: `(?i)` is valid there although JavaScript's
+	// RegExp rejects it, which used to refuse the run before it started.
+	const rustSyntax = await tools.get("babysit_run").execute(
+		`${name}-rust`,
+		{ name: `${name}-rust`, description: "Check a Rust output filter", command: "printf 'noise\\nIMPORTANT final\\n'", pty: false, foreground: true, returnPattern: "(?i)important" },
+		undefined,
+		undefined,
+		interactiveCtx,
+	);
+	expect(rustSyntax.isError).not.toBe(true);
+	expect(rustSyntax.content[0]?.text).toContain("IMPORTANT final");
+	expect(rustSyntax.content[0]?.text.split("Selected output").at(-1)).not.toContain("noise");
+
 	const invalid = await tools.get("babysit_run").execute(
 		"invalid-filter",
 		{ description: "Check invalid output filter", name: "invalid-filter", command: "printf never", foreground: true, returnPattern: "[" },
@@ -2087,8 +2162,8 @@ test("foreground mode filters noisy output without a second check turn", async (
 		undefined,
 		interactiveCtx,
 	);
-	expect(invalid.isError).toBe(true);
-	expect(invalid.content[0]?.text).toContain("Invalid returnPattern");
+	expect(invalid.content[0]?.text).toContain("Output filter failed (returnPattern is a Rust regex)");
+	expect(invalid.content[0]?.text).toContain("invalid --grep regex");
 });
 
 test("run deadlines default to 60s for processes and 15m for subagents", () => {

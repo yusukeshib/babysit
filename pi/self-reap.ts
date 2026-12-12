@@ -1,5 +1,6 @@
 /**
- * self-reap.ts — loaded INTO each subagent (`pi --mode rpc --extension …`).
+ * self-reap.ts — runs INSIDE each subagent (`pi --mode rpc` started by
+ * pi-babysit), installed by that pi's own pi-babysit.
  *
  * A subagent whose task is done becomes an idle RPC worker and, without this,
  * lingers until the absolute `--timeout` (default 15m) or an explicit
@@ -19,23 +20,54 @@
  *      build/test is never false-killed.
  *
  * Grace window: $PI_BABYSIT_REAP_AFTER (e.g. "30s", "2m"), default 120s.
- * Set to "off"/"none"/"0" to disable (falls back to the absolute --timeout).
+ * Set to "off"/"none"/"0" (or any zero duration) to disable (falls back to
+ * the absolute --timeout).
+ *
+ * index.ts imports this module and installs the reaper when
+ * PI_BABYSIT_SUBAGENT=1. It is also the dependency-free leaf both share, so the
+ * duration grammar lives here.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-// Loaded standalone into the subagent process via --extension, so the parked
-// result-shape check below intentionally mirrors index.ts without importing it.
-function parseDurMs(s: string | undefined): number | null {
-	if (!s || s === "none" || s === "off" || s === "0") return null;
-	const m = /^(\d+)(ms|s|m|h)?$/.exec(s.trim());
-	if (!m) return null;
-	const n = Number(m[1]);
-	const u = m[2] ?? "s";
-	return n * (u === "ms" ? 1 : u === "s" ? 1000 : u === "m" ? 60_000 : 3_600_000);
+const DURATION_UNIT_MS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
+export type DurationUnit = keyof typeof DURATION_UNIT_MS;
+
+/**
+ * A duration in babysit's grammar: `500ms`, `30s`, `10m`, `2h`, `1d`, or a bare
+ * number of seconds; case-insensitive, with optional whitespace around the
+ * number and unit. The one parser pi-babysit uses for validation, metadata and
+ * the values it hands to babysit, so a value accepted in one place means the
+ * same everywhere. Zero is returned as 0; callers decide what zero means.
+ * Null when the value is not a duration or does not fit a safe integer.
+ */
+export function parseDuration(value: string | undefined): { amount: number; unit: DurationUnit; ms: number } | null {
+	if (value === undefined) return null;
+	const match = /^(\d+)\s*(ms|s|m|h|d)?$/i.exec(value.trim());
+	if (!match) return null;
+	const amount = Number(match[1]);
+	const unit = (match[2]?.toLowerCase() ?? "s") as DurationUnit;
+	const ms = amount * DURATION_UNIT_MS[unit];
+	return Number.isSafeInteger(ms) ? { amount, unit, ms } : null;
 }
 
-// Same parked-turn rule as the parent: scan the run because models sometimes
-// add an assistant note after the marker-bearing tool result.
+/** `parseDuration` in milliseconds. */
+export function parseDurationMs(value: string | undefined): number | null {
+	return parseDuration(value)?.ms ?? null;
+}
+
+/**
+ * The idle-reap grace in milliseconds, or null when reaping is disabled:
+ * `off`, `none`, any zero duration (`0`, `0s`, …), or a value that is not a
+ * duration.
+ */
+export function reapGraceMs(value: string | undefined): number | null {
+	const ms = parseDurationMs(value);
+	return ms === null || ms === 0 ? null : ms;
+}
+
+// Same parked-turn rule as the parent (a copy of index.ts's isParkedMessages):
+// scan the run because models sometimes add an assistant note after the
+// marker-bearing tool result.
 type ParkedMessage = {
 	role?: string;
 	toolName?: string;
@@ -46,6 +78,7 @@ type ParkedMessage = {
 		status?: string | { id?: string; state?: string };
 		results?: Array<{ id?: string; kind?: string }>;
 		first?: { id?: string; kind?: string };
+		alsoFinished?: Array<{ id?: string; kind?: string }>;
 	};
 };
 
@@ -68,7 +101,7 @@ export function isParked(messages: ParkedMessage[] | undefined): boolean {
 			) {
 				addTerminal(status.id);
 			}
-			for (const result of message.details?.results ?? []) {
+			for (const result of [...(message.details?.results ?? []), ...(message.details?.alsoFinished ?? [])]) {
 				if (result.kind === "exited" && typeof result.id === "string") addTerminal(result.id);
 			}
 			const first = message.details?.first;
@@ -110,7 +143,7 @@ export function isParked(messages: ParkedMessage[] | undefined): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-	const graceMs = parseDurMs(
+	const graceMs = reapGraceMs(
 		process.env.PI_BABYSIT_REAP_AFTER ?? process.env.PI_SUBAGENT_REAP_AFTER ?? "120s",
 	);
 	if (graceMs == null) return; // reaping disabled
