@@ -338,16 +338,20 @@ function bs(
 			? (opts.maxStdoutBytes ?? 32_000)
 			: undefined;
 		let truncated = false;
-		child.stdout?.on("data", (d) => {
-			stdout += d.toString();
+		// Decode across chunk boundaries: decoding each pipe chunk on its own
+		// splits a multibyte character that straddles two chunks into U+FFFD.
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
+		child.stdout?.on("data", (d: string) => {
+			stdout += d;
 			// Drain output but bound log/screen memory even for a huge single line.
 			if (stdoutBound !== undefined && Buffer.byteLength(stdout) > stdoutBound) {
 				stdout = Buffer.from(stdout).subarray(-stdoutBound).toString("utf8").replace(/^\uFFFD+/, "");
 				truncated = true;
 			}
 		});
-		child.stderr?.on("data", (d) => {
-			stderr += d.toString();
+		child.stderr?.on("data", (d: string) => {
+			stderr += d;
 		});
 		child.on("error", (e) => {
 			const installHint = babysitSpawnInstallHint(e);
@@ -1240,6 +1244,9 @@ export function runGcWorker(options: BabysitGcOptions): Promise<BabysitGcResult>
 		});
 		let stdout = "";
 		let stderr = "";
+		// Root names in the result may be non-ASCII; decode across chunks.
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
 		child.stdout?.on("data", (data) => {
 			stdout += data;
 		});
@@ -1707,13 +1714,26 @@ export function shouldInlineCompleteOutput(outputBytes: number, maxBytes: number
 	return maxBytes > 0 && outputBytes <= maxBytes;
 }
 
+/**
+ * Whether a log of `rawBytes` (with ANSI escapes) is too large for its
+ * ANSI-stripped output to fit `maxBytes`, so it is not read at all. Stripping
+ * can shrink terminal output a lot, hence the generous margin; reading a
+ * multi-gigabyte log only to find it does not fit held up every completion.
+ */
+export function rawLogExceedsInlineLimit(rawBytes: number | undefined, maxBytes: number): boolean {
+	return typeof rawBytes === "number" && rawBytes > Math.max(1_048_576, maxBytes * 64);
+}
+
 /** The complete output when it fits the inline limit; otherwise where to read it. */
 async function inlineOutput(
 	id: string,
-	_status: BsSession,
+	status: BsSession,
 	maxBytes = INLINE_OUTPUT_MAX_BYTES,
 ): Promise<string> {
 	if (maxBytes <= 0) return "\nOutput omitted (inline limit 0).";
+	if (rawLogExceedsInlineLimit(status.output_bytes, maxBytes)) {
+		return `\nOutput omitted (exceeds inline limit ${maxBytes} bytes).`;
+	}
 	const result = await readSessionLog(id, undefined, undefined, maxBytes + 1);
 	if (result.code !== 0) return `\nOutput unavailable: ${clip(result.stderr || result.stdout, maxBytes)}`;
 	const output = result.stdout.trimEnd();

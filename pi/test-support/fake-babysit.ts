@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
  *   start).
  * - `waitExit[babysitId]`: exit code a `wait` records before returning.
  * - `logDelayMs`: delay before every `log` answer.
+ * - `splitLogAt`: plain `log` output is written in two chunks split at this byte.
  * - `expect`: `{ code, stderr }` result of `expect` (default exit 124).
  * Positional values that start with `-` and are not after `--` are rejected
  * as clap does (`-h` prints help and exits 0), so tests notice a missing `--`.
@@ -101,9 +102,15 @@ if (command === 'log') {
 		try { re = new RegExp(grep); } catch { exit(1, 'error: invalid --grep regex'); }
 		text = text.split('\\n').filter((line) => re.test(line)).join('\\n');
 	}
-	if (before.includes('--json')) { const since = Number(flagValue('--since') ?? 0); console.log(JSON.stringify({ text: text.slice(since), offset: text.length, done: session.state !== 'running' })); }
-	else process.stdout.write(text);
-	process.exit(0);
+	if (before.includes('--json')) { const since = Number(flagValue('--since') ?? 0); console.log(JSON.stringify({ text: text.slice(since), offset: text.length, done: session.state !== 'running' })); process.exit(0); }
+	const bytes = Buffer.from(text);
+	const split = read().splitLogAt;
+	if (split === undefined) { process.stdout.write(bytes); process.exit(0); }
+	// Two pipe writes, so the reader gets two chunks split at byte 'split'.
+	process.stdout.write(bytes.subarray(0, split));
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	process.stdout.write(bytes.subarray(split), () => process.exit(0));
+	await new Promise(() => {});
 }
 if (command === 'expect') {
 	const result = read().expect ?? { code: 124 };
