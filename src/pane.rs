@@ -14,9 +14,10 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Maximum bytes of recent PTY output retained for replay to a freshly
@@ -184,8 +185,24 @@ impl OutputHub {
     }
 }
 
+/// How many input writes may wait for the command to read its stdin. Senders
+/// wait (asynchronously) for room, which pushes back on attached clients.
+const INPUT_QUEUE: usize = 16;
+
+/// One write to the command's stdin, done by the pane's input thread.
+struct InputRequest {
+    bytes: Vec<u8>,
+    /// Where the outcome goes, for writers that wait for it (`send`).
+    reply: Option<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
+    /// Set when the waiting writer gave up: the rest is discarded.
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
 pub struct Pane {
-    pub writer: Mutex<Box<dyn Write + Send>>,
+    /// Queue of writes to the command's stdin. A dedicated thread owns the
+    /// blocking PTY master / pipe writer, so a command that does not read its
+    /// input never blocks the async runtime.
+    input: tokio::sync::mpsc::Sender<InputRequest>,
     /// PTY master, used for resizing. `None` in no-tty (pipe) mode.
     master: Option<Mutex<Box<dyn MasterPty + Send>>>,
     /// Independent signaller for the child. Kept separate from the child
@@ -403,6 +420,7 @@ impl Pane {
                 translate_newlines,
             );
         }
+        let input = spawn_input_writer(writer);
 
         let child = Arc::new(Mutex::new(child));
 
@@ -448,7 +466,7 @@ impl Pane {
         }
 
         Ok(Self {
-            writer: Mutex::new(writer),
+            input,
             master,
             killer: Mutex::new(killer),
             pid,
@@ -460,12 +478,55 @@ impl Pane {
         })
     }
 
-    /// Forward raw bytes (typed characters or text from `babysit send`) to
-    /// the PTY's stdin.
-    pub fn write_input(&self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
+    /// Queue raw bytes (typed characters from an attached client) for the
+    /// command's stdin without waiting for the write. Waits only while the
+    /// input queue is full, which pushes back on the client. Write errors are
+    /// not reported: a keystroke has nobody to report to.
+    pub async fn queue_input(&self, bytes: Vec<u8>) {
+        let _ = self
+            .input
+            .send(InputRequest {
+                bytes,
+                reply: None,
+                cancelled: None,
+            })
+            .await;
+    }
+
+    /// Write `bytes` to the command's stdin as one unit (no other input is
+    /// interleaved) and wait up to `timeout` for the write to finish. Fails
+    /// when the command closed its input, or when it does not read it within
+    /// `timeout`; the part not yet written is then discarded.
+    pub async fn send_input(&self, bytes: Vec<u8>, timeout: Duration) -> Result<()> {
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = InputRequest {
+            bytes,
+            reply: Some(reply),
+            cancelled: Some(cancelled.clone()),
+        };
+        let result = tokio::time::timeout(timeout, async {
+            self.input
+                .send(request)
+                .await
+                .map_err(|_| anyhow::anyhow!("the command's input is closed"))?;
+            outcome
+                .await
+                .map_err(|_| anyhow::anyhow!("the command's input is closed"))?
+                // One line: the control protocol reports only the top error.
+                .map_err(|error| anyhow::anyhow!("writing to the command's input: {error}"))
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                cancelled.store(true, Ordering::SeqCst);
+                anyhow::bail!(
+                    "timed out after {:.1}s writing to the command's input: it is not \
+                     reading its stdin, so the text was not (fully) delivered",
+                    timeout.as_secs_f64()
+                )
+            }
         }
     }
 
@@ -610,6 +671,46 @@ fn signal_process_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<()
             Err(error).with_context(|| format!("sending {signal:?} to process group {pid}"))
         }
     }
+}
+
+/// The pane's input thread: it owns the blocking stdin writer and performs
+/// queued writes in order, one request at a time, so a request's bytes are
+/// never interleaved with another's. Ends when the pane is dropped.
+fn spawn_input_writer(
+    mut writer: Box<dyn Write + Send>,
+) -> tokio::sync::mpsc::Sender<InputRequest> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<InputRequest>(INPUT_QUEUE);
+    thread::spawn(move || {
+        while let Some(request) = rx.blocking_recv() {
+            let result = write_input(&mut writer, &request);
+            if let Some(reply) = request.reply {
+                let _ = reply.send(result);
+            }
+        }
+    });
+    tx
+}
+
+fn write_input(writer: &mut Box<dyn Write + Send>, request: &InputRequest) -> std::io::Result<()> {
+    let cancelled = || {
+        request
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    };
+    let mut data = request.bytes.as_slice();
+    while !data.is_empty() {
+        if cancelled() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        match writer.write(data) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    writer.flush()
 }
 
 /// Pump one output stream to the hub + log on its own blocking thread. When
@@ -832,6 +933,90 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    fn kill_pane(pane: &Pane) {
+        let _ = pane.force_kill();
+    }
+
+    /// Input to a command that does not read it fails after the timeout, on
+    /// a single-threaded runtime: the blocking write is not on the runtime.
+    #[test]
+    fn input_to_a_command_that_does_not_read_times_out_without_blocking() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(async {
+                let pane = pipe_pane("exec sleep 30");
+                let started = std::time::Instant::now();
+                let error = pane
+                    .send_input(vec![b'x'; 1 << 20], Duration::from_millis(300))
+                    .await
+                    .unwrap_err();
+                // Keystrokes queue behind it without blocking the runtime
+                // while there is room.
+                pane.queue_input(b"k".to_vec()).await;
+                kill_pane(&pane);
+                (error.to_string(), started.elapsed())
+            });
+            let _ = done_tx.send(result);
+        });
+        let (error, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a blocked input write stalled the runtime");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// A command that closed its stdin makes `send_input` fail (EPIPE) instead
+    /// of reporting the text as sent.
+    #[tokio::test]
+    async fn input_to_a_closed_stdin_reports_the_error() {
+        let pane = pipe_pane("exec 0<&-; exec sleep 30");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            match pane
+                .send_input(b"hello\n".to_vec(), Duration::from_secs(2))
+                .await
+            {
+                Err(error) => break error,
+                // The shell may not have closed stdin yet.
+                Ok(()) => {
+                    assert!(std::time::Instant::now() < deadline, "input never failed");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        kill_pane(&pane);
+        assert!(
+            format!("{error:#}").to_lowercase().contains("broken pipe"),
+            "{error:#}"
+        );
+    }
+
+    /// `send_input` writes its bytes as one unit and they arrive in order.
+    #[tokio::test]
+    async fn input_is_delivered_in_order() {
+        let hub = OutputHub::new();
+        let mut output = hub.subscribe();
+        let pane = Pane::spawn(&["cat".into()], 24, 80, &[], None, hub, false).unwrap();
+        pane.queue_input(b"a".to_vec()).await;
+        pane.send_input(b"b\n".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\n") {
+            let bytes = tokio::time::timeout(Duration::from_secs(5), output.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.extend_from_slice(&bytes);
+        }
+        assert_eq!(seen, b"ab\n");
+        kill_pane(&pane);
     }
 
     /// Pipe output renders lines at column 0 in the live screen, and the

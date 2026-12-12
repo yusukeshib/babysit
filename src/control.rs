@@ -282,6 +282,9 @@ pub(crate) fn secure_socket(path: &Path) -> Result<()> {
         .with_context(|| format!("securing control socket at {}", path.display()))
 }
 
+/// How long `send` waits for the command to take its input.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn spawn_listener(listener: UnixListener, handle: Handle) {
     tokio::spawn(async move {
         loop {
@@ -402,12 +405,14 @@ async fn dispatch(
                 .map(|m| m.len())
                 .unwrap_or(0);
             let pane = handle.cmd_pane.lock().await.clone();
-            pane.write_input(text.as_bytes());
-            let mut sent = text.len();
+            // One write, so no other input lands between the text and its
+            // newline; report it only once the command has taken it.
+            let mut bytes = text.into_bytes();
             if newline {
-                pane.write_input(b"\n");
-                sent += 1;
+                bytes.push(b'\n');
             }
+            let sent = bytes.len();
+            pane.send_input(bytes, SEND_TIMEOUT).await?;
             Ok(serde_json::json!({ "sent": sent, "offset": offset }))
         }
         Request::Resize { cols, rows } => {
@@ -654,7 +659,8 @@ async fn handle_attach(
             loop {
                 match attach::read_frame(&mut rd).await {
                     Ok(Some((C_INPUT, payload))) => {
-                        handle.cmd_pane.lock().await.clone().write_input(&payload);
+                        let pane = handle.cmd_pane.lock().await.clone();
+                        pane.queue_input(payload).await;
                     }
                     Ok(Some((C_RESIZE, payload))) if payload.len() == 4 => {
                         let cols = u16::from_be_bytes([payload[0], payload[1]]);

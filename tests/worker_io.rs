@@ -66,6 +66,60 @@ fn wait_for_output(root: &Path, id: &str, text: &[u8]) {
     });
 }
 
+/// `send` to a command that closed its stdin fails with the reason instead
+/// of reporting the text as sent.
+#[test]
+fn send_reports_input_the_command_cannot_take() {
+    let root = temp_root("send-closed");
+    let id = start(
+        &root,
+        &[
+            "--no-tty",
+            "--",
+            "sh",
+            "-c",
+            "exec 0<&-; echo ready; exec sleep 30",
+        ],
+    );
+    wait_for_output(&root, &id, b"ready");
+    let sent = cli(&root, &["send", "-s", &id, "hello"]);
+    let _ = cli(&root, &["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!sent.status.success(), "send reported success");
+    assert!(
+        stderr(&sent).to_lowercase().contains("broken pipe"),
+        "{}",
+        stderr(&sent)
+    );
+}
+
+/// `send` to a command that does not read its input gives up after a few
+/// seconds with an error, and the session keeps answering meanwhile.
+#[test]
+fn send_to_a_command_that_does_not_read_times_out() {
+    let root = temp_root("send-stalled");
+    let id = start(&root, &["--no-tty", "--", "sleep", "30"]);
+    // More than a pipe buffer holds.
+    let text = "x".repeat(256 * 1024);
+    let sender = {
+        let root = root.clone();
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            (cli(&root, &["send", "-s", &id, &text]), started.elapsed())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let status = cli(&root, &["status", "-s", &id, "--json"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let (sent, elapsed) = sender.join().unwrap();
+    let _ = cli(&root, &["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!sent.status.success(), "send reported success");
+    assert!(stderr(&sent).contains("timed out"), "{}", stderr(&sent));
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
 /// Screenshots of a `--no-tty` session show each line at column 0, live and
 /// after the session ended.
 #[test]
