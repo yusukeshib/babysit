@@ -306,6 +306,20 @@ pub enum Command {
         #[arg(long)]
         trim: bool,
     },
+    /// Print a file on this host to stdout, byte for byte (with `--host`, a
+    /// file on that host)
+    ///
+    /// `~` and `~/…` start at the home directory. A relative path starts at
+    /// the working directory of the session given with `-s` (where its
+    /// command was started), else at the current directory. A directory is
+    /// an error.
+    Cat {
+        /// Resolve a relative PATH against this session's working directory
+        #[arg(short = 's', long = "session", value_name = "ID")]
+        session: Option<String>,
+        /// The file to print
+        path: String,
+    },
     /// Block until the wrapped command exits, then return its exit code
     Wait {
         #[command(flatten)]

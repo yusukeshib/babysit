@@ -535,6 +535,7 @@ mod tests {
             started_at: Utc::now(),
             namespace: None,
             parent: None,
+            cwd: None,
         };
         session::write_meta(&bs, &meta).await?;
         let mut status = Status::starting();
@@ -619,6 +620,7 @@ mod tests {
                 started_at: Utc::now(),
                 namespace: namespace.map(Into::into),
                 parent: None,
+                cwd: None,
             };
             let bs = bs.clone();
             async move { session::write_meta(&bs, &meta).await }
@@ -674,6 +676,7 @@ mod tests {
             started_at: Utc::now(),
             namespace: None,
             parent: None,
+            cwd: None,
         };
         session::write_meta(bs, &meta).await?;
         let status = Status {
@@ -845,6 +848,7 @@ mod tests {
                 started_at: Utc::now(),
                 namespace: Some(namespace.into()),
                 parent: None,
+                cwd: None,
             };
             let status = Status {
                 state,

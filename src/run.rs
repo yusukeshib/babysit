@@ -198,6 +198,8 @@ impl Babysit {
             started_at: Utc::now(),
             namespace: namespace.clone(),
             parent,
+            // The worker runs in the command's directory (`spawn_worker_process`).
+            cwd: std::env::current_dir().ok(),
         };
         session::write_meta_with_tty(self, &meta, tty).await?;
         session::write_status(self, &id, &Status::starting()).await?;

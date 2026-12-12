@@ -60,6 +60,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `status` | Session state and exit code |
 | `log` | Show output; `--tail`, `--grep`, `--follow`, `--since` |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
+| `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory |
 | `send` | Send text to stdin (`-n` no newline; `--json`) |
 | `key` | Send named keys (`Enter`, `Up`, `Esc`, `C-c`, `F1`, …) |
 | `expect` | Block until a regex appears (`--screen` matches the rendered TUI) |
