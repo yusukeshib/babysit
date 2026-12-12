@@ -42,6 +42,7 @@ const command = args[0];
 const sep = args.indexOf('--');
 const before = sep < 0 ? args : args.slice(0, sep);
 const id = before.includes('-s') ? before[before.indexOf('-s') + 1] : undefined;
+const positionals = sep < 0 ? [] : args.slice(sep + 1);
 const flagValue = (name) => { const i = before.indexOf(name); if (i >= 0) return before[i + 1]; const eq = before.find((a) => a.startsWith(name + '=')); return eq?.slice(name.length + 1); };
 // clap reads a hyphen-leading value before '--' as an option.
 if (['send', 'expect', 'key'].includes(command)) {
@@ -121,8 +122,10 @@ if (command === 'log') {
 		try { re = new RegExp(grep); } catch { exit(1, 'error: invalid --grep regex'); }
 		text = text.split('\\n').filter((line) => re.test(line)).join('\\n');
 	}
-	if (before.includes('--json')) { const since = Number(flagValue('--since') ?? 0); console.log(JSON.stringify({ text: text.slice(since), offset: text.length, done: session.state !== 'running' })); process.exit(0); }
 	const bytes = Buffer.from(text);
+	const since = Math.max(0, Number(flagValue('--since') ?? 0) || 0);
+	if (before.includes('--json')) { console.log(JSON.stringify({ text: bytes.subarray(since).toString(), offset: bytes.length, done: session.state !== 'running' })); process.exit(0); }
+	if (before.includes('--follow')) { process.stdout.write(bytes.subarray(since), () => process.exit(0)); await new Promise(() => {}); }
 	const split = read().splitLogAt;
 	if (split === undefined) { process.stdout.write(bytes); process.exit(0); }
 	// Two pipe writes, so the reader gets two chunks split at byte 'split'.
@@ -134,10 +137,32 @@ if (command === 'log') {
 if (command === 'expect') {
 	const delay = read().expectDelayMs ?? 0;
 	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-	const result = read().expect ?? { code: 124 };
-	exit(result.code, result.stderr);
+	const configured = read().expect;
+	if (configured) exit(configured.code, configured.stderr);
+	// Search the log from --since like babysit (JavaScript syntax suffices for
+	// the patterns pi-babysit uses).
+	const pattern = positionals.at(-1) ?? before.at(-1);
+	const flags = pattern.startsWith('(?m)') ? 'm' : '';
+	const log = Buffer.from(read().logs?.[id] ?? '').subarray(Math.max(0, Number(flagValue('--since') ?? 0) || 0)).toString();
+	exit(new RegExp(flags ? pattern.slice(4) : pattern, flags).test(log) ? 0 : 124);
 }
-if (command === 'send' || command === 'key') { console.log('{}'); process.exit(0); }
+if (command === 'send' || command === 'key') {
+	// An RPC command (a JSON object with a type) gets pi's response appended
+	// to the log; the reply carries the log offset before it, like babysit.
+	const payload = positionals.at(-1) ?? before.at(-1);
+	let rpc;
+	try { rpc = JSON.parse(payload); } catch {}
+	const offset = update((s) => {
+		const current = s.logs?.[id] ?? '';
+		if (rpc && typeof rpc.type === 'string') {
+			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}) };
+			(s.logs ??= {})[id] = current + JSON.stringify(response) + '\\n';
+		}
+		return Buffer.byteLength(current);
+	});
+	console.log(JSON.stringify({ sent: true, offset }));
+	process.exit(0);
+}
 if (command === 'screenshot') { console.log('screen'); process.exit(0); }
 exit(1, 'unexpected ' + args.join(' '));
 `;

@@ -1291,23 +1291,26 @@ export function runGcWorker(options: BabysitGcOptions): Promise<BabysitGcResult>
 	});
 }
 
-function cleanupMessageTempDirs(id: string, meta: Meta, agentEnds: number): void {
-	if (!meta.messageTempDirs?.length) return;
-	const keep: NonNullable<Meta["messageTempDirs"]> = [];
-	for (const entry of meta.messageTempDirs) {
-		if (entry.afterAgentEnd > agentEnds) {
-			keep.push(entry);
-			continue;
+/**
+ * One-time cleanup at session start of the task-message temp directories that
+ * pi-babysit versions before inline tasks recorded in `messageTempDirs`.
+ * Nothing records them any more. A worker that has stopped (persisted terminal
+ * state) cannot read them again, so they are removed with the field; a session
+ * still running keeps them until a later start finds it stopped.
+ */
+function cleanupLegacyMessageTempDirs(): void {
+	for (const { id, meta } of trackedMetadata()) {
+		if (!meta.messageTempDirs?.length || !isResolvedState(meta.remoteTerminalState)) continue;
+		for (const entry of meta.messageTempDirs) {
+			try {
+				fs.rmSync(entry.dir, { recursive: true, force: true });
+			} catch {
+				/* best-effort */
+			}
 		}
-		try {
-			fs.rmSync(entry.dir, { recursive: true, force: true });
-		} catch {
-			/* best-effort */
-		}
+		delete meta.messageTempDirs;
+		writeMeta(id, meta);
 	}
-	if (keep.length > 0) meta.messageTempDirs = keep;
-	else delete meta.messageTempDirs;
-	writeMeta(id, meta);
 }
 
 export function shouldDeliverProcessCompletion(
@@ -2743,10 +2746,6 @@ function taskProgressOf(id: string): { progress: Progress; offset: number } {
 	const currentMeta = readMeta(id);
 	if (currentMeta?.budgetKilled && currentMeta.budgetReason) {
 		cached.progress.errorMsg = `Subagent budget exceeded: ${currentMeta.budgetReason}`;
-	}
-	if (cached.progress.agentEnds > 0) {
-		const meta = currentMeta;
-		if (meta) cleanupMessageTempDirs(id, meta, cached.progress.agentEnds);
 	}
 	// If the writer was observed mid-record, let `babysit expect --since` start
 	// before that partial line so a split agent_settled marker cannot be missed.
@@ -4665,6 +4664,7 @@ export default function (pi: ExtensionAPI) {
 		settledSessionIds.clear();
 		closeRegistryChannels();
 		hostBackoff.clear();
+		cleanupLegacyMessageTempDirs();
 		armPolling();
 		// Republish links once this machine's tailnet host is known.
 		selfHostChanged = () => runPollTick();
@@ -5829,40 +5829,28 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (mode === "task") {
 				// New task → new bookkeeping window, so check/wait track THIS task.
+				// Keep every session field and reset only the per-task ones, so a
+				// field added to Meta later is not silently dropped here.
 				writeMeta(params.id, {
-					kind: "subagent",
-					host: meta?.host,
-					namespace: meta?.namespace,
-					babysitId: meta?.babysitId,
-					remoteId: meta?.remoteId,
-					registryDir: meta?.registryDir,
-					timeoutMs: meta?.timeoutMs,
+					...(readMeta(params.id) ?? meta),
 					deadlineAt,
 					timeWarnedAt: subagentTimeWarningDue(deadlineAt, meta.timeoutMs, taskStartedAt)
 						? taskStartedAt
 						: undefined,
-					name: meta?.name,
-					description: meta?.description,
-					launchCommand: meta?.launchCommand,
-					reapAfter: meta?.reapAfter,
-					startedAt: meta?.startedAt,
-					cwd: meta?.cwd,
 					task: params.text,
 					// Start after the prompt-acceptance response. This excludes a
 					// preceding run that settled between `send` and RPC acceptance.
 					promptOffset: resp.offset,
-					model: meta?.model,
-					tools: meta?.tools,
-					depth: meta?.depth,
-					maxDepth: meta?.maxDepth,
-					budget: meta?.budget,
-					// Each follow-up task receives fresh budget and usage-accounting windows.
+					// Each follow-up task receives fresh budget, usage-accounting and
+					// collection windows (the latter are keyed by promptOffset).
 					budgetWarnedAt: undefined,
 					budgetWarningReason: undefined,
 					budgetExceededAt: undefined,
 					budgetReason: undefined,
 					budgetKilled: undefined,
 					usageReportedOffset: undefined,
+					subagentCollectedOffset: undefined,
+					subagentNotifiedOffset: undefined,
 				});
 			}
 			return {
