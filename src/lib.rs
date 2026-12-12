@@ -13,6 +13,7 @@
 
 pub mod attach;
 mod cache;
+pub mod cat;
 pub mod cli;
 pub mod control;
 mod events;

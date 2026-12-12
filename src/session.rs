@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Static metadata, written once at session start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +22,10 @@ pub struct Meta {
     /// lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The working directory the command was started in. Absent in
+    /// metadata written before babysit 0.26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 /// Maximum namespace length in bytes.
@@ -158,6 +162,8 @@ pub struct SessionInfo {
     pub namespace: Option<String>,
     /// The session this one was started from, if any (see [`Meta::parent`]).
     pub parent: Option<String>,
+    /// Where the command was started, if recorded (see [`Meta::cwd`]).
+    pub cwd: Option<PathBuf>,
     pub cmd: Vec<String>,
     pub state: String,
     pub alive: bool,
@@ -187,6 +193,7 @@ impl SessionInfo {
             id: meta.id,
             namespace: meta.namespace,
             parent: meta.parent,
+            cwd: meta.cwd,
             cmd: meta.cmd,
             exit_code: status.exit_code,
             note,
@@ -830,6 +837,7 @@ mod tests {
             started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
             namespace: None,
             parent: None,
+            cwd: None,
         }
     }
 
@@ -1025,6 +1033,7 @@ mod tests {
                 started_at: Utc::now(),
                 namespace: (n % 3 == 0).then(|| format!("ns/{}", n % 2)),
                 parent: None,
+                cwd: None,
             };
             write_meta(&bs, &meta).await.unwrap();
             let state = match n % 4 {
@@ -1167,6 +1176,7 @@ mod tests {
             started_at: Utc::now(),
             namespace: None,
             parent: None,
+            cwd: None,
         };
         write_meta(&bs, &reused).await.unwrap();
         let listed = bs.list_sessions().await.unwrap();

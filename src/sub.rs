@@ -44,6 +44,7 @@ impl Babysit {
                                 "id": m.id,
                                 "namespace": m.namespace,
                                 "parent": m.parent,
+                                "cwd": m.cwd,
                                 "cmd": m.cmd,
                                 "state": s.state,
                                 "alive": is_owner_alive(m, s),

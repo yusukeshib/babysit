@@ -17,7 +17,7 @@ _babysit() {
 	local cur prev words cword
 	_init_completion || return
 
-	local subcommands="run list status log screenshot send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet pi config help"
+	local subcommands="run list status log screenshot cat send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet pi config help"
 	local subcmd_index=1
 	if [[ "${words[1]}" == "--host" ]]; then
 		subcmd_index=3
@@ -81,7 +81,10 @@ _babysit() {
 		esac
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --format --trim" -- "$cur"))
 		;;
-	send | type)
+	cat)
+[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session" -- "$cur"))
+;;
+send | type)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--session --no-newline --json" -- "$cur"))
 		;;
 	restart | r | detach)
@@ -117,7 +120,7 @@ _babysit() {
 		;;
 	help)
 		# help takes a subcommand name as its argument.
-		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet pi config" -- "$cur"))
+		[[ $cword -eq 2 ]] && COMPREPLY=($(compgen -W "run list status log screenshot cat send key expect wait-idle wait resize flag unflag title restart kill attach detach prune upgrade hosts serve tailnet pi config" -- "$cur"))
 		;;
 	esac
 }
