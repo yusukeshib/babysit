@@ -213,8 +213,10 @@ impl Babysit {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let exit = worker.try_wait()?;
-            if let Ok(meta) = session::read_meta(self, id).await
-                && meta.babysit_pid == worker.id()
+            let registered = session::read_meta(self, id)
+                .await
+                .is_ok_and(|meta| meta.babysit_pid == worker.id());
+            if registered
                 && let Ok(status) = session::read_status(self, id).await
                 && status.state != State::Starting
             {
@@ -227,6 +229,14 @@ impl Babysit {
                 return Ok(());
             }
             if let Some(exit) = exit {
+                // A worker that registered and then died without a start
+                // failure (killed from outside, or by its own command right
+                // after the spawn, before it recorded `running`) launched a
+                // session that now shows as dead; the command may have run.
+                // Report the session, as `wait` and `status` will.
+                if registered {
+                    return Ok(());
+                }
                 anyhow::bail!("worker for session `{id}` exited before registering ({exit})");
             }
             if tokio::time::Instant::now() >= deadline {
