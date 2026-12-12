@@ -8,7 +8,14 @@ can detach, re-attach, and query from other terminals.
 
 State lives in `~/.babysit/sessions/<id>/`; group sessions with `run --namespace`.
 `status`, `log`, and `screenshot` work after the worker exits;
-`send`, `key`, `restart`, and `kill` need it alive.
+`send`, `key`, `restart`, and `kill` need it alive. `restart` returns once
+the new instance runs; if it cannot start, the session ends as `killed` with
+exit code 1 and the reason as its note. SIGTERM, SIGINT or SIGHUP sent to the
+worker ends the session like `kill`.
+
+A command that cannot be started (not found, not executable) fails `run`,
+also with `-d`; the session records exit code 127 (not found), 126 (not
+executable) or 1, with the reason as its note.
 
 `output.log` preserves the raw captured bytes. Its optional sibling
 `output.timestamps.jsonl` records each successfully captured chunk as one

@@ -10,7 +10,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// Environment variable that carries `run --env` values from the client to
+/// the detached worker (JSON `[[name, value], ...]`). Passing them in the
+/// environment rather than as argv keeps them out of `ps` for the session's
+/// lifetime; a single variable keeps them out of the worker's own
+/// environment (`HOME`, `PATH`), and the wrapped command never sees it.
+pub(crate) const WORKER_ENV_VAR: &str = "BABYSIT_WORKER_ENV";
+
+/// The note recorded when the command cannot be started. A launch that finds
+/// it reports the launch as failed.
+const START_FAILURE_NOTE: &str = "babysit: failed to start the command: ";
+
+/// Make SIGPIPE harmless for a long-lived process (the worker, `serve`, an
+/// attach client): a write to a pipe whose reader is gone then fails with
+/// EPIPE instead of killing the process. A no-op handler (rather than
+/// SIG_IGN) resets to the default action across exec, so commands started
+/// from this process still get normal SIGPIPE behavior.
+pub fn catch_sigpipe() {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+    extern "C" fn ignore(_: nix::libc::c_int) {}
+    let action = SigAction::new(
+        SigHandler::Handler(ignore),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    // SAFETY: the handler does nothing, so it is async-signal-safe.
+    let _ = unsafe { sigaction(Signal::SIGPIPE, &action) };
+}
 
 impl Babysit {
     /// Entry point for `babysit run` / `babysit -- …` / `babysit -d -- …`.
@@ -96,10 +125,20 @@ impl Babysit {
             .transpose()?
             .flatten();
         let size = size.as_deref().map(parse_size).transpose()?;
+        anyhow::ensure!(!cmd.is_empty(), "no command to run");
 
         // We are the detached worker (re-exec'd with --detached-id): run the
         // headless server loop and never come back until the command exits.
         if let Some(worker_id) = detached_id {
+            let mut env = env;
+            if let Some(encoded) = std::env::var_os(WORKER_ENV_VAR) {
+                let encoded = encoded
+                    .into_string()
+                    .map_err(|_| anyhow!("{WORKER_ENV_VAR} is not valid UTF-8"))?;
+                let passed: Vec<(String, String)> = serde_json::from_str(&encoded)
+                    .with_context(|| format!("parsing {WORKER_ENV_VAR}"))?;
+                env.extend(passed);
+            }
             session::claim_worker_id(self, &worker_id).await?;
             self.serve_worker(
                 cmd,
@@ -118,6 +157,17 @@ impl Babysit {
             return Ok(0);
         }
 
+        // Report a bad directory as such, not as a failure to start babysit.
+        if let Some(cwd) = &cwd {
+            let metadata = std::fs::metadata(cwd)
+                .with_context(|| format!("working directory {}", cwd.display()))?;
+            anyhow::ensure!(
+                metadata.is_dir(),
+                "working directory {} is not a directory",
+                cwd.display()
+            );
+        }
+
         // A successful launch response must identify a registered worker.
         let session_id = session::make_id(self, id).await?;
         let mut worker = self.spawn_worker_process(
@@ -134,11 +184,19 @@ impl Babysit {
             parent.as_deref(),
             title.as_deref(),
         )?;
-        self.await_registration(&session_id, &mut worker).await?;
+        let registered = self.await_registration(&session_id, &mut worker).await;
+        // The worker is our child until it exits: reap it, or a long-lived
+        // embedder collects zombies that answer `kill(pid, 0)` and so look
+        // like live owners.
+        std::thread::spawn(move || {
+            let _ = worker.wait();
+        });
+        registered?;
         if json {
             // Machine-readable: an agent captures `.id` without scraping prose.
-            println!("{}", serde_json::json!({ "id": session_id }));
-            let _ = std::io::stdout().flush();
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": session_id }));
+            let _ = out.flush();
         } else if self.is_cli() {
             print_banner(&session_id, &cmd.join(" "));
         }
@@ -148,14 +206,24 @@ impl Babysit {
         attach::attach_to(self, session_id).await
     }
 
+    /// Wait until the worker has registered and either started the command or
+    /// recorded that it could not, so a launch reports a command that cannot
+    /// start (a typo, a missing or non-executable file) as a failure.
     async fn await_registration(&self, id: &str, worker: &mut std::process::Child) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let exit = worker.try_wait()?;
             if let Ok(meta) = session::read_meta(self, id).await
                 && meta.babysit_pid == worker.id()
-                && session::read_status(self, id).await.is_ok()
+                && let Ok(status) = session::read_status(self, id).await
+                && status.state != State::Starting
             {
+                if status.state.is_terminal()
+                    && let Some(note) = session::read_note(self, id).await
+                    && let Some(cause) = note.strip_prefix(START_FAILURE_NOTE)
+                {
+                    anyhow::bail!("failed to start the command of session `{id}`: {cause}");
+                }
                 return Ok(());
             }
             if let Some(exit) = exit {
@@ -172,6 +240,11 @@ impl Babysit {
 
     /// The headless worker: owns the PTY + control socket, fans output out to
     /// attached clients, and supervises restarts until the command exits.
+    ///
+    /// Once the command runs, every way the session ends (natural exit,
+    /// timeout, idle timeout, kill, a failed restart, a signal to the worker,
+    /// a supervisor error) goes through [`finalize`](Self::finalize), which
+    /// records the terminal state and tells attached clients.
     #[allow(clippy::too_many_arguments)] // supervisor loop; each arg is a distinct run flag
     async fn serve_worker(
         &self,
@@ -187,6 +260,14 @@ impl Babysit {
         parent: Option<String>,
         title: Option<String>,
     ) -> Result<()> {
+        // The worker writes to pipes whose reader can go away (a `--no-tty`
+        // command's stdin, a `--view-cmd` formatter): that must fail the
+        // write, not kill the supervisor. Embedders' workers get this too.
+        catch_sigpipe();
+        // Listen before the command starts, so a termination signal at any
+        // point ends the session like `kill` instead of killing the worker.
+        let mut signals = TerminationSignals::new()?;
+
         // Before meta: once a session is listed, its title is already there.
         if let Some(title) = &title {
             session::write_title(self, &id, title).await?;
@@ -204,12 +285,6 @@ impl Babysit {
         session::write_meta_with_tty(self, &meta, tty).await?;
         session::write_status(self, &id, &Status::starting()).await?;
 
-        // No terminal here (stdio is /dev/null); start at the requested size or
-        // a sane default. Attached clients send their real size via a resize
-        // frame.
-        let (cols, rows) = size.unwrap_or((80, 24));
-
-        let log_path = self.output_log_path(&id);
         // Only the CLI exposes the session id to the wrapped command (so nested
         // `babysit` calls can omit -s). As a library, stay invisible: an
         // embedder's wrapped program (e.g. an LLM agent) must not see — and then
@@ -223,37 +298,41 @@ impl Babysit {
                 env.push(("BABYSIT_NAMESPACE".into(), namespace));
             }
         }
-        let hub = OutputHub::new();
-        let pane = match Pane::spawn(&cmd, rows, cols, &env, Some(&log_path), hub.clone(), tty) {
-            Ok(p) => Arc::new(p),
-            Err(e) => {
-                // Don't leave the session stuck in `starting` forever.
-                let _ = session::write_status(
+        // No terminal here (stdio is /dev/null); start at the requested size or
+        // a sane default. Attached clients send their real size via a resize
+        // frame.
+        let (cols, rows) = size.unwrap_or((80, 24));
+        let spawner = Spawner {
+            cmd,
+            rows,
+            cols,
+            env,
+            log_path: self.output_log_path(&id),
+            hub: OutputHub::new(),
+            tty,
+        };
+        let pane = match spawner.spawn() {
+            Ok(pane) => Arc::new(pane),
+            Err(error) => {
+                // The worker has no terminal: record why, with a shell-style
+                // code, so the launch, `status`, `wait` and `list` report it
+                // instead of a silent success.
+                let _ =
+                    session::write_note(self, &id, &format!("{START_FAILURE_NOTE}{error:#}")).await;
+                session::write_status(
                     self,
                     &id,
                     &Status {
                         state: State::Exited,
                         child_pid: None,
-                        exit_code: None,
+                        exit_code: Some(spawn_failure_code(&error)),
                         last_change: Utc::now(),
                     },
                 )
-                .await;
-                return Err(e);
+                .await?;
+                return Err(error);
             }
         };
-
-        session::write_status(
-            self,
-            &id,
-            &Status {
-                state: State::Running,
-                child_pid: pane.pid,
-                exit_code: None,
-                last_change: Utc::now(),
-            },
-        )
-        .await?;
 
         let (action_tx, mut action_rx) = mpsc::unbounded_channel::<LoopMessage>();
         let (exit_tx, exit_rx) = watch::channel::<Option<ExitInfo>>(None);
@@ -265,74 +344,80 @@ impl Babysit {
             id.clone(),
             pane.clone(),
             action_tx,
-            hub.clone(),
+            spawner.hub.clone(),
             exit_rx,
             detach_tx,
             attached.clone(),
             view_cmd,
         );
-        if let Err(error) = control::serve(handle.clone()).await {
-            // A bind/setup failure happens after the child and `running` status
-            // exist. Finalize both explicitly instead of letting the detached
-            // supervisor exit and leave a misleading stale-running session.
-            // Child termination is best-effort here; the setup error remains
-            // primary, but use the same escalation path so descendants do not
-            // leak if they ignore SIGHUP.
-            let _ = terminate_pane(&pane).await;
-            // The detached supervisor has no terminal, so record the cause
-            // where `status`, `list`, and `events` report it (the note).
-            let _ = session::write_note(
-                self,
-                &id,
-                &format!("babysit supervisor setup failed: {error:#}"),
-            )
-            .await;
-            session::write_status(
-                self,
-                &id,
-                &Status {
-                    state: State::Killed,
-                    child_pid: None,
-                    // This is a supervisor setup failure regardless of whether
-                    // the wrapped command happened to exit 0 first.
-                    exit_code: Some(1),
-                    last_change: Utc::now(),
-                },
-            )
-            .await?;
-            return Err(error);
-        }
 
-        let mut current_pane = pane;
-        let info: Option<ExitInfo>;
-        let mut terminal_status_written = false;
-        let mut termination_requested = false;
-        let mut output_drained = false;
-        // Optional auto-kill deadline. Fires once; after that the branch is
-        // disabled so we don't busy-loop re-killing.
-        let timeout_at = timeout.map(|d| tokio::time::Instant::now() + d);
+        // From here on the command runs: every outcome goes through finalize.
+        let end = if let Err(error) = write_running(self, &id, &pane).await {
+            LoopEnd::failed(pane, "failed", error)
+        } else if let Err(error) = control::serve(handle.clone()).await {
+            // A bind/setup failure happens after the child and `running`
+            // status exist. Finalize both instead of leaving a misleading
+            // stale-running session.
+            LoopEnd::failed(pane, "setup failed", error)
+        } else {
+            let limits = Limits {
+                deadline: timeout.map(|d| tokio::time::Instant::now() + d),
+                idle: idle_timeout,
+            };
+            self.supervise(
+                &id,
+                &spawner,
+                &handle,
+                pane,
+                limits,
+                &mut action_rx,
+                &mut signals,
+            )
+            .await
+        };
+        self.finalize(&id, end, &mut action_rx, &exit_tx, &attached)
+            .await
+    }
 
+    /// Supervise the command until the session ends, serving restarts.
+    #[allow(clippy::too_many_arguments)]
+    async fn supervise(
+        &self,
+        id: &str,
+        spawner: &Spawner,
+        handle: &Handle,
+        mut pane: Arc<Pane>,
+        limits: Limits,
+        action_rx: &mut mpsc::UnboundedReceiver<LoopMessage>,
+        signals: &mut TerminationSignals,
+    ) -> LoopEnd {
         // Optional inactivity watchdog: poll the pane's idle time and kill once
         // it exceeds the limit. Polled (rather than event-driven) since output
         // arrives on a blocking reader thread.
-        let idle_limit_ms = idle_timeout.map(|d| d.as_millis() as u64);
+        let idle_limit_ms = limits.idle.map(|d| d.as_millis() as u64);
         let mut idle_tick =
             idle_limit_ms.map(|_| tokio::time::interval(Duration::from_millis(500)));
 
         loop {
-            let exit_notify = current_pane.exit_notify.clone();
+            // Arm the exit wakeup, then check for an exit that already
+            // happened: a termination attempt that failed (and was answered
+            // with an error) may have consumed the wait thread's wakeup, and
+            // without this check the session would stay `running` forever.
+            let exit_notify = pane.exit_notify.clone();
+            let exited = exit_notify.notified();
+            tokio::pin!(exited);
+            exited.as_mut().enable();
+            if let Some(info) = pane.exit_info() {
+                return LoopEnd::new(pane, Some(info), false);
+            }
             tokio::select! {
+                // The optional `--timeout` deadline ends the loop.
                 _ = async {
-                    match timeout_at {
+                    match limits.deadline {
                         Some(t) => tokio::time::sleep_until(t).await,
                         None => std::future::pending::<()>().await,
                     }
-                } => {
-                    let termination = terminate_pane(&current_pane).await?;
-                    termination_requested = termination.signal_sent;
-                    info = Some(termination.info);
-                    break;
-                }
+                } => return LoopEnd::terminate(pane).await,
                 _ = async {
                     match idle_tick.as_mut() {
                         Some(t) => { t.tick().await; }
@@ -340,67 +425,48 @@ impl Babysit {
                     }
                 } => {
                     if let Some(limit) = idle_limit_ms
-                        && current_pane.idle_ms() >= limit
+                        && pane.idle_ms() >= limit
                     {
-                        let termination = terminate_pane(&current_pane).await?;
-                        termination_requested = termination.signal_sent;
-                        info = Some(termination.info);
-                        break;
+                        return LoopEnd::terminate(pane).await;
                     }
                 }
+                // SIGTERM, SIGINT or SIGHUP to the worker: end like `kill`.
+                _ = signals.recv() => return LoopEnd::terminate(pane).await,
                 Some(msg) = action_rx.recv() => match msg {
-                    LoopMessage::Restart => {
-                        let _ = terminate_pane(&current_pane).await?;
-                        let new_pane = Arc::new(Pane::spawn(&cmd, rows, cols, &env, Some(&log_path), hub.clone(), tty)?);
-                        handle.replace_cmd_pane(new_pane.clone()).await;
-                        session::write_status(self, &id, &Status {
-                            state: State::Running,
-                            child_pid: new_pane.pid,
-                            exit_code: None,
-                            last_change: Utc::now(),
-                        }).await?;
-                        current_pane = new_pane;
+                    LoopMessage::Restart { reply } => {
+                        match self.restart_command(id, spawner, handle, &pane).await {
+                            Ok(new_pane) => {
+                                let _ = reply.send(Ok(serde_json::json!({
+                                    "restart": "done",
+                                    "child_pid": new_pane.pid,
+                                })));
+                                pane = new_pane;
+                            }
+                            // The old command could not be confirmed gone; it
+                            // stays supervised, as after a failed kill.
+                            Err(RestartError::Terminate(error)) => {
+                                let _ = reply.send(Err(format!("{error:#}")));
+                            }
+                            Err(RestartError::Fatal(pane, error)) => {
+                                let _ = reply.send(Err(format!("{error:#}")));
+                                return LoopEnd::failed(pane, "failed", error);
+                            }
+                        }
                     }
                     LoopMessage::Kill { reply, response_flushed } => {
-                        match terminate_pane(&current_pane).await {
+                        match terminate_pane(&pane).await {
                             Ok(termination) => {
-                                drain_output(&current_pane, &mut output_drained).await;
-                                let state = if termination.signal_sent || termination.info.signaled {
-                                    State::Killed
-                                } else {
-                                    State::Exited
-                                };
-                                session::write_status(self, &id, &Status {
-                                    state,
-                                    child_pid: None,
-                                    exit_code: termination.info.code,
-                                    last_change: Utc::now(),
-                                }).await?;
-                                terminal_status_written = true;
-                                if termination.signal_sent {
-                                    let _ = reply.send(Ok(serde_json::json!({
-                                        "killed": true,
-                                        "confirmed": true,
-                                        "escalated": termination.escalated,
-                                        "state": state,
-                                        "exit_code": termination.info.code,
-                                    })));
-                                } else {
-                                    let _ = reply.send(Err(
-                                        "session exited before kill could be applied".into(),
-                                    ));
-                                }
-                                // The response is written by a detached connection task.
-                                // Keep the worker alive until that task flushes it, otherwise
-                                // process exit can close the socket after the kill succeeded
-                                // but before the client receives its confirmation.
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(2),
+                                let mut end = LoopEnd::new(
+                                    pane,
+                                    Some(termination.info),
+                                    termination.signal_sent,
+                                );
+                                end.kill = Some(KillRequest {
+                                    reply,
                                     response_flushed,
-                                )
-                                .await;
-                                info = Some(termination.info);
-                                break;
+                                    termination,
+                                });
+                                return end;
                             }
                             Err(error) => {
                                 let _ = reply.send(Err(format!("{error:#}")));
@@ -408,34 +474,145 @@ impl Babysit {
                         }
                     }
                 },
-                _ = exit_notify.notified() => {
-                    info = current_pane.exit_info();
-                    break;
+                _ = &mut exited => {
+                    let info = pane.exit_info();
+                    return LoopEnd::new(pane, info, false);
                 }
+            }
+        }
+    }
+
+    /// Replace the command with a fresh instance of it.
+    async fn restart_command(
+        &self,
+        id: &str,
+        spawner: &Spawner,
+        handle: &Handle,
+        old: &Arc<Pane>,
+    ) -> std::result::Result<Arc<Pane>, RestartError> {
+        terminate_pane(old)
+            .await
+            .context("stopping the command for the restart")
+            .map_err(RestartError::Terminate)?;
+        // The old command's last output goes to the log and to clients before
+        // the new command's first.
+        drain_output(old, &mut false).await;
+        let new = match spawner.spawn() {
+            Ok(pane) => Arc::new(pane),
+            Err(error) => {
+                return Err(RestartError::Fatal(
+                    old.clone(),
+                    error.context("restarting the command"),
+                ));
+            }
+        };
+        handle.replace_cmd_pane(new.clone()).await;
+        if let Err(error) = write_running(self, id, &new).await {
+            return Err(RestartError::Fatal(new, error));
+        }
+        Ok(new)
+    }
+
+    /// End the session: record the terminal state (best effort), answer
+    /// pending lifecycle requests, tell attached clients the exit code, and
+    /// remove the control socket. A supervisor failure is recorded as a note
+    /// with `killed` and exit code 1, and returned.
+    async fn finalize(
+        &self,
+        id: &str,
+        end: LoopEnd,
+        action_rx: &mut mpsc::UnboundedReceiver<LoopMessage>,
+        exit_tx: &watch::Sender<Option<ExitInfo>>,
+        attached: &AtomicUsize,
+    ) -> Result<()> {
+        let LoopEnd {
+            pane,
+            mut info,
+            termination_requested,
+            kill,
+            failure,
+        } = end;
+        // Take no more lifecycle requests. Queued ones are answered below;
+        // later ones cannot be queued, and `dispatch` reports that the
+        // session finished.
+        action_rx.close();
+
+        // What went wrong in the supervisor, for the note.
+        let mut problems = Vec::new();
+        if let Some((what, error)) = &failure {
+            problems.push(format!("{what}: {error:#}"));
+            // Never leave the command running without a supervisor.
+            match terminate_pane(&pane).await {
+                Ok(termination) => info = info.or(Some(termination.info)),
+                Err(error) => problems.push(format!("failed to stop the command: {error:#}")),
             }
         }
 
         // A terminal state is a promise that the log is complete: readers that
         // observe it (`wait`, `events`, remote clients) read the log next.
-        drain_output(&current_pane, &mut output_drained).await;
-        if !terminal_status_written {
+        drain_output(&pane, &mut false).await;
+        let (state, exit_code) = if failure.is_some() {
+            // A supervisor failure, whatever the command's own exit was.
+            (State::Killed, Some(1))
+        } else {
             let signaled = info.map(|i| i.signaled).unwrap_or(true);
             let state = if termination_requested || signaled {
                 State::Killed
             } else {
                 State::Exited
             };
-            session::write_status(
-                self,
-                &id,
-                &Status {
-                    state,
-                    child_pid: None,
-                    exit_code: info.and_then(|i| i.code),
-                    last_change: Utc::now(),
-                },
-            )
-            .await?;
+            (state, info.and_then(|i| i.code))
+        };
+        // The detached supervisor has no terminal, so record the cause where
+        // `status`, `list`, and `events` report it (the note), before the
+        // terminal state that readers act on.
+        let note = |problems: &[String]| format!("babysit supervisor {}", problems.join("; "));
+        if !problems.is_empty() {
+            let _ = session::write_note(self, id, &note(&problems)).await;
+        }
+        let status = Status {
+            state,
+            child_pid: None,
+            exit_code,
+            last_change: Utc::now(),
+        };
+        if let Err(error) = session::write_status(self, id, &status).await {
+            if problems.is_empty() {
+                problems.push("failed".into());
+            }
+            problems.push(format!("failed to record the final state: {error:#}"));
+            let _ = session::write_note(self, id, &note(&problems)).await;
+        }
+
+        let mut flushed = Vec::new();
+        if let Some(kill) = kill {
+            let response = if kill.termination.signal_sent {
+                Ok(serde_json::json!({
+                    "killed": true,
+                    "confirmed": true,
+                    "escalated": kill.termination.escalated,
+                    "state": state,
+                    "exit_code": exit_code,
+                }))
+            } else {
+                Err("session exited before kill could be applied".into())
+            };
+            let _ = kill.reply.send(response);
+            flushed.push(kill.response_flushed);
+        }
+        while let Some(msg) = action_rx.recv().await {
+            match msg {
+                LoopMessage::Kill {
+                    reply,
+                    response_flushed,
+                } => {
+                    let _ = reply.send(Err(control::finished_before("kill", state)));
+                    flushed.push(response_flushed);
+                }
+                LoopMessage::Restart { reply } => {
+                    let _ = reply.send(Err(control::finished_before("restart", state)));
+                }
+            }
         }
 
         // The final output already reached the log and attached clients' queues;
@@ -445,15 +622,25 @@ impl Babysit {
             signaled: true,
         })));
 
-        // Wait (bounded) for attached clients to flush the remaining output and
-        // the exit frame and disconnect, so the live view isn't truncated. The
-        // on-disk log already has everything regardless.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while attached.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Wait (bounded) for responses to be written and for attached clients
+        // to flush the remaining output and the exit frame and disconnect, so
+        // neither is cut off by the worker exiting. The on-disk log already
+        // has everything regardless.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let _ = tokio::time::timeout_at(deadline, async {
+            for response in flushed {
+                let _ = response.await;
+            }
+        })
+        .await;
+        while attached.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        control::cleanup(self, &id);
-        Ok(())
+        control::cleanup(self, id);
+        match failure {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Re-exec babysit as a detached worker that supervises `cmd` in the
@@ -462,7 +649,9 @@ impl Babysit {
     /// /dev/null (output is captured to the log and fanned out to attached
     /// clients). The chosen `id` is handed down via `--detached-id`, and the
     /// state root via `--root`, so the worker reconstructs THIS context without
-    /// reading the environment.
+    /// reading the environment. Every value uses the `--flag=value` form, so a
+    /// value that starts with `-` is never parsed as a flag; `env` travels in
+    /// [`WORKER_ENV_VAR`], not in argv.
     #[allow(clippy::too_many_arguments)] // re-exec builder; mirrors run()'s flags
     fn spawn_worker_process(
         &self,
@@ -482,21 +671,23 @@ impl Babysit {
         use std::process::{Command, Stdio};
 
         let exe = self.supervisor_exe()?;
-        let mut command = Command::new(exe);
+        // The worker starts in `cwd`: a relative root must still name the
+        // directory this context uses.
+        let root = std::path::absolute(self.root()).context("resolving the state root")?;
+        let mut root_arg = std::ffi::OsString::from("--root=");
+        root_arg.push(root);
+        let mut command = Command::new(&exe);
         command
             .arg("run")
-            .arg("--detached-id")
-            .arg(id)
-            .arg("--root")
-            .arg(self.root());
+            .arg(format!("--detached-id={id}"))
+            .arg(root_arg);
         if let Some(namespace) = namespace {
-            command.arg("--namespace").arg(namespace);
+            command.arg(format!("--namespace={namespace}"));
         }
         if let Some(parent) = parent {
-            command.arg("--parent").arg(parent);
+            command.arg(format!("--parent={parent}"));
         }
         if let Some(title) = title {
-            // `=` form: a title may start with `-`.
             command.arg(format!("--title={title}"));
         }
         if no_tty {
@@ -505,21 +696,21 @@ impl Babysit {
         if let Some(d) = timeout {
             // Pass milliseconds so a sub-second timeout isn't truncated to 0s
             // when re-exec'd into the worker.
-            command.arg("--timeout").arg(format!("{}ms", d.as_millis()));
+            command.arg(format!("--timeout={}ms", d.as_millis()));
         }
         if let Some(d) = idle_timeout {
-            command
-                .arg("--idle-timeout")
-                .arg(format!("{}ms", d.as_millis()));
+            command.arg(format!("--idle-timeout={}ms", d.as_millis()));
         }
         if let Some((c, r)) = size {
-            command.arg("--size").arg(format!("{c}x{r}"));
+            command.arg(format!("--size={c}x{r}"));
         }
         if let Some(v) = view_cmd {
-            command.arg("--view-cmd").arg(v);
+            command.arg(format!("--view-cmd={v}"));
         }
-        for (name, value) in env {
-            command.arg("--env").arg(format!("{name}={value}"));
+        if env.is_empty() {
+            command.env_remove(WORKER_ENV_VAR);
+        } else {
+            command.env(WORKER_ENV_VAR, serde_json::to_string(env)?);
         }
         command.arg("--").args(cmd);
         if let Some(cwd) = cwd {
@@ -545,7 +736,9 @@ impl Babysit {
             }
         }
 
-        command.spawn().context("spawning detached babysit worker")
+        command
+            .spawn()
+            .with_context(|| format!("spawning detached babysit worker {}", exe.display()))
     }
 
     /// Resolve the executable to re-exec as the detached worker supervisor.
@@ -571,6 +764,164 @@ impl Babysit {
             }
         }
         std::env::current_exe().context("locating the babysit executable")
+    }
+}
+
+/// Starts the wrapped command, initially and on every restart.
+struct Spawner {
+    cmd: Vec<String>,
+    rows: u16,
+    cols: u16,
+    env: Vec<(String, String)>,
+    log_path: PathBuf,
+    /// Output fan-out shared by every instance of the command.
+    hub: Arc<OutputHub>,
+    tty: bool,
+}
+
+impl Spawner {
+    fn spawn(&self) -> Result<Pane> {
+        Pane::spawn(
+            &self.cmd,
+            self.rows,
+            self.cols,
+            &self.env,
+            Some(&self.log_path),
+            self.hub.clone(),
+            self.tty,
+        )
+    }
+}
+
+/// The `--timeout` deadline and `--idle-timeout` limit.
+struct Limits {
+    deadline: Option<tokio::time::Instant>,
+    idle: Option<Duration>,
+}
+
+/// A kill request that ended the session; answered once the terminal state
+/// is recorded.
+struct KillRequest {
+    reply: oneshot::Sender<std::result::Result<serde_json::Value, String>>,
+    response_flushed: oneshot::Receiver<()>,
+    termination: Termination,
+}
+
+/// How the supervision loop ended, for [`Babysit::finalize`].
+struct LoopEnd {
+    /// The command instance the session ended with.
+    pane: Arc<Pane>,
+    info: Option<ExitInfo>,
+    /// babysit signaled the command (kill, a timeout, a signal to the worker).
+    termination_requested: bool,
+    kill: Option<KillRequest>,
+    /// A supervisor failure: what failed ("failed", "setup failed") and why.
+    failure: Option<(&'static str, anyhow::Error)>,
+}
+
+impl LoopEnd {
+    fn new(pane: Arc<Pane>, info: Option<ExitInfo>, termination_requested: bool) -> Self {
+        Self {
+            pane,
+            info,
+            termination_requested,
+            kill: None,
+            failure: None,
+        }
+    }
+
+    fn failed(pane: Arc<Pane>, what: &'static str, error: anyhow::Error) -> Self {
+        let info = pane.exit_info();
+        Self {
+            failure: Some((what, error)),
+            ..Self::new(pane, info, true)
+        }
+    }
+
+    /// Terminate the command (a timeout, an idle timeout, a signal to the
+    /// worker) and end the session.
+    async fn terminate(pane: Arc<Pane>) -> Self {
+        match terminate_pane(&pane).await {
+            Ok(termination) => Self::new(pane, Some(termination.info), termination.signal_sent),
+            Err(error) => Self::failed(pane, "failed", error.context("stopping the command")),
+        }
+    }
+}
+
+enum RestartError {
+    /// The old command could not be stopped; it is still supervised.
+    Terminate(anyhow::Error),
+    /// The session cannot go on; the pane is the one to finalize.
+    Fatal(Arc<Pane>, anyhow::Error),
+}
+
+/// SIGTERM, SIGINT and SIGHUP to the worker, which end the session like
+/// `kill`. Without handlers they would kill the worker and leave the command
+/// running unsupervised with no terminal state recorded.
+struct TerminationSignals {
+    terminate: Signal,
+    interrupt: Signal,
+    hangup: Signal,
+}
+
+impl TerminationSignals {
+    fn new() -> Result<Self> {
+        let listen = |kind| signal(kind).context("installing signal handlers");
+        Ok(Self {
+            terminate: listen(SignalKind::terminate())?,
+            interrupt: listen(SignalKind::interrupt())?,
+            hangup: listen(SignalKind::hangup())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+            _ = self.hangup.recv() => {}
+        }
+    }
+}
+
+async fn write_running(bs: &Babysit, id: &str, pane: &Pane) -> Result<()> {
+    session::write_status(
+        bs,
+        id,
+        &Status {
+            state: State::Running,
+            child_pid: pane.pid,
+            exit_code: None,
+            last_change: Utc::now(),
+        },
+    )
+    .await
+    .context("recording the running state")
+}
+
+/// The shell's exit code for a command that could not be started: 127 when
+/// it was not found, 126 when it is not executable, 1 otherwise.
+fn spawn_failure_code(error: &anyhow::Error) -> i32 {
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+            match error.kind() {
+                std::io::ErrorKind::NotFound => return 127,
+                std::io::ErrorKind::PermissionDenied => return 126,
+                _ if error.raw_os_error() == Some(nix::libc::ENOEXEC) => return 126,
+                _ => {}
+            }
+        }
+    }
+    // portable-pty resolves the program itself and reports in prose.
+    let text = format!("{error:#}");
+    if text.contains("is not executable") || text.contains("is a directory") {
+        126
+    } else if text.contains("does not exist")
+        || text.contains("doesn't exist")
+        || text.contains("No viable candidates")
+    {
+        127
+    } else {
+        1
     }
 }
 
@@ -635,9 +986,6 @@ async fn terminate_pane(pane: &Arc<Pane>) -> Result<Termination> {
     })
 }
 
-/// Wait for exit without losing a notification that races the initial status
-/// check. The wait thread also leaves a Notify permit armed, but checking both
-/// sides makes this safe if that implementation detail changes.
 /// Wait for the reader threads to write the final PTY output to the log,
 /// bounded so a lingering PTY holder (a background grandchild) cannot wedge
 /// shutdown. The reader's completion permit can be consumed only once.
@@ -649,6 +997,9 @@ async fn drain_output(pane: &Pane, drained: &mut bool) {
     *drained = true;
 }
 
+/// Wait for exit without losing a notification that races the initial status
+/// check. The wait thread also leaves a Notify permit armed, but checking both
+/// sides makes this safe if that implementation detail changes.
 async fn wait_for_pane_exit(pane: &Arc<Pane>, timeout: Duration) -> Option<ExitInfo> {
     if let Some(info) = pane.exit_info() {
         return Some(info);
@@ -680,10 +1031,13 @@ fn print_banner(id: &str, cmd_title: &str) {
     } else {
         ("", "")
     };
-    println!("babysit session {on}{id}{off}: {cmd_title}");
-    println!("  babysit log -s {on}{id}{off} --tail 200");
-    println!("  babysit attach -s {on}{id}{off}");
-    let _ = std::io::stdout().flush();
+    // Best effort: the foreground form catches SIGPIPE, and a closed stdout
+    // must not panic here.
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "babysit session {on}{id}{off}: {cmd_title}");
+    let _ = writeln!(out, "  babysit log -s {on}{id}{off} --tail 200");
+    let _ = writeln!(out, "  babysit attach -s {on}{id}{off}");
+    let _ = out.flush();
 }
 
 /// Parse a `--timeout` value into an optional deadline. The sentinels `0`,

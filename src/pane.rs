@@ -292,6 +292,7 @@ impl Pane {
             for (k, v) in extra_env {
                 builder.env(k, v);
             }
+            builder.env_remove(crate::run::WORKER_ENV_VAR);
 
             let spawned = pair
                 .slave
@@ -332,6 +333,7 @@ impl Pane {
             for (k, v) in extra_env {
                 c.env(k, v);
             }
+            c.env_remove(crate::run::WORKER_ENV_VAR);
             c.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());

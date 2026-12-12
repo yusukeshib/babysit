@@ -664,7 +664,7 @@ async fn ts_run_without_parent_support_on_the_remote_still_starts() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --parent ] && {{ echo \"error: unexpected argument '--parent' found\" >&2; exit 2; }}; done\nHOME='{}' exec '{}' \"$@\"\n",
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --parent|--parent=*) echo \"error: unexpected argument '--parent' found\" >&2; exit 2;; esac; done\nHOME='{}' exec '{}' \"$@\"\n",
             home.display(),
             bin().display()
         ),

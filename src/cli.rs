@@ -205,7 +205,12 @@ pub enum Command {
         #[arg(long, value_name = "NAME=VALUE", value_parser = parse_env)]
         env: Vec<(String, String)>,
         /// The command to wrap, plus its arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 1..,
+            required = true
+        )]
         cmd: Vec<String>,
     },
     /// List all babysit sessions

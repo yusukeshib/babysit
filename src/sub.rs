@@ -285,7 +285,7 @@ impl Babysit {
     pub async fn restart(&self, session: Option<String>, json: bool) -> Result<()> {
         let id = session::resolve(self, session).await?;
         let data = operate(self, &id, &Request::Restart, "restart").await?;
-        emit_result(json, data, || format!("restart queued for session {id}"))
+        emit_result(json, data, || format!("restarted session {id}"))
     }
 
     pub async fn kill(
@@ -602,7 +602,8 @@ impl Babysit {
         loop {
             if let Ok(status) = session::read_status(self, &id).await {
                 match status.state {
-                    State::Exited => return Ok(status.exit_code.unwrap_or(0)),
+                    // An exit without a code is never a success.
+                    State::Exited => return Ok(status.exit_code.unwrap_or(1)),
                     State::Killed => return Ok(status.exit_code.unwrap_or(130)),
                     State::Starting | State::Running => {
                         // Owner gone without a terminal state ⇒ it crashed.
