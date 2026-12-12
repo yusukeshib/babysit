@@ -193,6 +193,8 @@ _babysit() {
                         '--grep=[Only show lines matching this regex]:regex:' \
                         '--raw[Include raw ANSI escapes]' \
                         '--since=[Only output bytes after this raw-log offset]:bytes:' \
+                        '--until=[With --since, stop after the line that holds byte BYTES-1]:bytes:' \
+                        '*--skip-json=[Replace matching JSONL lines by a skip marker (with --raw)]:K=V[,K=V...]:' \
                         '(-f --follow)'{-f,--follow}'[Stream new output live until exit]' \
                         '--json[Emit JSON {text, offset, done}]' \
                         '--timestamps[With --since --raw --json, add capture times]'

@@ -62,7 +62,7 @@ _babysit() {
 		COMPREPLY=($(compgen -W "plain ansi json" -- "$cur"))
 		return
 		;;
-	--id | --namespace | --namespace-prefix | --title | --timeout | --idle-timeout | --size | --view-cmd | --env | --interval | --recent | --tail | --grep | --since | --settle | --older-than | --hostname)
+	--id | --namespace | --namespace-prefix | --title | --timeout | --idle-timeout | --size | --view-cmd | --env | --interval | --recent | --tail | --grep | --since | --until | --skip-json | --settle | --older-than | --hostname)
 		return
 		;;
 	esac
@@ -91,7 +91,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --json" -- "$cur"))
 		;;
 	log | logs)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --tail --grep --raw --since -f --follow --json --timestamps" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --tail --grep --raw --since --until --skip-json -f --follow --json --timestamps" -- "$cur"))
 		;;
 	screenshot | shot)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --format --trim" -- "$cur"))

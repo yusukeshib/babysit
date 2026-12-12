@@ -272,6 +272,17 @@ pub enum Command {
         json: bool,
     },
     /// Show recent output from the wrapped command
+    ///
+    /// `--since`/`--until` read a range of the raw output log by byte offset;
+    /// with `--json`, `offset` is the raw offset just after what was output,
+    /// to resume from. With `--raw` and without `--grep` and `--json`, the
+    /// bytes that `--since` or `--follow` read are written unchanged.
+    ///
+    /// `--skip-json` is for JSONL output such as `pi --mode rpc`: a complete
+    /// line whose leading top-level string members match one rule is replaced
+    /// by the marker line `ESC _ babysit-skip:N ESC \` + LF, where N is the
+    /// byte length of the original line including its LF. Offsets stay those
+    /// of the original log.
     #[command(alias = "logs")]
     Log {
         #[command(flatten)]
@@ -283,10 +294,11 @@ pub enum Command {
         /// Only show lines matching this regex (applied before --tail)
         #[arg(long, value_name = "REGEX")]
         grep: Option<String>,
-        /// Include raw ANSI escapes (default: stripped). Output is always
-        /// UTF-8: invalid bytes become U+FFFD, so the length of the text can
-        /// differ from the raw byte count; resume from `offset`, never from a
-        /// length computed from the text.
+        /// Include raw ANSI escapes (default: stripped). With --since or
+        /// --follow and without --grep and --json, the log bytes are written
+        /// unchanged. Otherwise output is UTF-8: invalid bytes become U+FFFD,
+        /// so the length of the text can differ from the raw byte count;
+        /// resume from `offset`, never from a length computed from the text.
         #[arg(long)]
         raw: bool,
         /// Only output bytes after this raw-log offset. Pair with --json to
@@ -294,6 +306,36 @@ pub enum Command {
         /// line still being written is left for the next poll.
         #[arg(long, value_name = "BYTES")]
         since: Option<u64>,
+        /// With --since, stop after the line that holds byte BYTES-1: output
+        /// ends just after the first LF at index >= BYTES-1 (or at the current
+        /// end of the log). No line that starts at or after BYTES is output;
+        /// 0 outputs nothing. The log is not read past that line.
+        #[arg(
+            long,
+            value_name = "BYTES",
+            requires = "since",
+            conflicts_with_all = ["follow", "grep", "tail", "timestamps"]
+        )]
+        until: Option<u64>,
+        /// Replace each complete JSONL line whose leading top-level members
+        /// have every K with exactly the string value V by a marker line
+        /// `ESC _ babysit-skip:N ESC \` + LF (N = original line length
+        /// including its LF). Only members whose key and value are strings
+        /// without escapes count; numbers, true, false and null are skipped
+        /// over; the scan stops at the first object or array value and reads
+        /// at most the line's first 1 KiB. Repeat for alternatives (a line
+        /// matching any one flag is skipped). A first line whose start lies
+        /// before --since is never replaced. While the session runs, an
+        /// unfinished last line that could still be replaced is held back (the
+        /// JSON offset stops before it); once it has finished, such a line is
+        /// output unchanged. Requires --raw.
+        #[arg(
+            long = "skip-json",
+            value_name = "K=V[,K=V...]",
+            requires = "raw",
+            conflicts_with_all = ["grep", "tail", "timestamps"]
+        )]
+        skip_json: Vec<crate::rawlog::SkipRule>,
         /// Stream new output live until the session exits (like tail -f).
         #[arg(short = 'f', long, conflicts_with = "json")]
         follow: bool,
