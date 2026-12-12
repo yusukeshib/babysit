@@ -17,6 +17,11 @@ pub struct Meta {
     /// Fixed for the session's lifetime; absent in pre-namespace metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// The session this one was started from (the `$BABYSIT_SESSION_ID` its
+    /// `run` inherited, on whichever host), if any. Fixed for the session's
+    /// lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Maximum namespace length in bytes.
@@ -151,6 +156,8 @@ impl Status {
 pub struct SessionInfo {
     pub id: String,
     pub namespace: Option<String>,
+    /// The session this one was started from, if any (see [`Meta::parent`]).
+    pub parent: Option<String>,
     pub cmd: Vec<String>,
     pub state: String,
     pub alive: bool,
@@ -179,6 +186,7 @@ impl SessionInfo {
             state: state_str(status.state).to_string(),
             id: meta.id,
             namespace: meta.namespace,
+            parent: meta.parent,
             cmd: meta.cmd,
             exit_code: status.exit_code,
             note,
@@ -491,7 +499,7 @@ pub(crate) async fn claim_worker_id(bs: &Babysit, id: &str) -> Result<()> {
 
 /// Reject ids that aren't safe as a directory name. Keeps a user-supplied
 /// `--id` from escaping the sessions directory (path traversal).
-fn validate_id(id: &str) -> Result<()> {
+pub fn validate_id(id: &str) -> Result<()> {
     if id.is_empty() {
         return Err(anyhow!("session id must not be empty"));
     }
@@ -512,26 +520,35 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Generate a short, human-friendly session id ("3a7f"-style).
+/// Length of a generated session id.
+const ID_LEN: usize = 12;
+/// The characters of a generated session id: lowercase letters and digits,
+/// easy to read and to type, and never taken for an option.
+const ID_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Generate a random session id, unique across hosts in practice (36^12
+/// ids, as nanoid does with a custom alphabet): a session's `parent` names
+/// it by its id alone.
 pub fn new_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let pid = std::process::id() as u64;
-    let mix = nanos.wrapping_mul(2862933555777941757).wrapping_add(pid);
-    format!("{:04x}", (mix as u16))
+    let mut out = String::with_capacity(ID_LEN);
+    while out.len() < ID_LEN {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("the OS random source is available");
+        // Bytes past the largest multiple of 36 are dropped, so every
+        // character is equally likely.
+        for b in bytes {
+            if out.len() < ID_LEN && usize::from(b) < 252 {
+                out.push(ID_ALPHABET[usize::from(b) % 36] as char);
+            }
+        }
+    }
+    out
 }
 
-/// Generate a short id that doesn't collide with an existing session dir.
-///
-/// The 16-bit space behind `new_id` is small, so without a check two
-/// concurrent sessions could hash to the same id and clobber each other's
-/// directory (meta/status/socket). Retry until we find a free one; fall
-/// back to a raw id if the space is somehow exhausted.
+/// Generate an id that no session directory here has (a collision is
+/// practically impossible, but would clobber another session's files).
 pub async fn new_unique_id(bs: &Babysit) -> String {
-    for _ in 0..10_000 {
+    loop {
         let id = new_id();
         if !tokio::fs::try_exists(bs.session_dir(&id))
             .await
@@ -540,7 +557,6 @@ pub async fn new_unique_id(bs: &Babysit) -> String {
             return id;
         }
     }
-    new_id()
 }
 
 pub async fn write_meta(bs: &Babysit, meta: &Meta) -> Result<()> {
@@ -813,6 +829,7 @@ mod tests {
             babysit_pid: 123,
             started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
             namespace: None,
+            parent: None,
         }
     }
 
@@ -1007,6 +1024,7 @@ mod tests {
                 },
                 started_at: Utc::now(),
                 namespace: (n % 3 == 0).then(|| format!("ns/{}", n % 2)),
+                parent: None,
             };
             write_meta(&bs, &meta).await.unwrap();
             let state = match n % 4 {
@@ -1148,6 +1166,7 @@ mod tests {
             babysit_pid: std::process::id(),
             started_at: Utc::now(),
             namespace: None,
+            parent: None,
         };
         write_meta(&bs, &reused).await.unwrap();
         let listed = bs.list_sessions().await.unwrap();

@@ -617,3 +617,83 @@ async fn ts_events_still_forwards_sync_requests() {
     assert!(status.success());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A ts:// run started from inside a session records it as its parent on
+/// the remote host: the inherited `$BABYSIT_SESSION_ID` is forwarded, as the
+/// namespace is.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_run_forwards_the_parent() {
+    let home = short_home("tsparent");
+    fake_serve(&home);
+    let run = Command::new(bin())
+        .env("HOME", &home)
+        .env_remove("BABYSIT_NAMESPACE")
+        .env("BABYSIT_SESSION_ID", "caller0parent")
+        .args([
+            "--host", "ts://box", "run", "--id", "tschild", "--detach", "--", "sleep", "30",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let list = cli(&home, &["--host", "ts://box", "list", "--json"]).await;
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let child = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "tschild")
+        .expect("the child is listed");
+    assert_eq!(child["parent"], "caller0parent");
+    cli(&home, &["--host", "ts://box", "kill", "-s", "tschild"]).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A remote babysit older than `--parent` still starts the session, without
+/// a parent: the flag is dropped when that babysit rejects it.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_run_without_parent_support_on_the_remote_still_starts() {
+    let home = short_home("tsoldparent");
+    fake_serve(&home);
+    // The "remote" babysit rejects --parent as clap does for an unknown flag.
+    let wrapper = home.join("remote-babysit");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --parent ] && {{ echo \"error: unexpected argument '--parent' found\" >&2; exit 2; }}; done\nHOME='{}' exec '{}' \"$@\"\n",
+            home.display(),
+            bin().display()
+        ),
+    )
+    .unwrap();
+    let run = Command::new(bin())
+        .env("HOME", &home)
+        .env_remove("BABYSIT_NAMESPACE")
+        .env("BABYSIT_SESSION_ID", "caller0parent")
+        .args([
+            "--host", "ts://box", "run", "--id", "tsold", "--detach", "--", "sleep", "30",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let list = cli(&home, &["--host", "ts://box", "list", "--json"]).await;
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let child = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "tsold")
+        .expect("the session started");
+    assert_eq!(child["parent"], Value::Null);
+    cli(&home, &["--host", "ts://box", "kill", "-s", "tsold"]).await;
+    let _ = std::fs::remove_dir_all(&home);
+}

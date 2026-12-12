@@ -43,6 +43,7 @@ impl Babysit {
                             serde_json::json!({
                                 "id": m.id,
                                 "namespace": m.namespace,
+                                "parent": m.parent,
                                 "cmd": m.cmd,
                                 "state": s.state,
                                 "alive": is_owner_alive(m, s),

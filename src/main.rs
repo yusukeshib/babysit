@@ -69,6 +69,7 @@ async fn run() -> Result<()> {
                 None,
                 Vec::new(),
                 env_namespace(),
+                env_parent(),
                 None,
             )
             .await?;
@@ -89,6 +90,7 @@ async fn run() -> Result<()> {
             cli::Command::Run {
                 id,
                 namespace,
+                parent,
                 title,
                 detach,
                 detached_id,
@@ -110,8 +112,7 @@ async fn run() -> Result<()> {
                     remote::verify(&host).await?;
                 }
                 let generated = id.is_none();
-                let id =
-                    id.unwrap_or_else(|| format!("{}{}", session::new_id(), session::new_id()));
+                let id = id.unwrap_or_else(session::new_id);
                 let mut args = vec![
                     "run".into(),
                     "--id".into(),
@@ -124,6 +125,12 @@ async fn run() -> Result<()> {
                 if let Some(namespace) = namespace.or_else(env_namespace) {
                     babysit::session::validate_namespace(&namespace)?;
                     args.extend(["--namespace".into(), namespace]);
+                }
+                // So is the session it is started from.
+                let parent = parent.or_else(env_parent);
+                if let Some(parent) = &parent {
+                    session::validate_id(parent)?;
+                    args.extend(["--parent".into(), parent.clone()]);
                 }
                 // Titles are not inherited, so only an explicit --title is
                 // forwarded (`=` form: a title may start with `-`).
@@ -159,7 +166,21 @@ async fn run() -> Result<()> {
                 }
                 args.push("--".into());
                 args.extend(cmd.clone());
-                let output = remote::capture(&host, &args).await?;
+                let mut output = remote::capture(&host, &args).await?;
+                // A babysit there older than parents rejects the flag before
+                // it starts anything: start the session without a parent.
+                if let Some(parent) = &parent
+                    && !output.status.success()
+                    && rejects_parent_flag(&output.stderr)
+                {
+                    let at = args
+                        .iter()
+                        .position(|a| a == "--parent")
+                        .expect("--parent was added");
+                    debug_assert_eq!(&args[at + 1], parent);
+                    args.drain(at..at + 2);
+                    output = remote::capture(&host, &args).await?;
+                }
                 let created = if output.status.success() {
                     true
                 } else if generated && output.status.code() == Some(255) {
@@ -247,6 +268,7 @@ async fn run() -> Result<()> {
         cli::Command::Run {
             id,
             namespace,
+            parent,
             title,
             detach,
             detached_id,
@@ -276,6 +298,7 @@ async fn run() -> Result<()> {
                     cwd,
                     env,
                     namespace.or_else(env_namespace),
+                    parent.or_else(env_parent),
                     title,
                 )
                 .await?;
@@ -516,6 +539,21 @@ async fn run() -> Result<()> {
 /// The inherited `$BABYSIT_NAMESPACE`, if set and non-empty. `run` uses it
 /// when `--namespace` is absent, so sessions started inside a namespaced
 /// session join the same namespace.
+/// Whether a remote `run` failed because that babysit predates `--parent`
+/// (clap's error for an unknown flag).
+fn rejects_parent_flag(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("unexpected argument '--parent'")
+}
+
+/// The session `run` is started from: the inherited `$BABYSIT_SESSION_ID`
+/// (babysit gives it to every command it wraps, and their children keep
+/// it), if set and a valid id. Recorded as the new session's `parent`.
+fn env_parent() -> Option<String> {
+    std::env::var("BABYSIT_SESSION_ID")
+        .ok()
+        .filter(|id| session::validate_id(id).is_ok())
+}
+
 fn env_namespace() -> Option<String> {
     std::env::var("BABYSIT_NAMESPACE")
         .ok()

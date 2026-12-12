@@ -23,6 +23,20 @@ unchanged.
 `-s <id>` selects a session; there is no "most recent" fallback. Inside the
 wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
 
+Without `--id`, `run` generates a random id of 12 lowercase letters and
+digits, unique across hosts in practice.
+
+## Parents
+
+A session records the session it was started from as `parent`: `run` takes
+the `$BABYSIT_SESSION_ID` it inherits, however many processes sit in between
+(a shell, an agent and its tools). A session started from outside any
+session has none. Remote `run` forwards it, so a parent can be on another
+host; ids name sessions across hosts. The sessions of every host, joined by
+`parent`, form one tree. `list --json` and `events` include `parent` (`null`
+when there is none). A process that drops the environment (`env -i`, `sudo`)
+starts a session without a parent.
+
 ## Namespaces
 
 `run --namespace NS` groups a session (letters, digits, `-`, `_`, `.`, `/`,

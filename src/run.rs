@@ -49,6 +49,7 @@ impl Babysit {
             Vec::new(),
             None,
             None,
+            None,
         )
         .await
     }
@@ -74,10 +75,14 @@ impl Babysit {
         cwd: Option<PathBuf>,
         env: Vec<(String, String)>,
         namespace: Option<String>,
+        parent: Option<String>,
         title: Option<String>,
     ) -> Result<i32> {
         if let Some(namespace) = &namespace {
             session::validate_namespace(namespace)?;
+        }
+        if let Some(parent) = &parent {
+            session::validate_id(parent)?;
         }
         let title = title.as_deref().map(session::require_title).transpose()?;
         // Parse the inputs up front so a bad value errors before we spawn.
@@ -106,6 +111,7 @@ impl Babysit {
                 view_cmd,
                 env,
                 namespace,
+                parent,
                 title,
             )
             .await?;
@@ -125,6 +131,7 @@ impl Babysit {
             cwd.as_deref(),
             &env,
             namespace.as_deref(),
+            parent.as_deref(),
             title.as_deref(),
         )?;
         self.await_registration(&session_id, &mut worker).await?;
@@ -177,6 +184,7 @@ impl Babysit {
         view_cmd: Option<String>,
         mut env: Vec<(String, String)>,
         namespace: Option<String>,
+        parent: Option<String>,
         title: Option<String>,
     ) -> Result<()> {
         // Before meta: once a session is listed, its title is already there.
@@ -189,6 +197,7 @@ impl Babysit {
             babysit_pid: std::process::id(),
             started_at: Utc::now(),
             namespace: namespace.clone(),
+            parent,
         };
         session::write_meta_with_tty(self, &meta, tty).await?;
         session::write_status(self, &id, &Status::starting()).await?;
@@ -465,6 +474,7 @@ impl Babysit {
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
         namespace: Option<&str>,
+        parent: Option<&str>,
         title: Option<&str>,
     ) -> Result<std::process::Child> {
         use std::process::{Command, Stdio};
@@ -479,6 +489,9 @@ impl Babysit {
             .arg(self.root());
         if let Some(namespace) = namespace {
             command.arg("--namespace").arg(namespace);
+        }
+        if let Some(parent) = parent {
+            command.arg("--parent").arg(parent);
         }
         if let Some(title) = title {
             // `=` form: a title may start with `-`.
