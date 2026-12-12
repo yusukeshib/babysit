@@ -257,6 +257,13 @@ impl Pane {
     ) -> Result<Self> {
         anyhow::ensure!(!cmd.is_empty(), "empty command");
 
+        // Open the log before the command starts: a command must never run
+        // without the capture its session promises.
+        if let Some(path) = output_log {
+            hub.configure_log(path)
+                .with_context(|| format!("opening output log {}", path.display()))?;
+        }
+
         // Each backend yields: the child handle, a writer for its stdin, an
         // optional PTY master (for resize), and one or more output readers.
         let child: Box<dyn portable_pty::Child + Send + Sync>;
@@ -294,12 +301,25 @@ impl Pane {
             // prevents EOF on master read when the child exits.
             drop(pair.slave);
 
-            readers.push(
-                pair.master
-                    .try_clone_reader()
-                    .context("cloning PTY reader")?,
-            );
-            writer = pair.master.take_writer().context("taking PTY writer")?;
+            let io = pair
+                .master
+                .try_clone_reader()
+                .context("cloning PTY reader")
+                .and_then(|reader| {
+                    Ok((
+                        reader,
+                        pair.master.take_writer().context("taking PTY writer")?,
+                    ))
+                });
+            let (reader, pty_writer) = match io {
+                Ok(io) => io,
+                Err(error) => {
+                    discard_child(spawned);
+                    return Err(error);
+                }
+            };
+            readers.push(reader);
+            writer = pty_writer;
             master = Some(Mutex::new(pair.master));
             child = spawned;
         } else {
@@ -324,17 +344,23 @@ impl Pane {
                 c.process_group(0);
             }
             let mut spawned = c.spawn().with_context(|| format!("spawning {:?}", cmd))?;
-            writer = Box::new(spawned.stdin.take().context("taking child stdin")?);
-            readers.push(Box::new(
-                spawned.stdout.take().context("taking child stdout")?,
-            ));
-            readers.push(Box::new(
-                spawned.stderr.take().context("taking child stderr")?,
-            ));
+            let stdio = (
+                spawned.stdin.take(),
+                spawned.stdout.take(),
+                spawned.stderr.take(),
+            );
             // portable_pty implements Child/ChildKiller for std::process::Child,
             // so the wait/kill machinery below is identical to the PTY path.
+            let spawned: Box<dyn portable_pty::Child + Send + Sync> = Box::new(spawned);
+            let (Some(stdin), Some(stdout), Some(stderr)) = stdio else {
+                discard_child(spawned);
+                anyhow::bail!("taking the child's stdio");
+            };
+            writer = Box::new(stdin);
+            readers.push(Box::new(stdout));
+            readers.push(Box::new(stderr));
             master = None;
-            child = Box::new(spawned);
+            child = spawned;
         }
 
         // Grab an independent killer + the pid up front, before `child` is
@@ -345,10 +371,7 @@ impl Pane {
         let exit_status: Arc<Mutex<Option<ExitInfo>>> = Arc::new(Mutex::new(None));
         let exit_notify = Arc::new(tokio::sync::Notify::new());
         let reader_done = Arc::new(tokio::sync::Notify::new());
-        if let Some(path) = output_log {
-            hub.configure_log(path)
-                .with_context(|| format!("opening output log {}", path.display()))?;
-        }
+        // Nothing below can fail: the command is supervised from here on.
         // Virtual terminal sized to the PTY (no scrollback: a screenshot is a
         // single visible frame). Kept in sync with the PTY via `resize`.
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
@@ -538,6 +561,17 @@ impl Pane {
     }
 }
 
+/// Stop and reap a command whose supervision could not be set up, so it never
+/// runs unsupervised. Kills its whole isolated process group where possible.
+fn discard_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id() {
+        let _ = signal_process_group(pid, nix::sys::signal::Signal::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(unix)]
 fn signal_process_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<()> {
     use nix::errno::Errno;
@@ -692,6 +726,32 @@ mod tests {
         assert!(hub.subscribe_resumable(Some(0)).is_ok());
         drop(hub);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A setup failure (here: the output log cannot be opened) must not leave
+    /// the command running unsupervised.
+    #[test]
+    fn spawn_setup_failure_does_not_leak_the_command() {
+        for tty in [false, true] {
+            let dir = test_log_dir();
+            let log = dir.join("output.log");
+            std::fs::create_dir(&log).unwrap();
+            let marker = dir.join("started");
+            let script = format!("sleep 0.3; touch {}", marker.display());
+            let spawned = Pane::spawn(
+                &["sh".into(), "-c".into(), script],
+                24,
+                80,
+                &[],
+                Some(&log),
+                OutputHub::new(),
+                tty,
+            );
+            assert!(spawned.is_err());
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            assert!(!marker.exists(), "the command kept running (tty={tty})");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
