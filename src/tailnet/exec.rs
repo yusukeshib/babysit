@@ -166,7 +166,12 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .kill_on_drop(false);
+        .kill_on_drop(false)
+        // The client forwards the session it runs in (`--parent`) and its
+        // namespace itself; the server's own (it may run inside a babysit
+        // session) must not leak into the request.
+        .env_remove("BABYSIT_SESSION_ID")
+        .env_remove("BABYSIT_NAMESPACE");
     match header.term.as_deref().filter(|term| !term.is_empty()) {
         Some(term) => command.env("TERM", term),
         None => command.env_remove("TERM"),
