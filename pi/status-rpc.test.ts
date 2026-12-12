@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-test("RPC re-sends the active status line periodically, clears it once when idle, spawns no CLI per tick, and delivers process completion once", () => {
+test("RPC publishes no status line, spawns no CLI per tick, and delivers process completion once", () => {
 const dir = mkdtempSync(path.join(tmpdir(), "pi-status-rpc-"));
 const root = path.join(dir, "root");
 const meta = path.join(root, "rpc-test", "meta");
@@ -58,9 +58,8 @@ let shutDown = false;
 try {
  await hooks.get('session_start')({}, ctx);
  await new Promise(resolve => setTimeout(resolve, 1500));
- // RPC always links the item and re-sends the same text every interval while active.
- const shown = ['setStatus', 'pi-babysit', '\\x1b]8;;babysit://open?host=local&session=job\\x1b\\\\Background fixture\\x1b]8;;\\x1b\\\\'];
- assert(uiRequests.length >= 3 && uiRequests.every(r => JSON.stringify(r) === JSON.stringify(shown)), 'active status must be re-sent periodically: ' + JSON.stringify(uiRequests));
+ // The status line is TUI-only: a running session publishes no extension UI request in RPC mode.
+ assert.deepEqual(uiRequests, [], 'RPC must not publish a status line: ' + JSON.stringify(uiRequests));
  assert.equal(messages.length, 0, 'a running session must not notify');
  status('exited', 0);
  const exitedAt = Date.now();
@@ -75,12 +74,7 @@ try {
  assert(messages[0].content.includes('fixture output'));
  assert(!messages[0].content.includes('\\x1b'), 'output must be stripped of terminal controls');
  assert(messages[0].content.includes('Background fixture'));
- const cleared = uiRequests.findIndex(r => r[2] === undefined);
- assert(cleared > 0 && uiRequests.slice(0, cleared).every(r => JSON.stringify(r) === JSON.stringify(shown)), JSON.stringify(uiRequests));
- assert.equal(uiRequests.length, cleared + 1, 'idle must clear once and stop re-sending');
- const idleCount = uiRequests.length;
- await new Promise(resolve => setTimeout(resolve, 1000));
- assert.equal(uiRequests.length, idleCount, 'no re-send while idle');
+ assert.deepEqual(uiRequests, [], 'RPC must not publish or clear a status line: ' + JSON.stringify(uiRequests));
  const spawned = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n').filter(Boolean);
  // One self-host lookup (unavailable here, so links stay local and it is not retried per tick),
  // one resident registry stream and one log read for the completion; nothing per tick.
@@ -88,7 +82,7 @@ try {
  assert.deepEqual(spawned.filter(c => c !== 'tailnet status --json'), ['--version', 'events --namespace pi/rpc-test', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
  await hooks.get('session_shutdown')({reason:'reload'}, ctx);
  shutDown = true;
- assert.equal(uiRequests.length, idleCount, 'shutdown with no status shown must not publish');
+ assert.deepEqual(uiRequests, [], 'shutdown must not publish a status line');
 } finally {
  supervisor.kill();
  if (!shutDown) await hooks.get('session_shutdown')({reason:'reload'}, ctx);
@@ -97,7 +91,7 @@ try {
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0", PI_BABYSIT_STATUS_INTERVAL: "300ms" },
+			env: { ...process.env, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
 			encoding: "utf8", timeout: 25_000,
 		});
 		expect(result.status, result.stdout + result.stderr).toBe(0);

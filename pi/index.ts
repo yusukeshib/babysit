@@ -3115,15 +3115,10 @@ async function spawnSubagent(
 // status line (passive one-line list of active sessions)
 // ---------------------------------------------------------------------------
 
-/** Key of the extension status pi shows in its footer (TUI) or forwards (RPC). */
+/** Key of the extension status pi shows in its footer (TUI only). */
 export const SESSION_STATUS_KEY = "pi-babysit";
 /** Maximum terminal columns of one session title in the status line. */
 export const SESSION_STATUS_TITLE_WIDTH = 24;
-/**
- * Re-send interval of a shown status. RPC clients (nursery) only see statuses
- * that pass through the output stream and cannot query the current one.
- */
-export const SESSION_STATUS_INTERVAL_MS = parseDurMs(process.env.PI_BABYSIT_STATUS_INTERVAL ?? "5s") ?? 5_000;
 
 /** Running sessions (including reusable idle agents), newest first. */
 export function activeSessions(sessions: BsSession[], startedAt: (id: string) => number): BsSession[] {
@@ -4382,20 +4377,15 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// The status text last published. A change is published at once; a shown
-	// status is re-sent every SESSION_STATUS_INTERVAL_MS so stream readers that
-	// join later see it; nothing active clears it once and stops re-sending.
+	// The status text last published. A change is published at once; it is
+	// cleared when no session is active. The status line is TUI-only: in RPC mode Pi
+	// would forward every setStatus to the client as an extension UI request,
+	// so nothing is published there.
 	let sessionStatus: string | undefined;
-	let statusTimer: ReturnType<typeof setInterval> | undefined;
-	const stopStatusTimer = () => {
-		if (statusTimer) clearInterval(statusTimer);
-		statusTimer = undefined;
-	};
 	const refreshStatus = async (ctx: ExtensionContext, snapshot?: BsSession[]) => {
-		if (!ctx.hasUI) return;
+		if (ctx.mode !== "tui") return;
 		const all = snapshot ?? (await listSessions()).sessions;
-		// RPC clients that understand OSC 8 render the links; others can strip them.
-		const links = ctx.mode === "rpc" || getCapabilities().hyperlinks;
+		const links = getCapabilities().hyperlinks;
 		const items = activeSessions(all, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionStatusItem => {
 			const meta = readMeta(session.id);
 			// The name nursery shows: the babysit title (set from the recorded
@@ -4411,16 +4401,6 @@ export default function (pi: ExtensionAPI) {
 		if (text === sessionStatus) return;
 		sessionStatus = text;
 		ctx.ui.setStatus(SESSION_STATUS_KEY, text);
-		stopStatusTimer();
-		if (text === undefined) return;
-		statusTimer = setInterval(() => {
-			try {
-				if (sessionStatus !== undefined) ctx.ui.setStatus(SESSION_STATUS_KEY, sessionStatus);
-			} catch {
-				stopStatusTimer(); // the context was replaced
-			}
-		}, SESSION_STATUS_INTERVAL_MS);
-		statusTimer.unref?.();
 	};
 
 	type DisplayStatus = "started" | "running" | "idle" | "success" | "failed" | "terminated";
@@ -4662,8 +4642,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (event, ctx?: ExtensionContext) => {
 		// The next extension instance (reload, session switch) starts with no
-		// status; do not leave this one's sessions on a client that keeps statuses.
-		stopStatusTimer();
+		// status; do not leave this one's sessions in the footer.
 		if (sessionStatus !== undefined) {
 			sessionStatus = undefined;
 			try {
