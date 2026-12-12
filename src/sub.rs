@@ -245,7 +245,8 @@ impl Babysit {
                     .await
                     .unwrap_or_default();
                 let size = session::read_size(self, &id).await;
-                crate::render::render_log_sized(&bytes, size, format, trim)
+                let tty = session::read_tty(self, &id).await.unwrap_or(true);
+                crate::render::render_log_sized(&bytes, size, tty, format, trim)
             }
         };
 
@@ -1258,7 +1259,8 @@ async fn current_screen_text(bs: &Babysit, id: &str) -> String {
                 .await
                 .unwrap_or_default();
             let size = session::read_size(bs, id).await;
-            crate::render::render_log_sized(&bytes, size, ShotFormat::Plain, false)
+            let tty = session::read_tty(bs, id).await.unwrap_or(true);
+            crate::render::render_log_sized(&bytes, size, tty, ShotFormat::Plain, false)
         }
     };
     data.get("text")

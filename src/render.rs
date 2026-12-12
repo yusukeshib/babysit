@@ -14,20 +14,24 @@ use crate::cli::ShotFormat;
 pub const DEFAULT_SCREENSHOT_SIZE: (u16, u16) = (24, 80);
 
 /// Render a finished session's screen by replaying its raw output log through
-/// a fresh virtual terminal of the default size. Prefer [`render_log_sized`]
-/// with the session's recorded size.
+/// a fresh virtual terminal of the default size, assuming the session ran in
+/// a PTY. Prefer [`render_log_sized`] with the session's recorded size and
+/// tty flag.
 pub fn render_log(bytes: &[u8], format: ShotFormat, trim: bool) -> serde_json::Value {
-    render_log_sized(bytes, None, format, trim)
+    render_log_sized(bytes, None, true, format, trim)
 }
 
 /// Render a finished session's screen by replaying its raw output log through
 /// a fresh virtual terminal of `size` (`(cols, rows)`, the session's last
 /// terminal size; the default when unknown). Imperfect (the whole log is
 /// replayed at the final size, even output written before a resize), but lets
-/// `screenshot` work after the command exits.
+/// `screenshot` work after the command exits. A session that ran with plain
+/// pipes (`--no-tty`, `tty` false) has bare `\n` line ends, which a PTY would
+/// have turned into `\r\n`; they are translated the same way before rendering.
 pub fn render_log_sized(
     bytes: &[u8],
     size: Option<(u16, u16)>,
+    tty: bool,
     format: ShotFormat,
     trim: bool,
 ) -> serde_json::Value {
@@ -36,8 +40,29 @@ pub fn render_log_sized(
         None => DEFAULT_SCREENSHOT_SIZE,
     };
     let mut parser = vt100::Parser::new(rows, cols, 0);
-    parser.process(bytes);
+    if tty {
+        parser.process(bytes);
+    } else {
+        parser.process(&onlcr(bytes));
+    }
     render_screen(parser.screen(), format, trim)
+}
+
+/// Translate every `\n` to `\r\n`, as a PTY's output processing (ONLCR) does.
+/// A virtual terminal treats `\n` as "down one row" only, so untranslated
+/// pipe output would render as a staircase.
+pub fn onlcr(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !bytes.contains(&b'\n') {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    for &byte in bytes {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Serialize a vt100 color to a compact, agent-friendly string:
@@ -237,6 +262,17 @@ mod tests {
     fn render_log_replays_a_finished_session() {
         let out = render_log(b"done\n", ShotFormat::Plain, true);
         assert_eq!(out["text"], "done");
+    }
+
+    /// Pipe output has bare `\n` line ends; rendered as-is, each line would
+    /// start one column further right.
+    #[test]
+    fn pipe_output_renders_lines_at_column_zero() {
+        let out = render_log_sized(b"a\nb\r\nc\n", None, false, ShotFormat::Plain, true);
+        assert_eq!(out["text"], "a\nb\nc");
+        let tty = render_log_sized(b"a\r\nb\r\n", None, true, ShotFormat::Plain, true);
+        assert_eq!(tty["text"], "a\nb");
+        assert_eq!(&*onlcr(b"x\ny"), b"x\r\ny");
     }
 
     #[test]
