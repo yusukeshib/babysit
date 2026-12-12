@@ -262,7 +262,8 @@ pub enum Command {
     /// since your last check, the command produced nothing new — no need to
     /// re-screenshot. `screen_seq` is live-only; it is `null` once the worker
     /// has exited. Use `output_bytes` as the `--since` offset for `expect`/`log`
-    /// to read only what arrives after a point.
+    /// to read only what arrives after a point. `alive` and `status` are as in
+    /// `list --json`: a `running` state whose worker died is `status: "dead"`.
     #[command(aliases = ["st", "info"])]
     Status {
         #[command(flatten)]
@@ -275,23 +276,30 @@ pub enum Command {
     Log {
         #[command(flatten)]
         sel: SessionSel,
-        /// Last N lines (default: full)
-        #[arg(long)]
+        /// Last N lines (default: full). With --follow, start streaming at
+        /// the last N lines (like `tail -f`)
+        #[arg(long, conflicts_with = "since")]
         tail: Option<usize>,
         /// Only show lines matching this regex (applied before --tail)
         #[arg(long, value_name = "REGEX")]
         grep: Option<String>,
-        /// Include raw ANSI escapes (default: stripped)
+        /// Include raw ANSI escapes (default: stripped). Output is always
+        /// UTF-8: invalid bytes become U+FFFD, so the length of the text can
+        /// differ from the raw byte count; resume from `offset`, never from a
+        /// length computed from the text.
         #[arg(long)]
         raw: bool,
         /// Only output bytes after this raw-log offset. Pair with --json to
-        /// get the new offset back for incremental polling.
+        /// get the new offset back for incremental polling. With --grep, a
+        /// line still being written is left for the next poll.
         #[arg(long, value_name = "BYTES")]
         since: Option<u64>,
         /// Stream new output live until the session exits (like tail -f).
-        #[arg(short = 'f', long)]
+        #[arg(short = 'f', long, conflicts_with = "json")]
         follow: bool,
-        /// Emit JSON `{text, offset, done}` instead of raw text.
+        /// Emit JSON `{text, offset, done}` instead of raw text. `offset` is
+        /// the raw-log byte offset where the text ends (pass it to `--since`);
+        /// `done` means the session had finished, so nothing follows.
         #[arg(long)]
         json: bool,
         /// With `--since --raw --json`, add `timestamps`: capture rows
@@ -382,11 +390,17 @@ pub enum Command {
         json: bool,
     },
     /// Send text to the wrapped command's stdin (newline appended)
+    ///
+    /// The appended newline is a line feed (`\n`), which submits a line to
+    /// programs that read lines. Full-screen TUIs in raw mode read it as
+    /// Ctrl-J instead of Enter: for those, send the text with `--no-newline`,
+    /// then press Enter with `babysit key -s ID Enter`.
     #[command(alias = "type")]
     Send {
         #[command(flatten)]
         sel: SessionSel,
-        /// Text to send
+        /// Text to send (may start with `-`)
+        #[arg(allow_hyphen_values = true)]
         text: String,
         /// Don't append a trailing newline
         #[arg(short = 'n', long = "no-newline")]
@@ -417,12 +431,17 @@ pub enum Command {
     /// raw stream contains your own keystrokes — wait for the program's *reply*
     /// marker, not what you typed. By default the whole log is scanned, so an
     /// already-printed marker still matches; use `--since`/`--from-now` to wait
-    /// for a specific new response race-free.
+    /// for a specific new response race-free. A stream match must fit in the
+    /// last 1 MiB of scanned output, extended back to the start of its first
+    /// line (lines up to 64 MiB).
+    ///
+    /// Exits 0 on a match, 124 on timeout, and 1 if the session ends (or its
+    /// worker dies) first.
     Expect {
         #[command(flatten)]
         sel: SessionSel,
-        /// Regex to wait for
-        #[arg(value_name = "REGEX")]
+        /// Regex to wait for (may start with `-`, e.g. `--More--`)
+        #[arg(value_name = "REGEX", allow_hyphen_values = true)]
         pattern: String,
         /// Give up after this long; exits 124. Defaults to 30s so a missing
         /// marker can't hang an agent forever; pass `0`/`none` to wait
@@ -437,7 +456,7 @@ pub enum Command {
         since: Option<u64>,
         /// Only match output produced from now on (ignore the existing log).
         /// Default scans the whole log, so an already-printed marker matches.
-        #[arg(long = "from-now")]
+        #[arg(long = "from-now", conflicts_with = "since")]
         from_now: bool,
         /// Match against raw output including ANSI escapes (default: stripped)
         #[arg(long)]
@@ -446,11 +465,16 @@ pub enum Command {
         /// instead of the raw output stream. Use this for full-screen TUIs
         /// that redraw in place (menus, pickers), where the text you see on
         /// screen never appears as a contiguous run in the byte stream.
-        /// Matches the whole current screen each poll; `--since`/`--from-now`
-        /// (stream offsets) don't apply and are ignored.
-        #[arg(long)]
+        /// Matches the whole current screen each poll, so the stream options
+        /// `--since`, `--from-now` and `--raw` don't apply.
+        #[arg(long, conflicts_with_all = ["since", "from_now", "raw"])]
         screen: bool,
-        /// Emit JSON `{matched, offset}` instead of the matched text
+        /// Emit JSON `{matched, offset}` instead of the matched text.
+        /// `offset` is the raw-log position up to which output had been read
+        /// when the match was found: at or after the end of the match, not
+        /// exactly there. A later marker read in the same chunk lies before
+        /// it, so to wait for a *next* response, take `send --json`'s
+        /// `offset` instead. `--screen` matches have no `offset`.
         #[arg(long)]
         json: bool,
     },
@@ -659,4 +683,74 @@ pub enum ShotFormat {
     Ansi,
     /// Structured JSON: size, cursor, and per-cell text + colors/attributes.
     Json,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        Cli::try_parse_from(std::iter::once("babysit").chain(args.iter().copied()))
+            .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn conflicting_reader_flags_are_rejected() {
+        for args in [
+            &["log", "-s", "x", "--tail", "5", "--since", "0"][..],
+            &["log", "-s", "x", "--follow", "--json"],
+            &["expect", "-s", "x", "--since", "0", "--from-now", "re"],
+            &["expect", "-s", "x", "--screen", "--since", "0", "re"],
+            &["expect", "-s", "x", "--screen", "--from-now", "re"],
+            &["expect", "-s", "x", "--screen", "--raw", "re"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
+        for args in [
+            &["log", "-s", "x", "--follow", "--tail", "5"][..],
+            &["log", "-s", "x", "--since", "0", "--json"],
+            &["expect", "-s", "x", "--screen", "--json", "re"],
+            &["expect", "-s", "x", "--since", "3", "--raw", "re"],
+        ] {
+            parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn send_text_and_expect_regex_may_start_with_a_hyphen() {
+        let send = |args: &[&str]| match parse(args).unwrap() {
+            Command::Send {
+                text,
+                no_newline,
+                json,
+                sel,
+            } => (text, no_newline, json, sel.session),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            send(&["send", "-s", "x", "-y"]),
+            ("-y".into(), false, false, Some("x".into()))
+        );
+        assert_eq!(
+            send(&["send", "-s", "x", "--json", "-n", "--More--"]),
+            ("--More--".into(), true, true, Some("x".into()))
+        );
+        assert_eq!(
+            send(&["send", "--json", "-s", "x", "hello"]),
+            ("hello".into(), false, true, Some("x".into()))
+        );
+        let expect = |args: &[&str]| match parse(args).unwrap() {
+            Command::Expect { pattern, json, .. } => (pattern, json),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            expect(&["expect", "-s", "x", "--json", "--More--"]),
+            ("--More--".into(), true)
+        );
+        assert_eq!(
+            expect(&["expect", "-s", "x", "--timeout", "5s", "-->"]),
+            ("-->".into(), false)
+        );
+    }
 }
