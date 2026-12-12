@@ -103,8 +103,9 @@ fn send_reports_input_the_command_cannot_take() {
 fn send_to_a_command_that_does_not_read_times_out() {
     let root = temp_root("send-stalled");
     let id = start(&root, &["--no-tty", "--", "sleep", "30"]);
-    // More than a pipe buffer holds.
-    let text = "x".repeat(256 * 1024);
+    // More than a pipe buffer holds (64 KiB), and less than Linux allows for
+    // one argument (128 KiB).
+    let text = "x".repeat(100 * 1024);
     let sender = {
         let root = root.clone();
         let id = id.clone();
