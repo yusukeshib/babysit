@@ -1,0 +1,121 @@
+ts_dataplane: drop packets for a transport whose receiver is gone
+
+write_to_overlay and write_to_underlay unwrapped the channel send, so the
+data plane panicked when a transport's receiver was dropped first (seen
+while a node shut down). Drop the packets and remove the dead transport
+instead, as send_underlay already tolerates a closed transport.
+
+diff --git a/ts_dataplane/src/async_tokio.rs b/ts_dataplane/src/async_tokio.rs
+index 46e8adc..f28b3bb 100644
+--- a/ts_dataplane/src/async_tokio.rs
++++ b/ts_dataplane/src/async_tokio.rs
+@@ -281,6 +281,7 @@ impl DataPlane {
+         };
+ 
+         let mut core = self.core_state.lock().await;
++        let core = &mut *core;
+ 
+         // To avoid cloning the active peer map repeatedly to compare it against the last state,
+         // compare the length before and after processing packets. It can only grow unless a GC ran
+@@ -351,11 +352,11 @@ impl DataPlane {
+         }
+ 
+         if let Some(to_peers) = to_peers {
+-            write_to_underlay(&core, to_peers).await;
++            write_to_underlay(core, to_peers);
+         }
+ 
+         if let Some(to_local) = to_local {
+-            write_to_overlay(&core, to_local).await;
++            write_to_overlay(core, to_local);
+         }
+     }
+ 
+@@ -370,21 +371,43 @@ impl DataPlane {
+     }
+ }
+ 
+-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
++/// Write packets to overlay transports.
++///
++/// A transport whose receiver is gone (e.g. it shut down before the data plane) is removed and its
++/// packets are dropped.
++fn write_to_overlay(slf: &mut CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
+     for (id, packets) in packets {
+         if let Some(queue) = slf.overlay_transports.get(&id) {
+             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
+-            queue.send(packets).unwrap();
++            if let Err(mpsc::error::SendError(packets)) = queue.send(packets) {
++                tracing::debug!(
++                    overlay_id = ?id,
++                    n_packets = packets.len(),
++                    "overlay transport closed, dropping packets and transport"
++                );
++                slf.overlay_transports.remove(&id);
++            }
+         }
+     }
+ }
+ 
+-async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::Result) {
++/// Write packets to underlay transports.
++///
++/// A transport whose receiver is gone (e.g. it shut down before the data plane) is removed and its
++/// packets are dropped.
++fn write_to_underlay(slf: &mut CoreState, packets: underlay_router::outbound::Result) {
+     for ((tid, endpoint), packets) in packets {
+         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
+ 
+-        if let Some(queue) = slf.underlay_transports.get(&tid) {
+-            queue.send((endpoint, packets)).unwrap();
++        if let Some(queue) = slf.underlay_transports.get(&tid)
++            && let Err(mpsc::error::SendError((_, packets))) = queue.send((endpoint, packets))
++        {
++            tracing::debug!(
++                underlay_id = ?tid,
++                n_packets = packets.len(),
++                "underlay transport closed, dropping packets and transport"
++            );
++            slf.underlay_transports.remove(&tid);
+         }
+     }
+ }
+@@ -395,3 +418,38 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
+         None => core::future::pending().await,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn closed_transports_are_removed_instead_of_panicking() {
++        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
++        let (closed_overlay, _, closed_overlay_rx) = dp.new_overlay_transport().await;
++        let (live_overlay, _, mut live_overlay_rx) = dp.new_overlay_transport().await;
++        let (closed_underlay, closed_underlay_rx, _) = dp.new_underlay_transport().await;
++        drop(closed_overlay_rx);
++        drop(closed_underlay_rx);
++
++        let mut core = dp.core_state.lock().await;
++
++        write_to_overlay(
++            &mut core,
++            HashMap::from([
++                (closed_overlay, vec![PacketMut::new(4)]),
++                (live_overlay, vec![PacketMut::new(4)]),
++            ]),
++        );
++        assert!(!core.overlay_transports.contains_key(&closed_overlay));
++        assert!(core.overlay_transports.contains_key(&live_overlay));
++        assert_eq!(live_overlay_rx.try_recv().unwrap().len(), 1);
++
++        let ep = DynEndpoint::udp(([192, 0, 2, 1], 41641).into());
++        write_to_underlay(
++            &mut core,
++            HashMap::from([((closed_underlay, ep), vec![PacketMut::new(4)])]),
++        );
++        assert!(!core.underlay_transports.contains_key(&closed_underlay));
++    }
++}

@@ -12,7 +12,9 @@ VERSION=0.7.1
 CRATES=(
   "tailscale e6597dc371f38fbe9654bb16664b3a978059dd9e351f6757567456f09e28f3d5"
   "ts_control c6ebf4cf0ac62692a42ccba460c8ea6d1d065bb3a4e0844ee7236be9d785e1d9"
+  "ts_dataplane b6659e791fc463dbc2d956032da664ac89f4c52ace920e963b6c2b3147b004c5"
   "ts_runtime be55057fd4c4561d4615883802892582ab891d7f5989f55fb7a1249eab252df5"
+  "ts_tunnel 7d62222388b8729806d6a5ebb112b76109e628f447e8c5421fdaba81b765ba7d"
 )
 
 repo=$(cd "$(dirname "$0")/.." && pwd)

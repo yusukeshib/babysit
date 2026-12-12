@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "babysit"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3374,8 +3374,6 @@ dependencies = [
 [[package]]
 name = "ts_dataplane"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6659e791fc463dbc2d956032da664ac89f4c52ace920e963b6c2b3147b004c5"
 dependencies = [
  "bitrs",
  "bytes",
@@ -3705,8 +3703,6 @@ dependencies = [
 [[package]]
 name = "ts_tunnel"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d62222388b8729806d6a5ebb112b76109e628f447e8c5421fdaba81b765ba7d"
 dependencies = [
  "aead",
  "blake2",
