@@ -282,7 +282,11 @@ impl Babysit {
             // The worker runs in the command's directory (`spawn_worker_process`).
             cwd: std::env::current_dir().ok(),
         };
-        session::write_meta_with_tty(self, &meta, tty).await?;
+        // No terminal here (stdio is /dev/null); start at the requested size or
+        // a sane default. Attached clients send their real size via a resize
+        // frame.
+        let (cols, rows) = size.unwrap_or((80, 24));
+        session::write_meta_with_tty(self, &meta, tty, (cols, rows)).await?;
         session::write_status(self, &id, &Status::starting()).await?;
 
         // Only the CLI exposes the session id to the wrapped command (so nested
@@ -298,10 +302,6 @@ impl Babysit {
                 env.push(("BABYSIT_NAMESPACE".into(), namespace));
             }
         }
-        // No terminal here (stdio is /dev/null); start at the requested size or
-        // a sane default. Attached clients send their real size via a resize
-        // frame.
-        let (cols, rows) = size.unwrap_or((80, 24));
         let spawner = Spawner {
             cmd,
             rows,

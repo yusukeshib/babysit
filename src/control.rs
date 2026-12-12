@@ -415,8 +415,7 @@ async fn dispatch(
             Ok(serde_json::json!({ "sent": sent, "offset": offset }))
         }
         Request::Resize { cols, rows } => {
-            let pane = handle.cmd_pane.lock().await.clone();
-            pane.resize(rows, cols);
+            resize_pane(handle, cols, rows).await;
             Ok(serde_json::json!({ "cols": cols, "rows": rows }))
         }
         Request::Kill => {
@@ -547,7 +546,7 @@ async fn handle_attach(
 
     // Apply the client's terminal size to the PTY up front.
     if cols > 0 && rows > 0 {
-        handle.cmd_pane.lock().await.clone().resize(rows, cols);
+        resize_pane(&handle, cols, rows).await;
     }
 
     // When a view command is configured, pipe this client's byte stream
@@ -664,7 +663,7 @@ async fn handle_attach(
                     Ok(Some((C_RESIZE, payload))) if payload.len() == 4 => {
                         let cols = u16::from_be_bytes([payload[0], payload[1]]);
                         let rows = u16::from_be_bytes([payload[2], payload[3]]);
-                        handle.cmd_pane.lock().await.clone().resize(rows, cols);
+                        resize_pane(&handle, cols, rows).await;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
@@ -926,6 +925,15 @@ async fn write_log_range_frames<W: tokio::io::AsyncWrite + Unpin>(
         offset += read as u64;
     }
     Ok(())
+}
+
+/// Resize the session's terminal and record the size, so a screenshot rendered
+/// from the log after the worker is gone uses it. Recording is best-effort.
+async fn resize_pane(handle: &Handle, cols: u16, rows: u16) {
+    handle.cmd_pane.lock().await.clone().resize(rows, cols);
+    if cols > 0 && rows > 0 {
+        let _ = session::write_size(&handle.bs, &handle.session_id, (cols, rows)).await;
+    }
 }
 
 /// The `log` request, kept for older clients (current ones read the file

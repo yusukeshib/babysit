@@ -14,10 +14,27 @@ use crate::cli::ShotFormat;
 pub const DEFAULT_SCREENSHOT_SIZE: (u16, u16) = (24, 80);
 
 /// Render a finished session's screen by replaying its raw output log through
-/// a fresh virtual terminal. Imperfect (the final PTY size is unknown, so we
-/// assume a default), but lets `screenshot` work after the command exits.
+/// a fresh virtual terminal of the default size. Prefer [`render_log_sized`]
+/// with the session's recorded size.
 pub fn render_log(bytes: &[u8], format: ShotFormat, trim: bool) -> serde_json::Value {
-    let (rows, cols) = DEFAULT_SCREENSHOT_SIZE;
+    render_log_sized(bytes, None, format, trim)
+}
+
+/// Render a finished session's screen by replaying its raw output log through
+/// a fresh virtual terminal of `size` (`(cols, rows)`, the session's last
+/// terminal size; the default when unknown). Imperfect (the whole log is
+/// replayed at the final size, even output written before a resize), but lets
+/// `screenshot` work after the command exits.
+pub fn render_log_sized(
+    bytes: &[u8],
+    size: Option<(u16, u16)>,
+    format: ShotFormat,
+    trim: bool,
+) -> serde_json::Value {
+    let (rows, cols) = match size {
+        Some((cols, rows)) => (rows, cols),
+        None => DEFAULT_SCREENSHOT_SIZE,
+    };
     let mut parser = vt100::Parser::new(rows, cols, 0);
     parser.process(bytes);
     render_screen(parser.screen(), format, trim)

@@ -340,3 +340,53 @@ fn list_keeps_the_start_time_of_a_session_without_status() {
     assert_eq!(parse(&row["last_change"]), parse(&started["started_at"]));
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn screenshot_after_exit_uses_the_last_terminal_size() {
+    let root = temp_root("size");
+    let run = json_of(&cli(
+        &root,
+        &[
+            "run",
+            "-d",
+            "--json",
+            "--size",
+            "100x10",
+            "--",
+            "sh",
+            "-c",
+            "sleep 1; printf '\\033[2;120HX'",
+        ],
+    ));
+    let id = run["id"].as_str().unwrap().to_string();
+    let resized = cli(&root, &["resize", "-s", &id, "130x20"]);
+    assert!(resized.status.success(), "{resized:?}");
+    let wait = cli(&root, &["wait", "-s", &id, "--timeout", "20s"]);
+    assert_eq!(wait.status.code(), Some(0), "{wait:?}");
+    // Wait for the worker itself to be gone so the disk fallback renders.
+    let meta: Value =
+        serde_json::from_slice(&fs::read(session_dir(&root, &id).join("meta.json")).unwrap())
+            .unwrap();
+    let pid = meta["babysit_pid"].as_u64().unwrap() as i32;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc_kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "worker did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shot = json_of(&cli(&root, &["screenshot", "-s", &id, "--format", "json"]));
+    assert_eq!(
+        (shot["cols"].as_u64(), shot["rows"].as_u64()),
+        (Some(130), Some(20)),
+        "{shot}"
+    );
+    let plain = cli(&root, &["screenshot", "-s", &id]);
+    let text = String::from_utf8_lossy(&plain.stdout);
+    let line = text.lines().nth(1).unwrap();
+    assert_eq!(line.chars().position(|c| c == 'X'), Some(119), "{text}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}

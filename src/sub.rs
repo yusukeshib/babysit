@@ -239,11 +239,13 @@ impl Babysit {
         let data = match request(self, &id, &req).await {
             Ok(r) if r.ok => r.data,
             _ => {
-                // Worker not running: render from the log on disk.
+                // Worker not running: render from the log on disk, at the
+                // session's last terminal size.
                 let bytes = tokio::fs::read(self.output_log_path(&id))
                     .await
                     .unwrap_or_default();
-                crate::render::render_log(&bytes, format, trim)
+                let size = session::read_size(self, &id).await;
+                crate::render::render_log_sized(&bytes, size, format, trim)
             }
         };
 
@@ -1232,7 +1234,8 @@ async fn current_screen_text(bs: &Babysit, id: &str) -> String {
             let bytes = tokio::fs::read(bs.output_log_path(id))
                 .await
                 .unwrap_or_default();
-            crate::render::render_log(&bytes, ShotFormat::Plain, false)
+            let size = session::read_size(bs, id).await;
+            crate::render::render_log_sized(&bytes, size, ShotFormat::Plain, false)
         }
     };
     data.get("text")

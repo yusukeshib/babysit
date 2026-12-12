@@ -103,6 +103,26 @@ struct StoredMeta<'a> {
     #[serde(flatten)]
     meta: &'a Meta,
     tty: bool,
+    /// The initial terminal size; a later resize is in the `size` file.
+    size: TermSize,
+}
+
+/// A terminal size, as stored in `meta.json` and the `size` file.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+struct TermSize {
+    cols: u16,
+    rows: u16,
+}
+
+impl TermSize {
+    fn valid(self) -> Option<(u16, u16)> {
+        (self.cols > 0 && self.rows > 0).then_some((self.cols, self.rows))
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredSize {
+    size: Option<TermSize>,
 }
 
 #[derive(Deserialize)]
@@ -603,9 +623,63 @@ pub async fn write_meta(bs: &Babysit, meta: &Meta) -> Result<()> {
     write_meta_json(bs, meta, serde_json::to_vec_pretty(meta)?).await
 }
 
-pub(crate) async fn write_meta_with_tty(bs: &Babysit, meta: &Meta, tty: bool) -> Result<()> {
-    let stored = StoredMeta { meta, tty };
+/// Write a worker's `meta.json`: `meta`, whether the command has a PTY, and
+/// its initial terminal size `(cols, rows)`.
+pub(crate) async fn write_meta_with_tty(
+    bs: &Babysit,
+    meta: &Meta,
+    tty: bool,
+    (cols, rows): (u16, u16),
+) -> Result<()> {
+    let stored = StoredMeta {
+        meta,
+        tty,
+        size: TermSize { cols, rows },
+    };
     write_meta_json(bs, meta, serde_json::to_vec_pretty(&stored)?).await
+}
+
+/// `<session_dir>/size`: the terminal size after the last resize.
+fn size_path(bs: &Babysit, id: &str) -> PathBuf {
+    bs.session_dir(id).join("size")
+}
+
+/// Record a resize of a session's terminal to `(cols, rows)`, so a screenshot
+/// rendered from the log after the worker is gone uses the size the command
+/// last drew at. Written atomically (temp file + rename).
+pub(crate) async fn write_size(bs: &Babysit, id: &str, (cols, rows): (u16, u16)) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let path = size_path(bs, id);
+    let tmp = bs.session_dir(id).join(format!(
+        ".size.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    tokio::fs::write(&tmp, serde_json::to_vec(&TermSize { cols, rows })?).await?;
+    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// A session's last terminal size `(cols, rows)`: the last recorded resize,
+/// else the initial size from `meta.json`. `None` when neither is recorded
+/// (sessions started by older versions).
+pub async fn read_size(bs: &Babysit, id: &str) -> Option<(u16, u16)> {
+    if let Ok(bytes) = tokio::fs::read(size_path(bs, id)).await
+        && let Some(size) = serde_json::from_slice::<TermSize>(&bytes)
+            .ok()
+            .and_then(TermSize::valid)
+    {
+        return Some(size);
+    }
+    let bytes = read_meta_bytes(bs, id).await.ok()?;
+    serde_json::from_slice::<StoredSize>(&bytes)
+        .ok()?
+        .size?
+        .valid()
 }
 
 async fn write_meta_json(bs: &Babysit, meta: &Meta, json: Vec<u8>) -> Result<()> {
@@ -1064,8 +1138,14 @@ mod tests {
             .unwrap();
         assert!(!legacy_json.contains("\"tty\""));
 
-        write_meta_with_tty(&bs, &meta, false).await.unwrap();
+        assert_eq!(read_size(&bs, &meta.id).await, None);
+        write_meta_with_tty(&bs, &meta, false, (120, 40))
+            .await
+            .unwrap();
         assert!(!read_tty(&bs, &meta.id).await.unwrap());
+        assert_eq!(read_size(&bs, &meta.id).await, Some((120, 40)));
+        write_size(&bs, &meta.id, (200, 50)).await.unwrap();
+        assert_eq!(read_size(&bs, &meta.id).await, Some((200, 50)));
         let restored = read_meta(&bs, &meta.id).await.unwrap();
         assert_eq!(restored.id, meta.id);
         assert_eq!(restored.cmd, meta.cmd);
