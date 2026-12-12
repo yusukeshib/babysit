@@ -928,23 +928,11 @@ async fn write_log_range_frames<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// The `log` request, kept for older clients (current ones read the file
+/// themselves). `tail` reads only the end of the log.
 async fn read_log(path: &Path, tail: Option<usize>, raw: bool) -> Result<serde_json::Value> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e.into()),
-    };
-    let processed = if raw {
-        bytes
-    } else {
-        strip_ansi_escapes::strip(&bytes)
-    };
-    let text = String::from_utf8_lossy(&processed).into_owned();
-    let out = match tail {
-        Some(n) => last_n_lines(&text, n),
-        None => text,
-    };
-    Ok(serde_json::json!({"text": out}))
+    let (text, _) = crate::logfile::read_log_text(path.to_path_buf(), tail, raw, None).await?;
+    Ok(serde_json::json!({"text": text}))
 }
 
 /// Return the last `n` lines of `text`, preserving the original bytes.

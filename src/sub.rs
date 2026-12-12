@@ -6,7 +6,8 @@
 //! socket and forward the request as a JSON line.
 
 use crate::cli::ShotFormat;
-use crate::control::{Request, Response, last_n_lines};
+use crate::control::{Request, Response};
+use crate::logfile::{decode, grep_filter};
 use crate::paths::Babysit;
 use crate::session::{self, Meta, NamespaceFilter, State, Status};
 use anyhow::{Context, Result, anyhow};
@@ -117,7 +118,7 @@ impl Babysit {
         // Prefer the live state via the control socket; fall back to disk if
         // the babysit process isn't running.
         let resp = request(self, &id, &Request::Status).await;
-        let data = match resp {
+        let mut data = match resp {
             Ok(r) if r.ok => r.data,
             _ => {
                 // Disk fallback (worker dead). Keep the same shape an agent
@@ -135,14 +136,21 @@ impl Babysit {
                 obj
             }
         };
+        // Whether the worker is still there, in `list --json`'s terms: a
+        // `running` state whose worker died is `dead`.
+        let s: Status = serde_json::from_value(data.clone())?;
+        let meta = session::read_meta(self, &id).await.ok();
+        let alive = meta.as_ref().is_some_and(|m| is_owner_alive(m, &s));
+        if let serde_json::Value::Object(map) = &mut data {
+            map.insert("alive".into(), alive.into());
+            map.insert("status".into(), session::status_str(s.state, alive).into());
+        }
         if json {
             let mut out = serde_json::Map::new();
             out.insert("session".into(), serde_json::Value::String(id));
             out.insert("status".into(), data);
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
-            let s: Status = serde_json::from_value(data)?;
-            let meta = session::read_meta(self, &id).await.ok();
             println!("session: {id}");
             if let Some(m) = meta.as_ref() {
                 println!("cmd:     {}", m.cmd.join(" "));
@@ -179,72 +187,41 @@ impl Babysit {
             .context("invalid --grep regex")?;
 
         if follow {
-            return follow_log(self, &id, &path, raw, since.unwrap_or(0), re.as_ref()).await;
+            // `--tail N` starts at the last N (matching) lines, like `tail -f`.
+            let start = match (since, tail) {
+                (Some(off), _) => off,
+                (None, Some(n)) => {
+                    crate::logfile::tail_offset(path.clone(), n, raw, re.clone()).await?
+                }
+                (None, None) => 0,
+            };
+            return follow_log(self, &id, &path, raw, start, re.as_ref()).await;
         }
 
+        // Checked before reading: once the session has finished, its log is
+        // complete, so a reader told `done` has seen everything.
+        let done = is_finished(self, &id).await;
         if let Some(off) = since {
-            // Incremental read straight from the (append-only) log file.
-            let (text, offset) = read_slice(&path, off, raw).await?;
+            // Incremental read straight from the (append-only) log file. With
+            // --grep, stop after the last complete line while the session runs,
+            // so a line still being written is matched whole on the next poll.
+            let (bytes, offset, _) =
+                read_chunk(&path, off, usize::MAX, done, re.is_some() && !done).await?;
+            let text = decode(&bytes, raw);
             if timestamps {
                 let rows =
                     capture_rows_in(&path.with_extension("timestamps.jsonl"), off, offset).await;
-                let done = is_finished(self, &id).await;
                 let obj = serde_json::json!({ "text": text, "offset": offset, "done": done, "timestamps": rows });
                 println!("{}", serde_json::to_string(&obj)?);
                 return Ok(());
             }
-            emit_log(self, &id, grep_filter(text, re.as_ref()), offset, json).await
+            emit_log(grep_filter(text, re.as_ref()), offset, json, done)
         } else {
-            // Whole log (or --tail). Prefer the live socket; fall back to disk.
-            // With --grep we fetch the full log and filter+tail client-side, so
-            // the server-side tail is skipped.
-            let server_tail = if re.is_some() { None } else { tail };
-            let resp = request(
-                self,
-                &id,
-                &Request::Log {
-                    tail: server_tail,
-                    raw,
-                },
-            )
-            .await;
-            let text = match resp {
-                Ok(r) if r.ok => r
-                    .data
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                _ => {
-                    let bytes = tokio::fs::read(&path).await.unwrap_or_default();
-                    let processed = if raw {
-                        bytes
-                    } else {
-                        strip_ansi_escapes::strip(&bytes)
-                    };
-                    let text = String::from_utf8_lossy(&processed).into_owned();
-                    match server_tail {
-                        Some(n) => last_n_lines(&text, n),
-                        None => text,
-                    }
-                }
-            };
-            // Apply --grep, then --tail to the matching lines.
-            let text = match re.as_ref() {
-                Some(re) => {
-                    let filtered = grep_filter(text, Some(re));
-                    match tail {
-                        Some(n) => last_n_lines(&filtered, n),
-                        None => filtered,
-                    }
-                }
-                None => text,
-            };
-            let offset = tokio::fs::metadata(&path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            emit_log(self, &id, text, offset, json).await
+            // Whole log (or --tail, reading only the end of the file), straight
+            // from disk. `offset` is the length that was read, so a poller that
+            // continues with `--since offset` misses nothing.
+            let (text, offset) = crate::logfile::read_log_text(path, tail, raw, re).await?;
+            emit_log(text, offset, json, done)
         }
     }
 
@@ -469,7 +446,12 @@ impl Babysit {
     /// current end when `from_now`, else from the start of the log. With
     /// `screen`, matches against the rendered virtual-terminal grid instead of
     /// the raw stream (for full-screen TUIs). Returns 0 on match, 124 on
-    /// timeout, 1 if the session ends before the pattern appears.
+    /// timeout, 1 if the session ends (or its worker dies) before the pattern
+    /// appears.
+    ///
+    /// The stream is read in bounded chunks and only the last 1 MiB of
+    /// scanned text (extended back to the start of its first line, up to
+    /// 64 MiB) is kept and searched, so a match must fit there.
     #[allow(clippy::too_many_arguments)]
     pub async fn expect(
         &self,
@@ -506,31 +488,27 @@ impl Babysit {
         let mut buf = String::new();
 
         loop {
-            let (text, new_off) = read_slice(&path, off, raw).await?;
-            off = new_off;
-            if !text.is_empty() {
-                buf.push_str(&text);
-                if let Some(m) = re.find(&buf) {
-                    if json {
-                        let obj = serde_json::json!({
-                            "matched": m.as_str(),
-                            "offset": off,
-                        });
-                        println!("{}", serde_json::to_string(&obj)?);
-                    } else {
-                        println!("{}", m.as_str());
+            // Checked before reading: a session that had already finished has
+            // its complete log on disk, so the reads below see all of it.
+            let finished = finish_state(self, &id).await;
+            loop {
+                let (bytes, new_off, more) =
+                    read_chunk(&path, off, READ_CHUNK, finished.is_finished(), false).await?;
+                off = new_off;
+                if !bytes.is_empty() {
+                    buf.push_str(&decode(&bytes, raw));
+                    if let Some(m) = re.find(&buf) {
+                        print_match(json, m.as_str(), Some(off))?;
+                        return Ok(0);
                     }
-                    return Ok(0);
+                    keep_window(&mut buf, EXPECT_WINDOW, EXPECT_WINDOW_MAX);
+                }
+                if !more {
+                    break;
                 }
             }
-            if is_finished(self, &id).await {
-                // Drain any final bytes once more before giving up.
-                let (tail, _) = read_slice(&path, off, raw).await?;
-                buf.push_str(&tail);
-                if re.is_match(&buf) {
-                    return Ok(0);
-                }
-                eprintln!("babysit: session {id} ended before matching /{pattern}/");
+            if let Some(why) = finished.reason() {
+                eprintln!("babysit: session {id} {why} before matching /{pattern}/");
                 return Ok(1);
             }
             if let Some(dl) = deadline
@@ -787,8 +765,8 @@ async fn gather_list_entries(
         .await?
         .into_iter()
         .map(|files| ListEntry {
+            status: session::status_or_starting(files.status, &files.meta),
             meta: files.meta,
-            status: files.status.unwrap_or_else(Status::starting),
             note: files.note,
             title: files.title,
         })
@@ -899,10 +877,10 @@ fn render_list_text(
 }
 
 /// Print log output, either as raw text or as JSON `{text, offset, done}`
-/// (so a poller can resume from `offset` and stop when `done`).
-async fn emit_log(bs: &Babysit, id: &str, text: String, offset: u64, json: bool) -> Result<()> {
+/// (so a poller can resume from `offset` and stop when `done`). `done` must
+/// have been checked before the text was read.
+fn emit_log(text: String, offset: u64, json: bool, done: bool) -> Result<()> {
     if json {
-        let done = is_finished(bs, id).await;
         let obj = serde_json::json!({ "text": text, "offset": offset, "done": done });
         println!("{}", serde_json::to_string(&obj)?);
     } else {
@@ -943,53 +921,68 @@ fn clip_capture_rows(text: &str, from: u64, to: u64) -> Vec<[u64; 3]> {
     rows
 }
 
-/// Keep only lines matching `re` (no-op when `re` is None). Each kept line is
-/// terminated with a newline.
-fn grep_filter(text: String, re: Option<&Regex>) -> String {
-    let Some(re) = re else { return text };
-    let mut out = String::new();
-    for line in text.lines() {
-        if re.is_match(line) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
+/// Largest chunk `expect` and `log --follow` read from the log at once.
+const READ_CHUNK: usize = 1 << 20;
 
-/// Read the raw log from byte `off` to EOF. Returns the (optionally
-/// ANSI-stripped) text plus the new raw-byte offset to resume from.
+/// How much of the most recently scanned text `expect` keeps and searches, at
+/// least: the window extends back to the start of its first line.
+const EXPECT_WINDOW: usize = 1 << 20;
+
+/// The most `expect` keeps for a window whose first line is long (a large
+/// JSON record, or a TUI that never prints a newline).
+const EXPECT_WINDOW_MAX: usize = 64 << 20;
+
+/// Read raw log bytes from `off`, at most `max` of them. Returns the bytes,
+/// the raw offset to resume from, and whether the read stopped at `max`
+/// (more may be available right away).
 ///
-/// To keep incremental readers (`--since`, `--follow`, `expect`) from splitting
-/// a multi-byte UTF-8 char or an ANSI escape across a chunk boundary, a partial
-/// trailing sequence is held back: only the safe prefix is returned and the
-/// resume offset stops before it, so the next read picks it up once the rest has
-/// been written.
-async fn read_slice(path: &std::path::Path, off: u64, raw: bool) -> Result<(String, u64)> {
+/// To keep incremental readers (`--since`, `--follow`, `expect`) from
+/// splitting a multi-byte UTF-8 char or an ANSI escape across reads, a
+/// partial trailing sequence is held back: the resume offset stops before it,
+/// so the next read picks it up once the rest has been written. With
+/// `whole_lines`, everything after the last `\n` is held back too (a line
+/// longer than `max` is still returned in pieces). Nothing is held back from
+/// the end of a `finished` session's log: no more bytes are coming.
+async fn read_chunk(
+    path: &std::path::Path,
+    off: u64,
+    max: usize,
+    finished: bool,
+    whole_lines: bool,
+) -> Result<(Vec<u8>, u64, bool)> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut f = match tokio::fs::File::open(path).await {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), off)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), off, false)),
         Err(e) => return Err(e.into()),
     };
     let len = f.metadata().await?.len();
     if off >= len {
-        return Ok((String::new(), len));
+        return Ok((Vec::new(), len, false));
     }
     f.seek(std::io::SeekFrom::Start(off)).await?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes).await?;
-    let safe = safe_prefix_len(&bytes);
-    let chunk = &bytes[..safe];
-    let processed = if raw {
-        chunk.to_vec()
-    } else {
-        strip_ansi_escapes::strip(chunk)
-    };
-    Ok((
-        String::from_utf8_lossy(&processed).into_owned(),
-        off + safe as u64,
-    ))
+    let want = (len - off).min(max as u64);
+    let mut bytes = Vec::with_capacity(want as usize);
+    (&mut f).take(want).read_to_end(&mut bytes).await?;
+    let capped = want < len - off;
+    if capped || !finished {
+        let mut end = safe_prefix_len(&bytes);
+        if whole_lines {
+            match bytes[..end].iter().rposition(|&b| b == b'\n') {
+                Some(i) => end = i + 1,
+                None if capped => {}
+                None => end = 0,
+            }
+        }
+        // A capped read must make progress even if the whole chunk looks
+        // like one unfinished sequence.
+        if end == 0 && capped {
+            end = bytes.len();
+        }
+        bytes.truncate(end);
+    }
+    let next = off + bytes.len() as u64;
+    Ok((bytes, next, capped))
 }
 
 /// How many leading bytes of `bytes` are safe to emit right now. Holds back a
@@ -1033,14 +1026,56 @@ fn escape_complete(tail: &[u8]) -> bool {
     }
 }
 
-async fn is_finished(bs: &Babysit, id: &str) -> bool {
-    session::read_status(bs, id)
-        .await
-        .map(|s| s.state.is_terminal())
-        .unwrap_or(false)
+/// Whether a session's command is still running, as far as a reader that
+/// waits for it can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    Running,
+    /// A terminal state is recorded. The worker writes it after the final
+    /// output flush, so the log is complete.
+    Ended,
+    /// The worker is gone without recording one (killed, crashed, reboot):
+    /// nothing will be written any more.
+    WorkerDied,
 }
 
-/// Stream new log output to stdout until the session finishes (tail -f style).
+impl Finish {
+    fn is_finished(self) -> bool {
+        self != Finish::Running
+    }
+
+    /// How the session finished, for an error message.
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Finish::Running => None,
+            Finish::Ended => Some("ended"),
+            Finish::WorkerDied => Some("worker died"),
+        }
+    }
+}
+
+/// See [`Finish`]. A session without a status file is still starting while
+/// its worker lives. Without readable metadata the worker cannot be checked,
+/// so the session counts as running.
+async fn finish_state(bs: &Babysit, id: &str) -> Finish {
+    if let Ok(status) = session::read_status(bs, id).await
+        && status.state.is_terminal()
+    {
+        return Finish::Ended;
+    }
+    match session::read_meta(bs, id).await {
+        Ok(meta) if !session::is_pid_alive(meta.babysit_pid) => Finish::WorkerDied,
+        _ => Finish::Running,
+    }
+}
+
+async fn is_finished(bs: &Babysit, id: &str) -> bool {
+    finish_state(bs, id).await.is_finished()
+}
+
+/// Stream log output from `start` to stdout until the session finishes
+/// (tail -f style). With `re`, only matching lines; a line is matched once it
+/// is complete (or the session finished), never in pieces.
 async fn follow_log(
     bs: &Babysit,
     id: &str,
@@ -1051,33 +1086,63 @@ async fn follow_log(
 ) -> Result<()> {
     use std::io::Write as _;
     let mut off = start;
-    let mut idle_after_done = 0u32;
     loop {
-        let (text, new_off) = read_slice(path, off, raw).await?;
-        let text = grep_filter(text, re);
-        if !text.is_empty() {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(text.as_bytes());
-            let _ = out.flush();
-        }
-        let advanced = new_off > off;
-        off = new_off;
-        // The worker flips status to terminal slightly before its final
-        // post-exit flush completes, so wait for a couple of idle polls after
-        // `done` before stopping, to avoid cutting off the tail.
-        if is_finished(bs, id).await {
-            if advanced {
-                idle_after_done = 0;
-            } else {
-                idle_after_done += 1;
-                if idle_after_done >= 2 {
-                    break;
-                }
+        // Checked before reading: the terminal status is written after the
+        // final output flush, so the reads after seeing it get everything
+        // and the stream can stop right after them.
+        let finished = is_finished(bs, id).await;
+        loop {
+            let (bytes, new_off, more) =
+                read_chunk(path, off, READ_CHUNK, finished, re.is_some()).await?;
+            off = new_off;
+            let text = grep_filter(decode(&bytes, raw), re);
+            if !text.is_empty() {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
             }
+            if !more {
+                break;
+            }
+        }
+        if finished {
+            return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+}
+
+/// Print what `expect` matched: the text, or JSON `{matched, offset}`
+/// (`offset` only for stream matches).
+fn print_match(json: bool, matched: &str, offset: Option<u64>) -> Result<()> {
+    if json {
+        let mut obj = serde_json::json!({ "matched": matched });
+        if let Some(offset) = offset {
+            obj["offset"] = offset.into();
+        }
+        println!("{}", serde_json::to_string(&obj)?);
+    } else {
+        println!("{matched}");
+    }
     Ok(())
+}
+
+/// Drop the front of `buf`, keeping its last `window` bytes and the rest of
+/// the line they start in, but never more than `max` bytes.
+fn keep_window(buf: &mut String, window: usize, max: usize) {
+    if buf.len() <= window {
+        return;
+    }
+    let cut = buf.len() - window;
+    let line_start = buf.as_bytes()[..cut]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let mut cut = line_start.max(buf.len().saturating_sub(max));
+    while !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
 }
 
 /// Send a control request that needs a live worker, mapping failures to an
@@ -1131,23 +1196,16 @@ async fn expect_screen(
     json: bool,
 ) -> Result<i32> {
     loop {
+        // Checked before looking: the screen of a session that had already
+        // finished is its final frame.
+        let finished = finish_state(bs, id).await;
         let text = current_screen_text(bs, id).await;
         if let Some(m) = re.find(&text) {
-            if json {
-                let obj = serde_json::json!({ "matched": m.as_str() });
-                println!("{}", serde_json::to_string(&obj)?);
-            } else {
-                println!("{}", m.as_str());
-            }
+            print_match(json, m.as_str(), None)?;
             return Ok(0);
         }
-        if is_finished(bs, id).await {
-            // One last look in case the final frame landed after the check.
-            let text = current_screen_text(bs, id).await;
-            if re.is_match(&text) {
-                return Ok(0);
-            }
-            eprintln!("babysit: session {id} ended before matching /{pattern}/ on screen");
+        if let Some(why) = finished.reason() {
+            eprintln!("babysit: session {id} {why} before matching /{pattern}/ on screen");
             return Ok(1);
         }
         if let Some(dl) = deadline
@@ -1349,10 +1407,79 @@ fn format_age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clip_capture_rows, escape_complete, grep_filter, key_to_bytes, last_visible_line,
-        safe_prefix_len, truncate_cols,
+        clip_capture_rows, escape_complete, grep_filter, keep_window, key_to_bytes,
+        last_visible_line, read_chunk, safe_prefix_len, truncate_cols,
     };
     use regex::Regex;
+
+    #[tokio::test]
+    async fn read_chunk_holds_back_partial_sequences_and_lines() {
+        let path = std::env::temp_dir().join(format!(
+            "babysit-sub-chunk-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::write(&path, b"one\ntwo\x1b[3").unwrap();
+        let read = |off, max, finished, lines| read_chunk(&path, off, max, finished, lines);
+        // A running session: the partial escape is held back.
+        assert_eq!(
+            read(0, usize::MAX, false, false).await.unwrap(),
+            (b"one\ntwo".to_vec(), 7, false)
+        );
+        // With whole lines, so is the unterminated line.
+        assert_eq!(
+            read(0, usize::MAX, false, true).await.unwrap(),
+            (b"one\n".to_vec(), 4, false)
+        );
+        assert_eq!(
+            read(4, usize::MAX, false, true).await.unwrap(),
+            (Vec::new(), 4, false)
+        );
+        // A finished session's log is complete: nothing is held back.
+        assert_eq!(
+            read(4, usize::MAX, true, true).await.unwrap(),
+            (b"two\x1b[3".to_vec(), 10, false)
+        );
+        // A capped read reports that more follows and still holds back.
+        assert_eq!(
+            read(0, 9, true, false).await.unwrap(),
+            (b"one\ntwo".to_vec(), 7, true)
+        );
+        // A capped line is returned in pieces rather than never.
+        assert_eq!(
+            read(4, 2, false, true).await.unwrap(),
+            (b"tw".to_vec(), 6, true)
+        );
+        assert_eq!(
+            read(10, usize::MAX, false, false).await.unwrap(),
+            (Vec::new(), 10, false)
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            read(3, usize::MAX, false, false).await.unwrap(),
+            (Vec::new(), 3, false)
+        );
+    }
+
+    #[test]
+    fn keep_window_keeps_the_end_at_a_char_or_line_boundary() {
+        let mut buf = "abc".to_string();
+        keep_window(&mut buf, 5, 10);
+        assert_eq!(buf, "abc");
+        // The window extends back to the start of its first line.
+        let mut buf = "0123\n456\n789".to_string();
+        keep_window(&mut buf, 5, 100);
+        assert_eq!(buf, "456\n789");
+        let mut buf = "0123456789".to_string();
+        keep_window(&mut buf, 2, 100);
+        assert_eq!(buf, "0123456789");
+        // ... but not beyond `max`, and never into a character.
+        keep_window(&mut buf, 2, 4);
+        assert_eq!(buf, "6789");
+        let mut buf = "aaあいう".to_string();
+        keep_window(&mut buf, 3, 7);
+        assert_eq!(buf, "いう");
+    }
 
     #[test]
     fn last_visible_line_takes_final_nonblank() {

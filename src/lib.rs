@@ -18,6 +18,7 @@ pub mod cli;
 pub mod control;
 mod events;
 pub mod exe;
+mod logfile;
 pub mod pane;
 pub mod paths;
 pub mod pi;

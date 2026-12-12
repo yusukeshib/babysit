@@ -271,10 +271,7 @@ fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
     let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> = sessions
         .into_iter()
         .map(|files| {
-            let status = files.status.unwrap_or(Status {
-                last_change: files.meta.started_at,
-                ..Status::starting()
-            });
+            let status = status_or_starting(files.status, &files.meta);
             (files.meta, status, files.note, files.title)
         })
         .collect();
@@ -283,6 +280,17 @@ fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
         .into_iter()
         .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
         .collect()
+}
+
+/// The status to report for a session whose `status.json` is `status`: a
+/// session without one (still starting, or its worker died before writing
+/// it) is `starting` as of its start time, so it neither sorts as the most
+/// recent session nor changes on every read. Shared by every listing.
+pub(crate) fn status_or_starting(status: Option<Status>, meta: &Meta) -> Status {
+    status.unwrap_or(Status {
+        last_change: meta.started_at,
+        ..Status::starting()
+    })
 }
 
 /// One session as read from disk.
