@@ -399,40 +399,11 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
         }
         None => {
             let status = session::read_status(bs, &id).await?;
-            let bytes = tokio::fs::read(bs.output_log_path(&id))
-                .await
-                .unwrap_or_default();
-            let start = match since {
-                Some(offset) => {
-                    let offset = usize::try_from(offset).context("resume offset is too large")?;
-                    if offset > bytes.len() {
-                        let message = format!(
-                            "resume offset {offset} is beyond output end {}",
-                            bytes.len()
-                        );
-                        if protocol >= 1 {
-                            let mut stdout = tokio::io::stdout();
-                            attach::write_frame(&mut stdout, S_READY, &ready_payload).await?;
-                            attach::write_frame(&mut stdout, S_ERROR, message.as_bytes()).await?;
-                            return Ok(());
-                        }
-                        bail!(message);
-                    }
-                    offset
-                }
-                None => bytes.len().saturating_sub(1 << 20),
-            };
             let mut stdout = tokio::io::stdout();
-            if protocol >= 1 {
-                attach::write_frame(&mut stdout, S_READY, &ready_payload).await?;
-                if start < bytes.len() {
-                    let mut payload = Vec::with_capacity(8 + bytes.len() - start);
-                    payload.extend_from_slice(&(start as u64).to_be_bytes());
-                    payload.extend_from_slice(&bytes[start..]);
-                    attach::write_frame(&mut stdout, S_OUTPUT_OFFSET, &payload).await?;
-                }
-            } else if start < bytes.len() {
-                attach::write_frame(&mut stdout, S_OUTPUT, &bytes[start..]).await?;
+            let path = bs.output_log_path(&id);
+            if !replay_finished_log(&mut stdout, &path, since, protocol, &ready_payload).await? {
+                stdout.flush().await?;
+                return Ok(());
             }
             let info = ExitInfo {
                 code: status.exit_code,
@@ -441,6 +412,100 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
             attach::write_frame(&mut stdout, S_EXIT, &attach::exit_payload(Some(info))).await?;
             Ok(())
         }
+    }
+}
+
+/// Output per frame when replaying a finished session's log.
+const REPLAY_CHUNK: usize = 256 * 1024;
+
+/// Replay a finished session's raw log for an attach: from `since`, or the
+/// last MiB without it. Protocol 1 gets `S_READY` and offset frames, older
+/// clients plain output frames. The log is streamed in bounded frames, so
+/// neither memory nor the u32 frame length limits its size. A missing log
+/// is empty. Returns whether the replay completed (the caller then sends the
+/// exit); a bad offset or a read error has been reported instead (as
+/// `S_ERROR`, or as the error for an old client).
+async fn replay_finished_log<W>(
+    out: &mut W,
+    path: &std::path::Path,
+    since: Option<u64>,
+    protocol: u8,
+    ready_payload: &[u8],
+) -> Result<bool>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    // Report `message` the way this client understands; `Ok(false)` when it
+    // was sent as a frame.
+    async fn fail<W: tokio::io::AsyncWrite + Unpin>(
+        out: &mut W,
+        protocol: u8,
+        ready: Option<&[u8]>,
+        message: String,
+    ) -> Result<bool> {
+        if protocol == 0 {
+            bail!(message);
+        }
+        if let Some(ready) = ready {
+            attach::write_frame(out, S_READY, ready).await?;
+        }
+        attach::write_frame(out, S_ERROR, message.as_bytes()).await?;
+        Ok(false)
+    }
+    let ready = Some(ready_payload);
+    let opened = match tokio::fs::File::open(path).await {
+        Ok(file) => match file.metadata().await {
+            Ok(meta) => Some((file, meta.len())),
+            Err(error) => {
+                return fail(out, protocol, ready, format!("reading output log: {error}")).await;
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return fail(out, protocol, ready, format!("reading output log: {error}")).await;
+        }
+    };
+    let len = opened.as_ref().map_or(0, |(_, len)| *len);
+    let start = match since {
+        Some(offset) if offset > len => {
+            let message = format!("resume offset {offset} is beyond output end {len}");
+            return fail(out, protocol, ready, message).await;
+        }
+        Some(offset) => offset,
+        None => len.saturating_sub(1 << 20),
+    };
+    if protocol >= 1 {
+        attach::write_frame(out, S_READY, ready_payload).await?;
+    }
+    let Some((mut file, _)) = opened else {
+        return Ok(true);
+    };
+    if start >= len {
+        return Ok(true);
+    }
+    if let Err(error) = file.seek(std::io::SeekFrom::Start(start)).await {
+        return fail(out, protocol, None, format!("reading output log: {error}")).await;
+    }
+    let mut file = file.take(len - start);
+    // Room for the offset prefix of protocol 1 frames.
+    let mut buf = vec![0u8; 8 + REPLAY_CHUNK];
+    let mut offset = start;
+    loop {
+        let n = match file.read(&mut buf[8..]).await {
+            Ok(0) => return Ok(true),
+            Ok(n) => n,
+            Err(error) => {
+                return fail(out, protocol, None, format!("reading output log: {error}")).await;
+            }
+        };
+        if protocol >= 1 {
+            buf[..8].copy_from_slice(&offset.to_be_bytes());
+            attach::write_frame(out, S_OUTPUT_OFFSET, &buf[..8 + n]).await?;
+        } else {
+            attach::write_frame(out, S_OUTPUT, &buf[8..8 + n]).await?;
+        }
+        offset += n as u64;
     }
 }
 
@@ -1112,6 +1177,119 @@ async fn wait_reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn frames(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut reader = bytes;
+        let mut frames = Vec::new();
+        while let Some(frame) = attach::read_frame(&mut reader).await.unwrap() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn replay_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "babysit-replay-test-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A finished log is replayed in bounded offset frames that join up to
+    /// exactly the requested range.
+    #[tokio::test]
+    async fn finished_log_replay_streams_bounded_frames() {
+        let dir = replay_dir();
+        let path = dir.join("output.log");
+        let data: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for (since, start) in [(Some(5), 5usize), (None, data.len() - (1 << 20))] {
+            let mut out = Vec::new();
+            assert!(
+                replay_finished_log(&mut out, &path, since, 1, &[0])
+                    .await
+                    .unwrap()
+            );
+            let frames = frames(&out).await;
+            assert_eq!(frames[0], (S_READY, vec![0]));
+            let mut next = start as u64;
+            let mut replayed = Vec::new();
+            for (tag, payload) in &frames[1..] {
+                assert_eq!(*tag, S_OUTPUT_OFFSET);
+                assert!(payload.len() <= 8 + REPLAY_CHUNK);
+                let offset = u64::from_be_bytes(payload[..8].try_into().unwrap());
+                assert_eq!(offset, next);
+                next += (payload.len() - 8) as u64;
+                replayed.extend_from_slice(&payload[8..]);
+            }
+            assert!(replayed == data[start..], "replay differs from {since:?}");
+        }
+        // Old clients get the same bytes as plain output frames.
+        let mut out = Vec::new();
+        assert!(
+            replay_finished_log(&mut out, &path, Some(0), 0, &[1])
+                .await
+                .unwrap()
+        );
+        let replayed: Vec<u8> = frames(&out)
+            .await
+            .into_iter()
+            .flat_map(|(tag, payload)| {
+                assert_eq!(tag, S_OUTPUT);
+                payload
+            })
+            .collect();
+        assert!(replayed == data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing log is empty; an unreadable one is an error, not an empty
+    /// replay; an offset past the end is an error.
+    #[tokio::test]
+    async fn finished_log_replay_reports_read_errors() {
+        let dir = replay_dir();
+        let mut out = Vec::new();
+        let missing = dir.join("missing.log");
+        assert!(
+            replay_finished_log(&mut out, &missing, None, 1, &[1])
+                .await
+                .unwrap()
+        );
+        assert_eq!(frames(&out).await, [(S_READY, vec![1])]);
+
+        // A directory opens but cannot be read.
+        let mut out = Vec::new();
+        let unreadable = dir.clone();
+        assert!(
+            !replay_finished_log(&mut out, &unreadable, Some(0), 1, &[1])
+                .await
+                .unwrap()
+        );
+        let frames_read = frames(&out).await;
+        let (tag, message) = frames_read.last().unwrap();
+        assert_eq!(*tag, S_ERROR);
+        assert!(String::from_utf8_lossy(message).contains("reading output log"));
+        assert!(
+            replay_finished_log(&mut Vec::new(), &unreadable, Some(0), 0, &[1])
+                .await
+                .is_err()
+        );
+
+        let path = dir.join("output.log");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut out = Vec::new();
+        assert!(
+            !replay_finished_log(&mut out, &path, Some(4), 1, &[1])
+                .await
+                .unwrap()
+        );
+        let frames_read = frames(&out).await;
+        assert_eq!(frames_read[0], (S_READY, vec![1]));
+        assert_eq!(frames_read[1].0, S_ERROR);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn quotes_shell_arguments() {
