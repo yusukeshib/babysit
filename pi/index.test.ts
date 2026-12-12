@@ -2142,6 +2142,19 @@ test("foreground mode filters noisy output without a second check turn", async (
 	expect(text.split("Selected output").at(-1)).not.toContain("noise");
 	expect(Buffer.byteLength(text)).toBeLessThan(2_000);
 
+	// returnPattern is a Rust regex: `(?i)` is valid there although JavaScript's
+	// RegExp rejects it, which used to refuse the run before it started.
+	const rustSyntax = await tools.get("babysit_run").execute(
+		`${name}-rust`,
+		{ name: `${name}-rust`, description: "Check a Rust output filter", command: "printf 'noise\\nIMPORTANT final\\n'", pty: false, foreground: true, returnPattern: "(?i)important" },
+		undefined,
+		undefined,
+		interactiveCtx,
+	);
+	expect(rustSyntax.isError).not.toBe(true);
+	expect(rustSyntax.content[0]?.text).toContain("IMPORTANT final");
+	expect(rustSyntax.content[0]?.text.split("Selected output").at(-1)).not.toContain("noise");
+
 	const invalid = await tools.get("babysit_run").execute(
 		"invalid-filter",
 		{ description: "Check invalid output filter", name: "invalid-filter", command: "printf never", foreground: true, returnPattern: "[" },
@@ -2149,8 +2162,8 @@ test("foreground mode filters noisy output without a second check turn", async (
 		undefined,
 		interactiveCtx,
 	);
-	expect(invalid.isError).toBe(true);
-	expect(invalid.content[0]?.text).toContain("Invalid returnPattern");
+	expect(invalid.content[0]?.text).toContain("Output filter failed (returnPattern is a Rust regex)");
+	expect(invalid.content[0]?.text).toContain("invalid --grep regex");
 });
 
 test("run deadlines default to 60s for processes and 15m for subagents", () => {

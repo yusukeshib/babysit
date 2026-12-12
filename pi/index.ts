@@ -1742,7 +1742,7 @@ async function selectedProcessOutput(
 	const lines = Math.min(Math.max(1, Math.floor(selection.lines ?? 30)), 200);
 	if (selection.pattern) {
 		const result = await searchLog(id, selection.pattern, lines, signal, maxBytes);
-		if (result.error) return `\nOutput filter failed: ${result.error}`;
+		if (result.error) return `\nOutput filter failed (returnPattern is a Rust regex): ${result.error}`;
 		const body = result.text || `(no output matching /${selection.pattern}/)`;
 		return `\n\nSelected output /${selection.pattern}/:\n${clip(body, maxBytes)}`;
 	}
@@ -5020,17 +5020,9 @@ export default function (pi: ExtensionAPI) {
 			// --- process mode ---
 			if (!isSubagent) {
 				const lifecycle = resolveProcessLifecycle(params.lifecycle, waitsInline);
-				if (params.returnPattern) {
-					try {
-						new RegExp(params.returnPattern);
-					} catch (error) {
-						return {
-							content: [{ type: "text", text: `Invalid returnPattern: ${String(error)}` }],
-							isError: true,
-							details: {},
-						};
-					}
-				}
+				// returnPattern is a Rust regex applied by `babysit log --grep`, which
+				// reports an invalid one; JavaScript's RegExp accepts and rejects
+				// different syntax (it rejects `(?i)`), so it cannot validate it.
 				const outputSelection: ProcessOutputSelection | undefined =
 					params.returnPattern || params.returnLines != null || params.maxBytes != null
 						? { pattern: params.returnPattern, lines: params.returnLines, maxBytes: params.maxBytes }
