@@ -12,7 +12,12 @@ $ babysit --host user@devbox attach -s ab12
 
 SSH config aliases work too, so `--host dev` uses the `Host dev` entry from
 `~/.ssh/config` (including its user, port, ProxyJump, and keys). The remote host
-must already have a compatible `babysit` in its non-interactive PATH.
+must already have a compatible `babysit` in its non-interactive PATH, and the
+remote user's login shell must be a POSIX shell (sh, bash, dash, zsh, ksh):
+sshd runs the command line through it, and babysit quotes arguments for POSIX
+shells. fish and csh/tcsh treat backslashes and newlines inside single quotes
+differently and can mangle arguments; use the tailnet transport below for such
+hosts (it passes arguments without a shell).
 
 A foreground remote `run` starts one detached worker on the remote machine and
 then attaches to it. SSH server-alive probes detect a silent transport failure
@@ -64,9 +69,12 @@ $ babysit --host ts://devbox list
 the same as over SSH, including attach reconnects. The local `babysit serve`
 dials the peer, so it must run on the client too.
 
-- **Authorization:** serve only accepts connections from nodes owned by the
-  same Tailscale user, and neither node may be tagged. Tailnet ACLs still
-  apply.
+- **Authorization:** both ends check ownership. serve only accepts
+  connections from nodes owned by the same Tailscale user, and neither node
+  may be tagged; the dialing side resolves `ts://<name>` only among such
+  nodes, so a node of another user (or one shared into the tailnet) with the
+  same name is never contacted. Two of your own nodes with the same name are
+  an error. Tailnet ACLs still apply.
 - **Environment:** remote commands inherit serve's environment, not a login
   shell. `serve install` records the current `PATH` in the service. They
   start in the home directory, as over SSH, whatever serve's own working

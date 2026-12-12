@@ -7,7 +7,7 @@
 use super::exec::{self, Keepalive, TRANSPORT_FAILURE};
 use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
 use super::health::{self, ConnectTimeouts, Degraded, Startup};
-use super::{ExecReply, Host, Identity, LocalRequest, PORT, Status};
+use super::{AbortOnDrop, ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::PermissionsExt;
@@ -75,6 +75,9 @@ const MIN_UPTIME_BEFORE_REBUILD: Duration = Duration::from_secs(30);
 /// Connection timeouts rebuild the node at most once per this window.
 const CONNECT_TIMEOUT_REBUILD_WINDOW: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an accepted connection may wait for the peer lookup that
+/// authorizes it.
+const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// A started node that is not on the tailnet after this long (not counting
 /// time spent waiting for a login) is restarted; see `health::watch_startup`.
 const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
@@ -95,6 +98,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     }
 
     raise_open_file_limit();
+    reap_inherited_children();
     let dir = state_dir(bs);
     crate::control::ensure_private_dir(&dir)?;
     let key_file = dir.join("keys.json");
@@ -214,7 +218,14 @@ async fn supervise(
         0 => log(format!("node stopped: {error:#}")),
         panics => log(format!("node stopped: {error:#} ({panics} panics)")),
     }
+    // Remote commands still running are children of this process; the new
+    // image would not know them. Their connections went with the node, so
+    // end them as a disconnect would (SIGHUP, then SIGKILL), and leave a
+    // moment for their exec tasks to reap them.
+    exec::RUNNING.signal_all(nix::sys::signal::Signal::SIGHUP);
     tokio::time::sleep(RESTART_DELAY).await;
+    exec::RUNNING.signal_all(nix::sys::signal::Signal::SIGKILL);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     restart_process(&socket);
 }
 
@@ -235,16 +246,6 @@ async fn run_node(
     error
 }
 
-/// Aborts the task when dropped, including when the future holding it is
-/// dropped because the node was reported degraded.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Replaces this process with a fresh `babysit serve` (same executable,
 /// arguments and environment; same pid, so a service manager sees no exit).
 /// The local socket file is removed first: the new process must not mistake
@@ -262,6 +263,19 @@ fn restart_process(socket: &Path) -> ! {
         .exec();
     log(format!("restarting serve failed: {error}; exiting"));
     std::process::exit(1);
+}
+
+/// Reap the children a previous image of this process left exited (see
+/// `supervise`): a restart keeps the pid, so a command that died just before
+/// the exec is a child of this image and would stay a zombie. Runs before
+/// this image starts any child of its own.
+fn reap_inherited_children() {
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    while let Ok(status) = waitpid(nix::unistd::Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
+        if status == WaitStatus::StillAlive {
+            break;
+        }
+    }
 }
 
 fn bind_local(socket: &Path) -> Result<UnixListener> {
@@ -351,7 +365,10 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
         let device = device.clone();
         tokio::spawn(async move {
             let remote = stream.remote_addr();
-            let verdict = check_peer(&device, remote.ip()).await;
+            let verdict =
+                tokio::time::timeout(PEER_CHECK_TIMEOUT, check_peer(&device, remote.ip()))
+                    .await
+                    .unwrap_or_else(|_| Err("timed out looking up the peer".into()));
             let peer_name = verdict
                 .as_ref()
                 .map(|(name, _)| name.clone())
@@ -535,45 +552,79 @@ pub async fn list_all_hosts(bs: &Babysit, args: Vec<String>, json: bool) -> Resu
         }
     }))
     .await;
-    let mut all = Vec::new();
-    let mut failed = false;
+    let listing = merge_listings(&targets, outputs, json);
+    for error in &listing.errors {
+        eprintln!("babysit: {error}");
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&listing.rows)?);
+    } else {
+        print!("{}", listing.text);
+    }
+    if !listing.errors.is_empty() {
+        bail!("some hosts could not be listed");
+    }
+    Ok(())
+}
+
+/// The merged `list` of several hosts.
+#[derive(Debug, Default)]
+struct Listing {
+    /// `--json`: every host's rows, each with a `host` field.
+    rows: Vec<serde_json::Value>,
+    /// Without `--json`: each host's table under a `== <host>` line.
+    text: String,
+    /// One line per host that could not be listed.
+    errors: Vec<String>,
+}
+
+/// Merge the `list` outputs of `targets` (`None`: this host). A host whose
+/// transport fails, whose `list` fails, or whose output does not parse is
+/// reported and skipped; the other hosts are still listed.
+fn merge_listings(
+    targets: &[Option<String>],
+    outputs: Vec<Result<std::process::Output>>,
+    json: bool,
+) -> Listing {
+    let mut listing = Listing::default();
     for (target, output) in targets.iter().zip(outputs) {
         let label = target.clone().unwrap_or_else(|| "local".into());
         let output = match output {
             Ok(output) if output.status.success() => output,
             Ok(output) => {
-                failed = true;
-                eprintln!(
-                    "babysit: {label}: {}",
-                    one_line(&String::from_utf8_lossy(&output.stderr))
-                );
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                listing
+                    .errors
+                    .push(format!("{label}: {}", one_line(&stderr)));
                 continue;
             }
             Err(error) => {
-                failed = true;
-                eprintln!("babysit: {label}: {error:#}");
+                listing.errors.push(format!("{label}: {error:#}"));
                 continue;
             }
         };
         if json {
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
-                .with_context(|| format!("{label}: invalid list output"))?;
-            for mut row in rows {
-                row["host"] = serde_json::Value::String(label.clone());
-                all.push(row);
+            match serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout) {
+                Ok(rows) => {
+                    for mut row in rows {
+                        row["host"] = serde_json::Value::String(label.clone());
+                        listing.rows.push(row);
+                    }
+                }
+                Err(error) => {
+                    listing
+                        .errors
+                        .push(format!("{label}: invalid list output: {error}"));
+                }
             }
         } else {
-            println!("== {label}");
-            print!("{}", String::from_utf8_lossy(&output.stdout));
+            listing.text.push_str(&format!("== {label}\n"));
+            listing
+                .text
+                .push_str(&String::from_utf8_lossy(&output.stdout));
         }
     }
-    if json {
-        println!("{}", serde_json::to_string_pretty(&all)?);
-    }
-    if failed {
-        bail!("some hosts could not be listed");
-    }
-    Ok(())
+    listing
 }
 
 type PeerVerdict = Result<(String, Result<(), String>), String>;
@@ -599,20 +650,51 @@ async fn check_peer(device: &Device, ip: std::net::IpAddr) -> PeerVerdict {
 }
 
 async fn local_loop(listener: UnixListener, shared: Arc<Shared>) {
+    accept_loop(
+        || listener.accept(),
+        |(stream, _)| {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                if let Err(error) = handle_local(stream, &shared).await {
+                    log(format!("local request: {error:#}"));
+                }
+            });
+        },
+    )
+    .await
+}
+
+/// Pause after a failed accept. When serve is out of file descriptors, the
+/// pending connection stays in the backlog and every accept fails at once.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Accept connections forever and hand each to `handle`. A failed accept is
+/// logged once per run of failures and followed by a short pause, so serve
+/// does not spin on a core while it is starved of descriptors.
+async fn accept_loop<T, F, Fut>(mut accept: F, mut handle: impl FnMut(T)) -> !
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut failing = false;
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle_local(stream, &shared).await {
-                log(format!("local request: {error:#}"));
+        match accept().await {
+            Ok(connection) => {
+                failing = false;
+                handle(connection);
             }
-        });
+            Err(error) => {
+                if !failing {
+                    log(format!("local accept failed: {error}; retrying"));
+                    failing = true;
+                }
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+            }
+        }
     }
 }
 
-async fn handle_local(mut stream: UnixStream, shared: &Shared) -> Result<()> {
+async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()> {
     let Some(line) = frame::read_line(&mut stream).await? else {
         return Ok(());
     };
@@ -677,7 +759,13 @@ where
     }
 }
 
-async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStream> {
+/// How long a dial may take to find the peer. With [`CONNECT_TIMEOUT`], a
+/// dial answers the helper within 18 seconds, before `remote::verify` and
+/// `remote::capture` give up on the transport (20 seconds), so their
+/// callers see why the dial failed.
+const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn dial(shared: &Arc<Shared>, peer: &str) -> Result<tailscale::netstack::TcpStream> {
     let (listening, auth) = {
         let status = shared.status.lock().unwrap();
         (status.listening, status.auth.clone())
@@ -688,12 +776,19 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
     let device = shared
         .device()
         .context("the tailnet node is restarting; try again")?;
-    let node = tokio::time::timeout(Duration::from_secs(10), device.peer_by_name(peer))
-        .await
-        .context("timed out looking up the peer")??
-        .with_context(|| {
-            format!("no tailnet node named {peer}; is `babysit serve` running and logged in there?")
-        })?;
+    let (this, peers) = tokio::time::timeout(PEER_LOOKUP_TIMEOUT, async {
+        Ok::<_, tailscale::Error>((device.self_node().await?, device.peers().await?))
+    })
+    .await
+    .context("timed out looking up the peer")??;
+    let node = select_peer(
+        &identity(&this),
+        peer,
+        &peers,
+        |node| node.matches_name(peer),
+        identity,
+    )?
+    .clone();
     let ip = node.tailnet_address.ipv4.addr();
     match tokio::time::timeout(CONNECT_TIMEOUT, device.tcp_connect((ip, PORT).into())).await {
         Ok(Ok(stream)) => {
@@ -704,10 +799,55 @@ async fn dial(shared: &Shared, peer: &str) -> Result<tailscale::netstack::TcpStr
             Err(anyhow::Error::new(error).context(format!("connecting to {peer} ({ip}:{PORT})")))
         }
         Err(elapsed) => {
-            connect_timed_out(shared, &device, &node, peer).await;
+            // The health check behind this can take another 20 seconds;
+            // the helper gets its answer now.
+            let shared = shared.clone();
+            let name = peer.to_string();
+            tokio::spawn(async move {
+                connect_timed_out(&shared, &device, &node, &name).await;
+            });
             Err(anyhow::Error::new(elapsed)
                 .context(format!("timed out connecting to {peer} ({ip}:{PORT})")))
         }
+    }
+}
+
+/// The node `name` resolves to: the only peer with that name that passes the
+/// owner-only rule ([`super::authorize`]) against this node. Hostnames are not
+/// unique on a tailnet (another user's node, or a node shared in, can carry
+/// the same name), so a name lookup alone could hand the exec request and
+/// everything typed into it to a node this user does not own.
+fn select_peer<'a, T>(
+    this: &Identity,
+    name: &str,
+    peers: &'a [T],
+    matches: impl Fn(&T) -> bool,
+    identity_of: impl Fn(&T) -> Identity,
+) -> Result<&'a T> {
+    let named: Vec<&T> = peers.iter().filter(|peer| matches(peer)).collect();
+    if named.is_empty() {
+        bail!("no tailnet node named {name}; is `babysit serve` running and logged in there?");
+    }
+    let mut refusal = None;
+    let mut owned = Vec::new();
+    for peer in named {
+        match super::authorize(this, Some(&identity_of(peer))) {
+            Ok(()) => owned.push(peer),
+            Err(reason) => {
+                refusal.get_or_insert(reason);
+            }
+        }
+    }
+    match owned.as_slice() {
+        [peer] => Ok(peer),
+        [] => bail!(
+            "refusing to connect to {name}: {}; babysit only connects to untagged nodes of the same Tailscale user",
+            refusal.unwrap_or_default()
+        ),
+        several => bail!(
+            "{} of your tailnet nodes are named {name}; remove the stale one from the tailnet or give one another name (`babysit serve --hostname`)",
+            several.len()
+        ),
     }
 }
 
@@ -882,6 +1022,140 @@ fn raise_open_file_limit() {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn node(name: &str, user: i64, tagged: bool) -> (String, Identity) {
+        (name.to_string(), Identity { user, tagged })
+    }
+
+    fn pick<'a>(
+        this: &Identity,
+        name: &str,
+        peers: &'a [(String, Identity)],
+    ) -> Result<&'a (String, Identity)> {
+        select_peer(
+            this,
+            name,
+            peers,
+            |peer| peer.0 == name,
+            |peer| peer.1.clone(),
+        )
+    }
+
+    /// `ts://` names resolve only to nodes this node may talk to: another
+    /// user's (or a tagged) node with the same name is never dialed, and two
+    /// owned nodes with one name are an error rather than a guess.
+    #[test]
+    fn dial_resolves_names_among_owned_peers_only() {
+        let me = Identity {
+            user: 1,
+            tagged: false,
+        };
+        // Another user's node first (as the name index would return it).
+        let peers = [
+            node("babysit-devbox", 2, false),
+            node("babysit-devbox", 1, false),
+            node("babysit-other", 1, false),
+        ];
+        let chosen = pick(&me, "babysit-devbox", &peers).unwrap();
+        assert!(std::ptr::eq(chosen, &peers[1]));
+
+        let foreign = [node("babysit-devbox", 2, false)];
+        let error = format!("{:#}", pick(&me, "babysit-devbox", &foreign).unwrap_err());
+        assert!(error.contains("different user"), "{error}");
+        assert!(error.contains("same Tailscale user"), "{error}");
+
+        let tagged = [node("babysit-devbox", 1, true)];
+        let error = format!("{:#}", pick(&me, "babysit-devbox", &tagged).unwrap_err());
+        assert!(error.contains("tagged"), "{error}");
+
+        let twice = [
+            node("babysit-devbox", 1, false),
+            node("babysit-devbox", 1, false),
+        ];
+        let error = format!("{:#}", pick(&me, "babysit-devbox", &twice).unwrap_err());
+        assert!(error.contains("2 of your tailnet nodes"), "{error}");
+
+        let error = format!("{:#}", pick(&me, "babysit-none", &peers).unwrap_err());
+        assert!(
+            error.contains("no tailnet node named babysit-none"),
+            "{error}"
+        );
+
+        let tagged_me = Identity {
+            user: 1,
+            tagged: true,
+        };
+        let error = format!(
+            "{:#}",
+            pick(&tagged_me, "babysit-devbox", &peers).unwrap_err()
+        );
+        assert!(error.contains("this node is tagged"), "{error}");
+    }
+
+    /// An accept that keeps failing (EMFILE) is retried after a pause, not in
+    /// a busy loop, and a later success is handled.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_is_retried_after_a_pause() {
+        let mut calls = 0;
+        let mut handled = Vec::new();
+        let accepting = accept_loop(
+            || {
+                calls += 1;
+                let result = if calls < 50 {
+                    Err(std::io::Error::from_raw_os_error(nix::libc::EMFILE))
+                } else {
+                    Ok(calls)
+                };
+                async move { result }
+            },
+            |connection| handled.push(connection),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), accepting).await;
+        assert!(calls <= 6, "{calls} accepts in one second");
+        assert!(handled.is_empty());
+    }
+
+    fn output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    /// One host with unparseable `list --json` output is reported like any
+    /// other failing host; the rows of the others are still listed.
+    #[test]
+    fn one_bad_host_does_not_hide_the_others() {
+        let targets = [
+            None,
+            Some("ts://old".to_string()),
+            Some("ts://down".to_string()),
+            Some("ts://box".to_string()),
+        ];
+        let outputs = vec![
+            Ok(output(0, r#"[{"id":"a"}]"#, "")),
+            Ok(output(0, "motd\n[]", "")),
+            Ok(output(255, "", "babysit: tailnet: no route\n")),
+            Ok(output(0, r#"[{"id":"b"}]"#, "")),
+        ];
+        let listing = merge_listings(&targets, outputs, true);
+        let hosts: Vec<_> = listing
+            .rows
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap(), row["host"].as_str().unwrap()))
+            .collect();
+        assert_eq!(hosts, [("a", "local"), ("b", "ts://box")]);
+        assert_eq!(listing.errors.len(), 2, "{:?}", listing.errors);
+        assert!(listing.errors[0].starts_with("ts://old: invalid list output"));
+        assert_eq!(listing.errors[1], "ts://down: babysit: tailnet: no route");
+
+        let outputs = vec![Ok(output(0, "ID\na\n", "")), Ok(output(0, "ID\nb\n", ""))];
+        let listing = merge_listings(&targets[..2], outputs, false);
+        assert_eq!(listing.text, "== local\nID\na\n== ts://old\nID\nb\n");
+        assert!(listing.errors.is_empty());
+    }
 
     /// The local helper exits while the peer never sends EOF (as a tailnet
     /// stream can): the relay must end and drop both sides anyway.

@@ -724,3 +724,110 @@ fn events_still_forwards_sync_requests_over_ssh() {
     assert!(status.success());
     let _ = fs::remove_dir_all(root);
 }
+
+/// An ssh stand-in whose first attach bridge stops taking input right after
+/// the session is ready (its stdin closes, as when the transport dies), so
+/// the client's next input write fails. Later connections work.
+fn fake_ssh_dropping_first_bridge_input(root: &Path) -> PathBuf {
+    let proxy = root.join("drop-first-bridge.py");
+    fs::write(
+        &proxy,
+        r#"import os, subprocess, sys, time
+
+child = subprocess.Popen(["sh", "-c", sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+hello = sys.stdin.buffer.readline()
+child.stdin.write(hello)
+child.stdin.flush()
+os.close(0)
+header = child.stdout.read(5)
+payload = child.stdout.read(int.from_bytes(header[1:], "big"))
+sys.stdout.buffer.write(header + payload)
+sys.stdout.buffer.flush()
+time.sleep(2)
+child.kill()
+raise SystemExit(255)
+"#,
+    )
+    .unwrap();
+    let path = root.join("fake-ssh-drop-input");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+[ "$1" = "-T" ] && shift
+[ "$1" = "-n" ] && shift
+while [ "$1" = "-o" ]; do shift 2; done
+[ "$1" = "--" ] && shift
+shift
+cmd=$1
+if echo "$cmd" | grep -q __remote-bridge && mkdir "$FAKE_ONCE" 2>/dev/null; then
+  exec python3 "$FAKE_PROXY" "$cmd"
+fi
+exec sh -c "$cmd"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+/// Piped input whose write to a dead bridge failed is sent again on the
+/// next connection instead of being lost.
+#[test]
+fn piped_attach_input_survives_a_failed_write() {
+    let root = temp_root("input-loss");
+    let ssh = fake_ssh_dropping_first_bridge_input(&root);
+    let started = cli(
+        &root,
+        &ssh,
+        &[
+            "--host",
+            "user@fake",
+            "run",
+            "-d",
+            "--no-tty",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "read line; echo \"got-$line\"",
+        ],
+    );
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let id = serde_json::from_slice::<Value>(&started.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut child = cli_command(&root, &ssh)
+        .args(["--host", "user@fake", "attach", "-s", &id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("reconnecting"),
+        "the first bridge did not fail: {stderr}"
+    );
+    assert!(output.status.success(), "{:?}: {stderr}", output.status);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("got-hello"),
+        "the input was lost: {stderr}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
