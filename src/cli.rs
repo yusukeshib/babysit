@@ -283,6 +283,10 @@ pub enum Command {
     /// by the marker line `ESC _ babysit-skip:N ESC \` + LF, where N is the
     /// byte length of the original line including its LF. Offsets stay those
     /// of the original log.
+    ///
+    /// `--skip-partial` is for readers that start inside a line and drop its
+    /// rest: that rest is replaced by one such marker, N = its bytes from
+    /// `--since` through its LF.
     #[command(alias = "logs")]
     Log {
         #[command(flatten)]
@@ -325,7 +329,7 @@ pub enum Command {
         /// over; the scan stops at the first object or array value and reads
         /// at most the line's first 1 KiB. Repeat for alternatives (a line
         /// matching any one flag is skipped). A first line whose start lies
-        /// before --since is never replaced. While the session runs, an
+        /// before --since is not judged (see --skip-partial). While the session runs, an
         /// unfinished last line that could still be replaced is held back (the
         /// JSON offset stops before it); once it has finished, such a line is
         /// output unchanged. Requires --raw.
@@ -336,6 +340,21 @@ pub enum Command {
             conflicts_with_all = ["grep", "tail", "timestamps"]
         )]
         skip_json: Vec<crate::rawlog::SkipRule>,
+        /// If --since lies inside a line (the byte before it is not an LF),
+        /// replace the rest of that line by one marker line `ESC _ babysit-skip:N ESC
+        /// \` + LF, N = its bytes from --since through its LF. The line is
+        /// counted, not read into memory. No effect when --since is 0 or a
+        /// line start. Until its LF arrives the line is held back as for
+        /// --skip-json (the JSON offset stays at --since); once the session has
+        /// finished, a line without an LF is output unchanged. With --until,
+        /// output ends after the marker if the line holds byte --until - 1.
+        /// Requires --raw and --since.
+        #[arg(
+            long = "skip-partial",
+            requires_all = ["raw", "since"],
+            conflicts_with_all = ["grep", "tail", "timestamps"]
+        )]
+        skip_partial: bool,
         /// Stream new output live until the session exits (like tail -f).
         #[arg(short = 'f', long, conflicts_with = "json")]
         follow: bool,

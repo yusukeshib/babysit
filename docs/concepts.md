@@ -152,12 +152,27 @@ members whose key and value are strings without escapes count, numbers,
 object or array value or anything unparsable. Other lines are output byte for
 byte. A line is only judged when its start is known: it starts at offset 0, or
 the byte before it is an LF, so the first line of a `--since` read that starts
-inside a line passes unchanged. While the session runs, an unfinished last
+inside a line passes unchanged (see `--skip-partial` below). While the session runs, an unfinished last
 line that could still be replaced (its first bytes do not decide yet, or
 already match) is held back, and the `--json` offset stops before it; with
 `--follow` it is written once it is complete. Once the session has finished,
 such a line will never be complete and is output unchanged. An unfinished line
 whose start already decides that it does not match is written as it arrives.
+
+`--skip-partial` (requires `--raw` and `--since`; combines with `--follow`,
+`--until` and `--skip-json`) is for readers that start inside a line and drop
+everything up to its first LF, such as one that reads from `--since S-1` to
+learn whether `S` is a line start. If `--since` is not 0 and the byte before it
+is not an LF, the rest of that line, from `--since` through its LF, is replaced
+by one marker `ESC _ babysit-skip:N ESC \` + LF, `N` being that byte count, so
+offsets stay exact. The line is counted, never read into memory. When
+`--since` is 0 or a line start, the flag has no effect. Until the line's LF is
+in the log it is held back like an undecided `--skip-json` line: while the
+session runs, the `--json` offset stays at `--since` (with `--follow` the
+marker is written once the LF arrives); once the session has finished, the
+line is output unchanged. With `--until`, a partial line that holds byte
+`BYTES-1` (or runs into `--since` from before it) is the last line: the output
+is that one marker.
 
 ## kill
 

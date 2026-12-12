@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-//! `log --raw --since/--until/--skip-json` against a finished session's log.
+//! `log --raw --since/--until/--skip-json/--skip-partial` against a finished
+//! session's log.
 
 use serde_json::{Value, json};
 use std::fs;
@@ -202,6 +203,136 @@ fn raw_since_until_is_byte_exact() {
     fs::remove_dir_all(&home).ok();
 }
 
+fn json_log(home: &Path, args: &[&str]) -> Value {
+    let out = log(home, args);
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn skip_partial_replaces_the_line_since_starts_in() {
+    let home = temp_home("partial");
+    let bytes = sample();
+    write_session(&home, "rpc", &bytes);
+    let (end, resp) = (agent_end(), response());
+    let since = START.len() + 5;
+    let s = since.to_string();
+
+    // The rest of the agent_end line becomes one marker; the rest of the log
+    // follows unchanged (the finished session's unfinished line included).
+    let v = json_log(&home, &["--raw", "--since", &s, "--skip-partial", "--json"]);
+    let mut want = marker(end.len() - 5);
+    want.extend(UPDATE.as_bytes());
+    want.extend(resp.as_bytes());
+    want.extend(START.as_bytes());
+    want.extend(TAIL.as_bytes());
+    assert_eq!(v["text"].as_str().unwrap().as_bytes(), want);
+    assert_eq!(v["offset"], bytes.len() as u64);
+
+    // With --skip-json, the following lines are judged as usual.
+    let out = log(
+        &home,
+        &[&["--raw", "--since", &s, "--skip-partial"][..], &SKIP].concat(),
+    );
+    let mut want = marker(end.len() - 5);
+    want.extend(UPDATE.as_bytes());
+    want.extend(marker(resp.len()));
+    want.extend(START.as_bytes());
+    want.extend(TAIL.as_bytes());
+    assert_eq!(out.stdout, want);
+
+    // --until inside the line: output ends after its marker.
+    let until = (START.len() + 10).to_string();
+    let v = json_log(
+        &home,
+        &[
+            "--raw",
+            "--since",
+            &s,
+            "--until",
+            &until,
+            "--skip-partial",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        v["text"].as_str().unwrap().as_bytes(),
+        marker(end.len() - 5)
+    );
+    assert_eq!(v["offset"], (START.len() + end.len()) as u64);
+
+    // At a line start (and at 0) the flag does nothing.
+    let at = START.len().to_string();
+    let out = log(
+        &home,
+        &["--raw", "--since", &at, "--until", &until, "--skip-partial"],
+    );
+    assert_eq!(out.stdout, end.as_bytes());
+    let out = log(&home, &["--raw", "--since", "0", "--skip-partial"]);
+    assert_eq!(out.stdout, bytes);
+
+    // Inside the unfinished last line of a running session: held back, the
+    // offset stays at --since. Once finished, its rest is output unchanged.
+    let in_tail = bytes.len() - 3;
+    let t = in_tail.to_string();
+    write_session_as(&home, "rpc", &bytes, Worker::Running);
+    let v = json_log(&home, &["--raw", "--since", &t, "--skip-partial", "--json"]);
+    assert_eq!(v["text"], "");
+    assert_eq!(v["offset"], in_tail as u64);
+    write_session_as(&home, "rpc", &bytes, Worker::Dead);
+    let v = json_log(&home, &["--raw", "--since", &t, "--skip-partial", "--json"]);
+    assert_eq!(v["text"].as_str().unwrap().as_bytes(), &bytes[in_tail..]);
+    assert_eq!(v["offset"], bytes.len() as u64);
+
+    // --follow: the same output as a single read of the finished log.
+    let out = follow_until_exit(&home, &["--raw", "--since", &s, "--skip-partial"]);
+    let mut want = marker(end.len() - 5);
+    want.extend(UPDATE.as_bytes());
+    want.extend(resp.as_bytes());
+    want.extend(START.as_bytes());
+    want.extend(TAIL.as_bytes());
+    assert_eq!(out.stdout, want);
+
+    fs::remove_dir_all(&home).ok();
+}
+
+/// `log -f` with `args` on a session whose worker is gone: it must stop on
+/// its own.
+fn follow_until_exit(home: &Path, args: &[&str]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_babysit"))
+        .env("HOME", home)
+        .args(["log", "-s", "rpc", "-f"])
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Drained while waiting, so a large output cannot block the child.
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut buf).unwrap();
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("log -f did not stop after the worker died");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let out = Output {
+        status,
+        stdout: reader.join().unwrap(),
+        stderr: Vec::new(),
+    };
+    assert!(out.status.success(), "{out:?}");
+    out
+}
+
 #[test]
 fn follow_with_skip_json_stops_when_the_worker_dies() {
     let home = temp_home("follow");
@@ -209,23 +340,7 @@ fn follow_with_skip_json_stops_when_the_worker_dies() {
     // A running session whose worker is gone: `log -f` must not wait
     // forever, and outputs everything, the unfinished last line unchanged.
     write_session_as(&home, "rpc", &bytes, Worker::Dead);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_babysit"))
-        .env("HOME", &home)
-        .args(["log", "-s", "rpc", "-f", "--raw"])
-        .args(SKIP)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("log -f did not stop after the worker died");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
+    let out = follow_until_exit(&home, &[&["--raw"][..], &SKIP].concat());
     let mut expected = START.as_bytes().to_vec();
     expected.extend(marker(agent_end().len()));
     expected.extend(UPDATE.as_bytes());
@@ -247,6 +362,12 @@ fn new_flags_reject_bad_combinations() {
         &["--skip-json", "type=x"],
         &["--raw", "--skip-json", "type"],
         &["--raw", "--skip-json", "type=x", "--tail", "3"],
+        &["--since", "1", "--skip-partial"],
+        &["--raw", "--skip-partial"],
+        &["--raw", "--follow", "--skip-partial"],
+        &["--raw", "--since", "1", "--skip-partial", "--grep", "x"],
+        &["--raw", "--since", "1", "--skip-partial", "--tail", "3"],
+        &["--raw", "--since", "1", "--skip-partial", "--timestamps"],
     ] {
         let out = log(&home, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");

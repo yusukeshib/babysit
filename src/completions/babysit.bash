@@ -91,7 +91,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --json" -- "$cur"))
 		;;
 	log | logs)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --tail --grep --raw --since --until --skip-json -f --follow --json --timestamps" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --tail --grep --raw --since --until --skip-json --skip-partial -f --follow --json --timestamps" -- "$cur"))
 		;;
 	screenshot | shot)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --format --trim" -- "$cur"))

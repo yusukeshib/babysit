@@ -176,6 +176,7 @@ impl Babysit {
             since,
             until,
             skip_json,
+            skip_partial,
             follow,
             json,
             timestamps,
@@ -192,6 +193,15 @@ impl Babysit {
             "--skip-json requires --raw and cannot be combined with --grep, --tail or --timestamps"
         );
         anyhow::ensure!(
+            !skip_partial
+                || (raw && since.is_some() && re.is_none() && tail.is_none() && !timestamps),
+            "--skip-partial requires --raw and --since and cannot be combined with --grep, --tail or --timestamps"
+        );
+        let lines = rawlog::LineOptions {
+            skip_json,
+            skip_partial,
+        };
+        anyhow::ensure!(
             until.is_none()
                 || (since.is_some() && !follow && re.is_none() && tail.is_none() && !timestamps),
             "--until requires --since and cannot be combined with --follow, --grep, --tail or --timestamps"
@@ -206,23 +216,23 @@ impl Babysit {
                 }
                 (None, None) => 0,
             };
-            return follow_log(self, &id, &path, raw, start, re.as_ref(), skip_json).await;
+            return follow_log(self, &id, &path, raw, start, re.as_ref(), lines).await;
         }
 
         // Checked before reading: once the session has finished, its log is
         // complete, so a reader told `done` has seen everything.
         let done = is_finished(self, &id).await;
-        if since.is_some() || !skip_json.is_empty() {
+        if since.is_some() || !lines.skip_json.is_empty() {
             // A range read straight from the (append-only) log file, ending at
             // `--until` if given, without reading past it.
             let off = since.unwrap_or(0);
             let (mut bytes, mut offset) =
-                rawlog::read_range(&path, off, until, skip_json, done).await?;
+                rawlog::read_range(&path, off, until, lines, done).await?;
             if re.is_some() && !done {
                 // With --grep, stop after the last complete line while the
                 // session runs, so a line still being written is matched whole
-                // on the next poll. (--grep excludes --skip-json, so the output
-                // bytes are the raw bytes.)
+                // on the next poll. (--grep excludes --skip-json and
+                // --skip-partial, so the output bytes are the raw bytes.)
                 let end = complete_lines_end(&bytes, usize::MAX);
                 offset -= (bytes.len() - end) as u64;
                 bytes.truncate(end);
@@ -528,7 +538,8 @@ impl Babysit {
                 .unwrap_or(0),
             None => 0,
         };
-        let mut reader = rawlog::RangeReader::open(&path, off, None, Vec::new()).await?;
+        let mut reader =
+            rawlog::RangeReader::open(&path, off, None, rawlog::LineOptions::default()).await?;
         let mut buf = String::new();
 
         loop {
@@ -1004,6 +1015,9 @@ pub struct LogOptions {
     pub until: Option<u64>,
     /// Replace matching JSONL lines by skip markers (requires `raw`).
     pub skip_json: Vec<SkipRule>,
+    /// With `since` inside a line: replace that line's rest by one skip
+    /// marker (requires `raw`).
+    pub skip_partial: bool,
     /// Stream until the session exits.
     pub follow: bool,
     /// Emit `{text, offset, done}`.
@@ -1074,9 +1088,10 @@ async fn is_finished(bs: &Babysit, id: &str) -> bool {
 /// Stream log output from `start` to stdout until the session finishes or
 /// its worker dies (tail -f style). With `re`, only matching lines; a line is
 /// matched once it is complete (or the session finished), never in pieces.
-/// With `skip_json`, matching JSONL lines become skip markers. Without `re`,
-/// `--raw` output is written byte for byte. The reader's state (a held-back
-/// tail, the `--skip-json` line state) carries over between polls, so each
+/// With `lines`, matching JSONL lines (and with `skip_partial` the rest of a
+/// line that `start` lies in) become skip markers. Without `re`, `--raw`
+/// output is written byte for byte. The reader's state (a held-back tail, the
+/// skipped line state) carries over between polls, so each
 /// poll reads only the bytes appended since.
 async fn follow_log(
     bs: &Babysit,
@@ -1085,10 +1100,10 @@ async fn follow_log(
     raw: bool,
     start: u64,
     re: Option<&Regex>,
-    skip_json: Vec<SkipRule>,
+    lines: rawlog::LineOptions,
 ) -> Result<()> {
     use std::io::Write as _;
-    let mut reader = rawlog::RangeReader::open(path, start, None, skip_json).await?;
+    let mut reader = rawlog::RangeReader::open(path, start, None, lines).await?;
     // With `re`: the start of a line still being written.
     let mut pending = Vec::new();
     loop {

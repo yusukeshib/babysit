@@ -13,6 +13,10 @@
 //!   leading top-level string members match a rule is replaced by a short
 //!   marker line carrying the original length, so a reader keeps exact raw
 //!   offsets without transferring the (possibly megabytes long) line.
+//! - `--skip-partial` ([`LineOptions::skip_partial`]): a first line that
+//!   starts before the read offset is replaced by one such marker for its
+//!   bytes from the offset through its LF, for readers that start inside a
+//!   line and drop its rest anyway.
 //!
 //! The log is read in [`CHUNK`]-sized pieces; a range that ends early (at the
 //! `--until` line) stops reading there instead of loading the file to EOF.
@@ -59,6 +63,32 @@ impl SkipRule {
                 .iter()
                 .any(|(mk, mv)| *mk == k.as_bytes() && *mv == v.as_bytes())
         })
+    }
+}
+
+/// Which lines a [`LineFilter`] replaces by skip markers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineOptions {
+    /// `--skip-json`: complete lines whose head matches one rule.
+    pub skip_json: Vec<SkipRule>,
+    /// `--skip-partial`: the first line, when the read starts inside it.
+    pub skip_partial: bool,
+}
+
+impl LineOptions {
+    /// True if some line may be replaced, i.e. the filter needs to know
+    /// whether the read starts at a line start.
+    fn is_active(&self) -> bool {
+        self.skip_partial || !self.skip_json.is_empty()
+    }
+}
+
+impl From<Vec<SkipRule>> for LineOptions {
+    fn from(skip_json: Vec<SkipRule>) -> Self {
+        LineOptions {
+            skip_json,
+            skip_partial: false,
+        }
     }
 }
 
@@ -235,17 +265,19 @@ enum State {
     Pass,
     /// At a known line start: buffering the line's head until it decides.
     Head(Vec<u8>),
-    /// The current line matched; counting its bytes so far.
+    /// The current line is replaced (it matched, or it is the partial first
+    /// line under `--skip-partial`); counting its bytes fed so far.
     Skip(u64),
 }
 
-/// Applies `--skip-json` to a stream of raw log bytes fed in order.
+/// Applies `--skip-json` and `--skip-partial` to a stream of raw log bytes fed
+/// in order.
 ///
-/// Without rules every byte passes through. Output always corresponds to the
+/// Without either every byte passes through. Output always corresponds to the
 /// raw bytes `[start, committed())`: a held-back line (undecided head, or a
-/// matched line without its LF yet) is not part of it.
+/// replaced line without its LF yet) is not part of it.
 pub struct LineFilter {
-    rules: Vec<SkipRule>,
+    opts: LineOptions,
     state: State,
     pos: u64,
     committed: u64,
@@ -253,30 +285,36 @@ pub struct LineFilter {
 
 impl LineFilter {
     /// A filter for bytes starting at raw offset `start`. `line_start` tells
-    /// whether `start` is a line start; if not, the first partial line passes
-    /// through unchanged.
-    pub fn new(rules: Vec<SkipRule>, start: u64, line_start: bool) -> Self {
-        let state = if !rules.is_empty() && line_start {
-            State::Head(Vec::new())
+    /// whether `start` is a line start (it only matters with an active
+    /// `opts`). If not, the first partial line passes through unchanged, or
+    /// with `skip_partial` is replaced by one marker for its bytes from
+    /// `start` through its LF.
+    pub fn new(opts: LineOptions, start: u64, line_start: bool) -> Self {
+        let state = if line_start {
+            line_start_state(&opts)
+        } else if opts.skip_partial {
+            State::Skip(0)
         } else {
             State::Pass
         };
         LineFilter {
-            rules,
+            opts,
             state,
             pos: start,
             committed: start,
         }
     }
 
-    fn has_rules(&self) -> bool {
-        !self.rules.is_empty()
+    /// Start over at raw offset `start`, dropping any held-back line state, as
+    /// [`LineFilter::new`] with the same options.
+    fn restart(&mut self, start: u64, line_start: bool) {
+        *self = LineFilter::new(std::mem::take(&mut self.opts), start, line_start);
     }
 
-    /// Start over at raw offset `start`, dropping any held-back line state, as
-    /// [`LineFilter::new`] with the same rules.
-    fn restart(&mut self, start: u64, line_start: bool) {
-        *self = LineFilter::new(std::mem::take(&mut self.rules), start, line_start);
+    /// True while the current line is being replaced: its bytes up to its LF
+    /// are only counted, so they need not be held back for output.
+    fn skipping(&self) -> bool {
+        matches!(self.state, State::Skip(_))
     }
 
     /// Raw offset just after the bytes the output accounts for.
@@ -303,11 +341,7 @@ impl LineFilter {
     }
 
     fn line_start(&self) -> State {
-        if self.rules.is_empty() {
-            State::Pass
-        } else {
-            State::Head(Vec::new())
-        }
+        line_start_state(&self.opts)
     }
 
     pub fn feed(&mut self, mut input: &[u8], out: &mut Vec<u8>) {
@@ -334,7 +368,7 @@ impl LineFilter {
                     input = &input[take..];
                     self.pos += take as u64;
                     let ended = head.last() == Some(&b'\n');
-                    match scan_head(&self.rules, head) {
+                    match scan_head(&self.opts.skip_json, head) {
                         // Only an incomplete head shorter than HEAD_LIMIT is
                         // undecided, so `input` is empty now.
                         Head::Undecided => {}
@@ -371,13 +405,22 @@ impl LineFilter {
     }
 }
 
+/// The state at a known line start: judge its head under `--skip-json`.
+fn line_start_state(opts: &LineOptions) -> State {
+    if opts.skip_json.is_empty() {
+        State::Pass
+    } else {
+        State::Head(Vec::new())
+    }
+}
+
 /// Reads the raw log from an offset, through an optional `--until` end and a
 /// [`LineFilter`]. Call [`RangeReader::pump`] again to continue after the log
 /// grew (`--follow`, `expect`).
 ///
 /// While the session runs, a trailing truncated UTF-8 char or unterminated
-/// ANSI escape and (with skip rules) an unfinished last line that could
-/// still be replaced are held back: [`RangeReader::offset`] stops before
+/// ANSI escape and (with skip rules or `skip_partial`) an unfinished last
+/// line that could still be replaced are held back: [`RangeReader::offset`] stops before
 /// them, and a later pump outputs them once complete. Once the session has
 /// finished nothing more is coming, so a pump that reaches the end of its log
 /// outputs them unchanged.
@@ -399,7 +442,7 @@ impl RangeReader {
         path: &Path,
         since: u64,
         until: Option<u64>,
-        rules: Vec<SkipRule>,
+        opts: LineOptions,
     ) -> Result<Self> {
         // An offset past the end (the log was replaced) resumes from the end.
         let since = match tokio::fs::metadata(path).await {
@@ -423,9 +466,9 @@ impl RangeReader {
                 }
             }
         }
-        let line_start = !rules.is_empty() && at_line_start(path, since).await?;
+        let line_start = opts.is_active() && at_line_start(path, since).await?;
         Ok(RangeReader {
-            filter: LineFilter::new(rules, since, line_start),
+            filter: LineFilter::new(opts, since, line_start),
             carry: Vec::new(),
             carry_esc: None,
             read_pos: since,
@@ -474,7 +517,7 @@ impl RangeReader {
         if len < self.read_pos {
             // The log was replaced by a shorter one: resume from its end, as
             // `open` does for an offset past the end.
-            let line_start = self.filter.has_rules() && at_line_start(path, len).await?;
+            let line_start = self.filter.opts.is_active() && at_line_start(path, len).await?;
             self.filter.restart(len, line_start);
             self.carry.clear();
             self.carry_esc = None;
@@ -520,15 +563,39 @@ impl RangeReader {
                     return Ok(false);
                 }
             }
-            let (safe, esc) = if still_held {
-                (0, self.carry_esc)
-            } else {
-                split_tail(&buf)
+            // A line being replaced is only counted up to its LF, so none of
+            // it is held back (an escape or UTF-8 char it splits is never
+            // output): a long replaced line is never kept in memory.
+            // A line that starts being replaced inside the safe prefix is
+            // handled the same way on the next round. The rounds end: each
+            // one consumes a whole line or the rest of `buf`, and after one
+            // round past the held-back ESC, split_tail holds back at most a
+            // truncated UTF-8 char.
+            let mut fed = 0;
+            let esc = loop {
+                if self.filter.skipping() {
+                    let end = buf[fed..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(buf.len(), |i| fed + i + 1);
+                    self.filter.feed(&buf[fed..end], out);
+                    fed = end;
+                }
+                let (safe, esc) = if still_held && fed == 0 {
+                    (0, self.carry_esc)
+                } else {
+                    let (safe, esc) = split_tail(&buf[fed..]);
+                    (fed + safe, esc.map(|e| fed + e))
+                };
+                self.filter.feed(&buf[fed..safe], out);
+                fed = safe;
+                if fed == buf.len() || !self.filter.skipping() {
+                    break esc;
+                }
             };
-            self.filter.feed(&buf[..safe], out);
-            buf.drain(..safe);
+            buf.drain(..fed);
             self.carry = buf;
-            self.carry_esc = esc.map(|e| e - safe);
+            self.carry_esc = esc.map(|e| e - fed);
         }
         let more = self.read_pos < len;
         if finished && !more {
@@ -546,7 +613,7 @@ impl RangeReader {
         self.filter.feed(&carry, out);
         let end = self.filter.pos;
         if let Some(start) = self.filter.release(out) {
-            // A matched line that never got its LF: its bytes were counted,
+            // A replaced line that never got its LF: its bytes were counted,
             // not kept, so read them again.
             let mut f = tokio::fs::File::open(path).await?;
             f.seek(std::io::SeekFrom::Start(start)).await?;
@@ -564,10 +631,10 @@ pub async fn read_range(
     path: &Path,
     since: u64,
     until: Option<u64>,
-    rules: Vec<SkipRule>,
+    opts: LineOptions,
     finished: bool,
 ) -> Result<(Vec<u8>, u64)> {
-    let mut reader = RangeReader::open(path, since, until, rules).await?;
+    let mut reader = RangeReader::open(path, since, until, opts).await?;
     let mut out = Vec::new();
     reader.pump(path, usize::MAX, finished, &mut out).await?;
     Ok((out, reader.offset()))
@@ -683,7 +750,7 @@ mod tests {
         input: &[u8],
         step: usize,
     ) -> (Vec<u8>, u64) {
-        let mut f = LineFilter::new(rules, start, line_start);
+        let mut f = LineFilter::new(rules.into(), start, line_start);
         let mut out = Vec::new();
         for piece in input.chunks(step.max(1)) {
             f.feed(piece, &mut out);
@@ -885,7 +952,7 @@ mod tests {
 
     #[test]
     fn filter_continues_across_feeds_like_follow() {
-        let mut f = LineFilter::new(agent(), 0, true);
+        let mut f = LineFilter::new(agent().into(), 0, true);
         let mut out = Vec::new();
         f.feed(b"{\"type\":\"agent_end\",", &mut out);
         assert!(out.is_empty());
@@ -976,7 +1043,7 @@ mod tests {
     }
 
     async fn until(log: &TempLog, since: u64, until: u64) -> (String, u64) {
-        let (out, off) = read_range(&log.0, since, Some(until), Vec::new(), false)
+        let (out, off) = read_range(&log.0, since, Some(until), LineOptions::default(), false)
             .await
             .unwrap();
         (String::from_utf8(out).unwrap(), off)
@@ -1015,7 +1082,7 @@ mod tests {
         bytes[CHUNK + 4] = b'\n';
         bytes.extend(vec![b'y'; CHUNK * 3]);
         let log = TempLog::new("chunks", &bytes);
-        let (out, off) = read_range(&log.0, 0, Some(100), Vec::new(), false)
+        let (out, off) = read_range(&log.0, 0, Some(100), LineOptions::default(), false)
             .await
             .unwrap();
         assert_eq!(out.len(), CHUNK + 5);
@@ -1024,7 +1091,7 @@ mod tests {
         let mut bytes = vec![b'x'; CHUNK * 2];
         bytes[CHUNK - 1] = b'\n';
         let log = TempLog::new("edge", &bytes);
-        let (out, off) = read_range(&log.0, 0, Some(CHUNK as u64), Vec::new(), false)
+        let (out, off) = read_range(&log.0, 0, Some(CHUNK as u64), LineOptions::default(), false)
             .await
             .unwrap();
         assert_eq!((out.len(), off), (CHUNK, CHUNK as u64));
@@ -1044,24 +1111,26 @@ mod tests {
         expected.extend(marker(big.len() as u64));
         expected.extend(a.as_bytes());
         // Whole read: the matching unfinished tail is held back.
-        let (out, off) = read_range(&log.0, 0, None, agent(), false).await.unwrap();
+        let (out, off) = read_range(&log.0, 0, None, agent().into(), false)
+            .await
+            .unwrap();
         assert_eq!(out, expected);
         assert_eq!(off, (input.len() - tail.len()) as u64);
         // Since at a line start: the big line is judged.
-        let (out, off) = read_range(&log.0, a.len() as u64, None, agent(), false)
+        let (out, off) = read_range(&log.0, a.len() as u64, None, agent().into(), false)
             .await
             .unwrap();
         assert_eq!(out, expected[a.len()..]);
         assert_eq!(off, (input.len() - tail.len()) as u64);
         // Since inside the big line: its rest passes unchanged.
         let since = a.len() as u64 + 5;
-        let (out, _) = read_range(&log.0, since, None, agent(), false)
+        let (out, _) = read_range(&log.0, since, None, agent().into(), false)
             .await
             .unwrap();
         assert_eq!(&out[..big.len() - 5], &big.as_bytes()[5..]);
         assert_eq!(&out[big.len() - 5..], a.as_bytes());
         // With --until inside the big line: the marker completes it.
-        let (out, off) = read_range(&log.0, 0, Some(a.len() as u64 + 10), agent(), false)
+        let (out, off) = read_range(&log.0, 0, Some(a.len() as u64 + 10), agent().into(), false)
             .await
             .unwrap();
         let mut want = a.as_bytes().to_vec();
@@ -1073,7 +1142,9 @@ mod tests {
     #[tokio::test]
     async fn reader_follows_a_growing_log() {
         let log = TempLog::new("follow", b"{\"type\":\"agent_end\",");
-        let mut r = RangeReader::open(&log.0, 0, None, agent()).await.unwrap();
+        let mut r = RangeReader::open(&log.0, 0, None, agent().into())
+            .await
+            .unwrap();
         let mut out = Vec::new();
         r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
         assert!(out.is_empty());
@@ -1096,7 +1167,9 @@ mod tests {
         finished: bool,
         rules: Vec<SkipRule>,
     ) -> (Vec<u8>, u64, bool) {
-        let mut r = RangeReader::open(&log.0, since, None, rules).await.unwrap();
+        let mut r = RangeReader::open(&log.0, since, None, rules.into())
+            .await
+            .unwrap();
         let mut out = Vec::new();
         let more = r.pump(&log.0, max, finished, &mut out).await.unwrap();
         (out, r.offset(), more)
@@ -1125,7 +1198,7 @@ mod tests {
             (Vec::new(), 10, false)
         );
         // Pumping on in capped steps reaches the same end.
-        let mut r = RangeReader::open(&log.0, 0, None, Vec::new())
+        let mut r = RangeReader::open(&log.0, 0, None, LineOptions::default())
             .await
             .unwrap();
         let mut out = Vec::new();
@@ -1134,7 +1207,9 @@ mod tests {
         // A missing log reads as empty at the requested offset.
         let path = log.0.clone();
         drop(log);
-        let mut r = RangeReader::open(&path, 3, None, Vec::new()).await.unwrap();
+        let mut r = RangeReader::open(&path, 3, None, LineOptions::default())
+            .await
+            .unwrap();
         let mut out = Vec::new();
         assert!(!r.pump(&path, usize::MAX, false, &mut out).await.unwrap());
         assert_eq!((out, r.offset()), (Vec::new(), 3));
@@ -1159,7 +1234,9 @@ mod tests {
                 (input.as_bytes().to_vec(), input.len() as u64, false)
             );
             // Also when the line was held across capped pumps.
-            let mut r = RangeReader::open(&log.0, 0, None, agent()).await.unwrap();
+            let mut r = RangeReader::open(&log.0, 0, None, agent().into())
+                .await
+                .unwrap();
             let mut out = Vec::new();
             while r.pump(&log.0, 700, true, &mut out).await.unwrap() {}
             assert_eq!((out, r.offset()), (input.into_bytes(), r.read_pos()));
@@ -1180,7 +1257,9 @@ mod tests {
         // Held state before the log is replaced: an undecided matching line
         // in the filter and a truncated UTF-8 char in the carry.
         let log = TempLog::new("recreate", b"ok\n{\"type\":\"agent_end\",\"m\":\"\xe2\x82");
-        let mut r = RangeReader::open(&log.0, 0, None, agent()).await.unwrap();
+        let mut r = RangeReader::open(&log.0, 0, None, agent().into())
+            .await
+            .unwrap();
         let mut out = Vec::new();
         r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
         assert_eq!(out, b"ok\n");
@@ -1225,7 +1304,7 @@ mod tests {
         let mut input = b"pre\xe2\x82\xac".to_vec();
         input.extend(&osc);
         let log = TempLog::new("osc", &input);
-        let mut r = RangeReader::open(&log.0, 0, None, Vec::new())
+        let mut r = RangeReader::open(&log.0, 0, None, LineOptions::default())
             .await
             .unwrap();
         let mut out = Vec::new();
@@ -1253,18 +1332,161 @@ mod tests {
         csi.extend(vec![b'1'; CHUNK * 2]);
         csi.extend(b"m\x1b]0;t");
         let log = TempLog::new("csi", &csi);
-        let (out, off) = read_range(&log.0, 0, None, Vec::new(), false)
+        let (out, off) = read_range(&log.0, 0, None, LineOptions::default(), false)
             .await
             .unwrap();
         assert_eq!(out, csi[..csi.len() - 5]);
         assert_eq!(off, csi.len() as u64 - 5);
     }
 
+    fn partial(skip_json: Vec<SkipRule>) -> LineOptions {
+        LineOptions {
+            skip_json,
+            skip_partial: true,
+        }
+    }
+
+    #[test]
+    fn filter_skip_partial_replaces_the_first_partial_line() {
+        // Start inside a line: its rest (13 bytes incl. LF) becomes a marker.
+        let input = b"\"agent_end\"}\n{\"type\":\"agent_end\"}\nok\n";
+        for step in [1, 2, 5, 13, 14, input.len()] {
+            let mut f = LineFilter::new(partial(Vec::new()), 100, false);
+            let mut out = Vec::new();
+            for piece in input.chunks(step) {
+                f.feed(piece, &mut out);
+            }
+            let mut expected = marker(13);
+            expected.extend(b"{\"type\":\"agent_end\"}\nok\n");
+            assert_eq!(out, expected, "step {step}");
+            assert_eq!(f.committed(), 100 + input.len() as u64);
+            // With --skip-json the following lines are judged as usual.
+            let mut f = LineFilter::new(partial(agent()), 100, false);
+            let mut out = Vec::new();
+            for piece in input.chunks(step) {
+                f.feed(piece, &mut out);
+            }
+            let mut expected = marker(13);
+            expected.extend(marker(21));
+            expected.extend(b"ok\n");
+            assert_eq!(out, expected, "step {step}");
+        }
+        // At a line start the option does nothing.
+        let mut f = LineFilter::new(partial(Vec::new()), 100, true);
+        let mut out = Vec::new();
+        f.feed(input, &mut out);
+        assert_eq!(out, input);
+        // Without its LF the partial line is held back.
+        let mut f = LineFilter::new(partial(Vec::new()), 7, false);
+        let mut out = Vec::new();
+        f.feed(b"abc", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(f.committed(), 7);
+        f.feed(b"de\nf", &mut out);
+        let mut expected = marker(6);
+        expected.extend(b"f");
+        assert_eq!(out, expected);
+        assert_eq!(f.committed(), 14);
+    }
+
+    async fn partial_range(log: &TempLog, since: u64, until: Option<u64>) -> (Vec<u8>, u64) {
+        read_range(&log.0, since, until, partial(Vec::new()), false)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn range_with_skip_partial() {
+        // Lines: "aaa\n" [0,4), "bbbbbb\n" [4,11), "cc\n" [11,14).
+        let log = TempLog::new("partial", b"aaa\nbbbbbb\ncc\n");
+        let rest = |m: u64, tail: &[u8]| {
+            let mut v = marker(m);
+            v.extend(tail);
+            v
+        };
+        assert_eq!(partial_range(&log, 5, None).await, (rest(6, b"cc\n"), 14));
+        assert_eq!(partial_range(&log, 10, None).await, (rest(1, b"cc\n"), 14));
+        // At 0 or a line start: unchanged.
+        assert_eq!(
+            partial_range(&log, 0, None).await,
+            (b"aaa\nbbbbbb\ncc\n".to_vec(), 14)
+        );
+        assert_eq!(
+            partial_range(&log, 4, None).await,
+            (b"bbbbbb\ncc\n".to_vec(), 14)
+        );
+        assert_eq!(partial_range(&log, 14, None).await, (Vec::new(), 14));
+        // --until inside or at the end of the partial line: just the marker.
+        assert_eq!(partial_range(&log, 5, Some(6)).await, (marker(6), 11));
+        assert_eq!(partial_range(&log, 5, Some(11)).await, (marker(6), 11));
+        assert_eq!(
+            partial_range(&log, 5, Some(12)).await,
+            (rest(6, b"cc\n"), 14)
+        );
+        // --until at or before --since: the line holding until - 1 runs into
+        // --since, so the marker completes it; or the range already ended.
+        assert_eq!(partial_range(&log, 6, Some(5)).await, (marker(5), 11));
+        assert_eq!(partial_range(&log, 6, Some(3)).await, (Vec::new(), 6));
+    }
+
+    #[tokio::test]
+    async fn skip_partial_counts_a_long_line_without_holding_it() {
+        // A partial line over several chunks with an unterminated OSC run in
+        // it, still being written: nothing is output or kept.
+        let mut input = b"head\nabcdefg\x1b]0;".to_vec();
+        input.extend(vec![b'z'; CHUNK * 3]);
+        let log = TempLog::new("partial-long", &input);
+        let since = 7;
+        let mut r = RangeReader::open(&log.0, since, None, partial(Vec::new()))
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert!(out.is_empty());
+        assert_eq!(r.offset(), since);
+        assert!(r.carry.is_empty());
+        // Its LF arrives (follow): one marker, then the next lines as usual.
+        let mut grown = input.clone();
+        grown.extend(b"\nnext\x1b]0;t");
+        std::fs::write(&log.0, &grown).unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        let line_end = input.len() as u64 + 1;
+        let mut expected = marker(line_end - since);
+        expected.extend(b"next");
+        assert_eq!(out, expected);
+        assert_eq!(r.offset(), line_end + 4);
+
+        // Without its LF: held back while running, output unchanged once the
+        // session has finished.
+        std::fs::write(&log.0, &input).unwrap();
+        let (out, off) = partial_range(&log, since, None).await;
+        assert_eq!((out.len(), off), (0, since));
+        let (out, off) = read_range(&log.0, since, None, partial(Vec::new()), true)
+            .await
+            .unwrap();
+        assert_eq!(out, &input[since as usize..]);
+        assert_eq!(off, input.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn skipped_line_with_an_unterminated_escape_is_not_held() {
+        // A matched line whose escape run never ends before its LF: replaced
+        // at its LF, without waiting for the escape terminator.
+        let input = b"{\"type\":\"agent_end\",\"m\":\"\x1b]0;x\"}\nok\n";
+        let log = TempLog::new("skip-esc", input);
+        let (out, off) = read_range(&log.0, 0, None, agent().into(), false)
+            .await
+            .unwrap();
+        let mut expected = marker(input.len() as u64 - 3);
+        expected.extend(b"ok\n");
+        assert_eq!((out, off), (expected, input.len() as u64));
+    }
+
     #[tokio::test]
     async fn raw_range_is_byte_exact() {
         let input = b"a\xff\xfeb\n\x1b[31mred\x1b[0m\nend";
         let log = TempLog::new("exact", input);
-        let (out, off) = read_range(&log.0, 0, None, Vec::new(), false)
+        let (out, off) = read_range(&log.0, 0, None, LineOptions::default(), false)
             .await
             .unwrap();
         assert_eq!(out, input);
