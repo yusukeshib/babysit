@@ -21,6 +21,7 @@ pub mod exe;
 pub mod pane;
 pub mod paths;
 pub mod pi;
+pub mod put;
 pub mod remote;
 pub mod render;
 pub mod run;

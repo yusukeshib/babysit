@@ -98,6 +98,8 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         // Attaches the terminal and relays keystrokes. A local `attach --host`
         // talks to `__remote-bridge` instead, but the remote form reads stdin.
         C::Attach { .. } => Forward,
+        // The uploaded file's bytes arrive on stdin.
+        C::Put { .. } => Forward,
         // A foreground run attaches (as above); `--detach` (what a local
         // `run --host` sends to create the session) reads nothing.
         C::Run { detach, .. } => {
@@ -1191,6 +1193,8 @@ mod tests {
             (&["status", "-s", "s1", "--json"], Closed),
             (&["log", "-s", "s1", "-f"], Closed),
             (&["screenshot", "-s", "s1"], Closed),
+            (&["cat", "-s", "s1", "a.txt"], Closed),
+            (&["put", "-s", "s1", "--", "a.txt"], Forward),
             (&["wait", "-s", "s1"], Closed),
             (&["send", "-s", "s1", "text"], Closed),
             (&["key", "-s", "s1", "Enter"], Closed),
