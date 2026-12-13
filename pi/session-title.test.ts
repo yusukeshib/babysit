@@ -45,7 +45,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map(); const hooks=new Map();
-extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
+extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
 const ctx={hasUI:true,mode:'tui',cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=> 'fake',getSessionFile:()=> undefined},model:{provider:'test',id:'test'},ui:{setStatus(){},onTerminalInput(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}}};
 const call=(args)=>tools.get('babysit_run').execute('call',args,undefined,undefined,ctx);
 const calls=()=>JSON.parse(fs.readFileSync(process.env.FAKE_STATE,'utf8')).calls;
@@ -88,7 +88,7 @@ console.log('title scenarios passed');
 process.exit(0);
 `);
 	try {
-		const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: path.join(dir, "root"), FAKE_STATE: state, PI_BABYSIT_VIEW_CMD: "", PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0", PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "1" }, encoding: "utf8", timeout: 60_000 });
+		const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: path.join(dir, "root"), FAKE_STATE: state, PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" }, encoding: "utf8", timeout: 60_000 });
 		expect(result.status, result.stdout + result.stderr).toBe(0);
 		expect(result.stdout).toContain("title scenarios passed");
 	} finally { rmSync(dir, { recursive: true, force: true }); }
@@ -115,7 +115,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map(); const hooks=new Map();
-extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},sendMessage(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low'});
+extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),sendMessage(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low'});
 const ctx={hasUI:false,cwd:process.cwd(),sessionManager:{getSessionId:()=> 'title-test',getSessionFile:()=> undefined},ui:{setStatus(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}}};
 const calls=()=>readFileSync(process.env.TITLE_CALLS,'utf8').trim().split('\\n').filter(Boolean).map(s=>JSON.parse(s));
 const titles=()=>calls().filter(c=>c.args[0]==='title');

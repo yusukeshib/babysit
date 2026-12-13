@@ -24,12 +24,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import * as babysit from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map();
-babysit.default({registerTool:t=>tools.set(t.name,t),on(){},registerMessageRenderer(){},registerCommand(){},getActiveTools:()=>[],getThinkingLevel:()=>'low',sendMessage(){}});
+babysit.default({registerTool:t=>tools.set(t.name,t),on(){},getActiveTools:()=>[],getThinkingLevel:()=>'low',sendMessage(){}});
 const uiCtx={hasUI:true,mode:'rpc',ui:{setStatus(){},notify(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=>'links',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake'}};
 const call=async(name,args,ctx=uiCtx)=>{const updates=[]; const result=await tools.get('babysit_'+name).execute('t',args,undefined,u=>updates.push(u),ctx); return {result,updates};};
 const url=(host,session)=>'babysit://open?host='+encodeURIComponent(host)+'&session='+encodeURIComponent(session);
 const noUrlInContent=(r)=>{const text=JSON.stringify(r.content); assert(!text.includes('babysit://')&&!text.includes('"links"'),text);};
-const theme={fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s};
 ${source}
 process.exit(0);
 `);
@@ -117,9 +116,6 @@ try {
  assert.equal(run.result.content[0].text.startsWith('Process started (id: '+id+').'),true);
  noUrlInContent(run.result);
  assert.deepEqual(run.updates,[{content:[],details:{id,kind:'process',links}}]);
- // The TUI renders the announcement as nothing and the started result as before.
- const runTool=tools.get('babysit_run');
- assert.deepEqual(runTool.renderResult(run.updates[0],{expanded:false,isPartial:true},theme,{isError:false}).render(200),[]);
  for(const [name,args] of [
   ['check',{description:'Inspect echo',id}],
   ['send',{description:'Send a line',id,text:'hello'}],

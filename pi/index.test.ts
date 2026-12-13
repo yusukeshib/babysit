@@ -14,7 +14,6 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { isParked as selfReaperIsParked } from "./self-reap.ts";
-import { discoverAgents } from "./agents.ts";
 import extension, {
 	subagentReuseHint,
 	activeToolsWithoutDirectBash,
@@ -32,7 +31,6 @@ import extension, {
 	clipMultiWaitResult,
 	deliverProcessCompletionMessage,
 	gcBabysitRoots,
-	isAllowedDirectBash,
 	isSettledSession,
 	pollDeferredUntil,
 	registryBackoffDelayMs,
@@ -90,7 +88,6 @@ import extension, {
 
 const tools = new Map<string, any>();
 const hooks = new Map<string, any>();
-const renderers = new Map<string, any>();
 let activeToolNames = ["read", "bash", "babysit_run", "write"];
 
 extension({
@@ -100,10 +97,6 @@ extension({
 	on(name: string, handler: unknown) {
 		hooks.set(name, handler);
 	},
-	registerMessageRenderer(name: string, renderer: unknown) {
-		renderers.set(name, renderer);
-	},
-	registerCommand() {},
 	sendMessage() {},
 	getActiveTools() {
 		return [...activeToolNames];
@@ -212,26 +205,6 @@ test("babysit_run trims and persists local descriptions", async () => {
 	expect(meta.description).toBe("Verify local persistence");
 });
 
-test("babysit_run description rendering separates labels from raw payloads", () => {
-	const tool = tools.get("babysit_run");
-	const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>`, bold: (text: string) => `<bold>${text}</bold>` };
-	for (const payload of [{ command: "echo RAW_COMMAND" }, { profile: "subagent", task: "RAW_TASK" }]) {
-		const args = { ...payload, description: "Run checks" };
-		const collapsed = tool.renderCall(args, theme, { expanded: false }).render(1000).join("\n");
-		expect(collapsed).toContain("<muted><bold>babysit_run");
-		expect(collapsed).toContain("<warning>");
-		expect(collapsed).toContain("<bold>Run checks</bold>");
-		const detail = "command" in payload ? payload.command : payload.task;
-		expect(collapsed).toContain(`<muted>${detail}</muted>`);
-		const expanded = tool.renderCall(args, theme, { expanded: true }).render(1000).join("\n");
-		expect(expanded).toContain(`<muted>${detail}</muted>`);
-		expect(expanded).toBe(collapsed);
-		expect(expanded.split("\n").length).toBeGreaterThan(1);
-	}
-	const unsafe = tool.renderCall({ command: "echo raw", description: "first\n\x1b[31msecond" }, theme).render(1000).join("\n");
-	expect(unsafe).toContain("first\\n\\x1B[31msecond");
-	expect(unsafe).not.toContain("\x1b");
-});
 
 test("completion descriptions survive single and batched messages", () => {
 	const first = completionNotice("described", { description: "Verify build" });
@@ -241,11 +214,6 @@ test("completion descriptions survive single and batched messages", () => {
 	const batch = buildProcessCompletionMessage([first, completionNotice("legacy")]);
 	expect(batch.content).toContain("Verify build");
 	expect(batch.details.processes[0].description).toBe("Verify build");
-	const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>`, bg: (_: string, text: string) => text, bold: (text: string) => `<bold>${text}</bold>` };
-	const rendered = renderers.get("pi-babysit-process-end")(single, { expanded: false }, theme).render(1000).join("\n");
-	expect(rendered).toContain("<warning>");
-	expect(rendered).toContain("Verify build");
-	expect(rendered).not.toContain("echo described");
 });
 
 test("session previews prefer trimmed descriptions with legacy payload fallbacks", () => {
@@ -322,125 +290,7 @@ test("old agent launch argv is readable without shell quoting", () => {
 });
 
 
-test("pi-babysit message renderers follow the tool expansion toggle", () => {
-	const theme = {
-		fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
-		bg: (color: string, text: string) => `<bg-${color}>${text}</bg-${color}>`,
-		bold: (text: string) => text,
-	};
-	const resultRenderer = renderers.get("pi-babysit-result");
-	const resultMessage = {
-		content: "snapshot details",
-		details: { title: "snapshot", status: "running" },
-	};
-	const collapsedResult = resultRenderer(resultMessage, { expanded: false }, theme)
-		.render(100)
-		.join("\n");
-	const expandedResult = resultRenderer(resultMessage, { expanded: true }, theme)
-		.render(100)
-		.join("\n");
-	expect(collapsedResult).toContain("<accent>RUNNING</accent>");
-	expect(collapsedResult).toContain("<accent>snapshot</accent>");
-	expect(collapsedResult).not.toContain("snapshot details");
-	expect(expandedResult).toContain("snapshot details");
 
-	const completionRenderer = renderers.get("pi-babysit-process-end");
-	const renderLines = (details: Record<string, unknown>, expanded = true) =>
-		completionRenderer(
-			{ content: "process details", details },
-			{ expanded },
-			theme,
-		).render(100) as string[];
-	const render = (details: Record<string, unknown>) => renderLines(details).join("\n");
-
-	expect(render({ status: "success", command: "npm test" })).toContain(
-		"<muted>babysit_run PROCESS</muted>  <muted>npm test</muted>",
-	);
-	expect(render({ status: "success" })).toContain("<success>SUCCESS</success>");
-	expect(render({ status: "success" })).toContain("<bg-toolSuccessBg>");
-	expect(render({ status: "success" })).toContain(
-		"<toolOutput>process details</toolOutput>",
-	);
-	expect(render({ status: "failed" })).toContain("<error>FAILED</error>");
-	expect(renderLines({ status: "success", runtime: "42s" }, false).join("\n")).toContain("<success>SUCCESS</success><muted> · 42s</muted>");
-	const batch = buildProcessCompletionMessage([
-		completionNotice("one"),
-		{ ...completionNotice("two"), status: "failed", success: false, runtime: "9s" },
-	]);
-	expect(renderLines(batch.details, false).join("\n")).toContain("two  <error>FAILED</error><muted> · 9s</muted>");
-	expect(render({ status: "terminated" })).toContain("<error>TERMINATED</error>");
-	expect(render({ status: "success", count: 3 })).toContain(
-		"<muted>babysit_run PROCESS</muted>  <muted>×3</muted>",
-	);
-	expect(renderLines({ status: "success" }, false).join("\n")).not.toContain(
-		"process details",
-	);
-	const lines = renderLines({ status: "success" });
-	expect(lines[0]).not.toContain("babysit_run");
-	expect(lines.at(-1)).not.toContain("process details");
-});
-
-test("babysit_run renders a status label for quick and background results", () => {
-	const tool = tools.get("babysit_run");
-	const renderResult = tool.renderResult;
-	const theme = {
-		fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
-		bold: (text: string) => text,
-	};
-	const render = (
-		status: string,
-		isError = false,
-		content = "result details",
-		expanded = true,
-	) =>
-		renderResult(
-			{ content: [{ type: "text", text: content }], details: { status } },
-			{ expanded, isPartial: false },
-			theme,
-			{ isError },
-		).render(100).join("\n");
-
-	const commandCall = tool.renderCall(
-		{ command: "bun test" },
-		theme,
-	).render(100).join("\n");
-	const agentCall = tool.renderCall(
-		{ profile: "subagent", agent: "reviewer", task: "Review the diff" },
-		theme,
-	).render(100).join("\n");
-	const incompleteCall = tool.renderCall({}, theme).render(100).join("\n");
-	const unsafeCall = tool.renderCall(
-		{ command: `printf 'first\n\x1b[31msecond'${"x".repeat(300)}` },
-		theme,
-	).render(500).join("\n");
-	const longCommand = `  echo begin\n${"x".repeat(4096)}; printf 'END_MARKER'  `;
-	const longCall = tool.renderCall({ command: longCommand }, theme).render(10_000).join("\n");
-	expect(commandCall).toContain("<muted>babysit_run PROCESS</muted><muted>  bun test</muted>");
-	expect(agentCall).toContain(
-		"<muted>babysit_run AGENT [reviewer]</muted><muted>  Review the diff</muted>",
-	);
-	expect(incompleteCall).toContain("<muted>babysit_run PROCESS</muted>");
-	expect(unsafeCall).toContain("first\\n\\x1B[31msecond");
-	expect(unsafeCall).not.toContain("\x1b");
-	expect(unsafeCall).toContain(`second'${"x".repeat(300)}`);
-	expect(unsafeCall).not.toContain("…");
-	expect(longCall).toContain(`  echo begin\\n${"x".repeat(4096)}; printf 'END_MARKER'  </muted>`);
-	expect(longCall).not.toContain("…");
-	expect(render("success")).toContain("<success>SUCCESS</success>");
-	expect(render("success")).not.toContain("babysit_run SUCCESS");
-	expect(render("started")).toContain("<accent>STARTED</accent>");
-	expect(render("failed", true)).toContain("<error>FAILED</error>");
-	expect(render("success", false, "result details", false)).not.toContain(
-		"result details",
-	);
-	expect(
-		render(
-			"success",
-			false,
-			"worker-dead: the babysit supervisor disappeared without an exit status",
-		),
-	).toContain("<error>TERMINATED</error>");
-});
 
 test("babysit version policy requires 0.16.0 or newer", () => {
 	expect(isSupportedBabysitVersion("babysit 0.15.2")).toBe(false);
@@ -1016,124 +866,30 @@ test("RPC logs track parked, resumed, and failed RPC state", () => {
 	).toMatchObject({ done: false, waitingOnProcess: true });
 });
 
-test("delta-only RPC updates stream without duplicate final text", () => {
-	const events = [
-		{ type: "turn_start" },
-		{ type: "message_start", message: { role: "assistant", content: [] } },
-		{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello " } },
-		{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "world" } },
-		{
-			type: "message_end",
-			message: {
-				role: "assistant",
-				content: [{ type: "text", text: "hello world" }],
-				usage: { totalTokens: 42, cost: { total: 0.01 } },
-			},
-		},
-	];
-	const result = spawnSync(process.execPath, [path.join(process.cwd(), "format-stream.mjs")], {
-		input: `${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
-		encoding: "utf8",
-	});
-	const plain = result.stdout.replace(/\x1b\[[0-9;]*m/g, "").replace(/\r/g, "");
-	expect(result.status).toBe(0);
-	expect(plain.match(/hello world/g)).toHaveLength(1);
-	expect(plain).toContain("[usage] 42 tok · $0.0100");
-});
 
-test("agent discovery accepts YAML tool arrays and skips invalid definitions", () => {
-	const root = mkdtempSync(path.join(os.tmpdir(), "pi-babysit-agents-"));
-	const dir = path.join(root, ".pi", "agents");
-	mkdirSync(dir, { recursive: true });
-	try {
-		writeFileSync(
-			path.join(dir, "array.md"),
-			"---\nname: array-agent\ndescription: array tools\ntools: [read, grep]\nmodel: test-model\n---\nArray prompt\n",
-		);
-		writeFileSync(
-			path.join(dir, "csv.md"),
-			"---\nname: csv-agent\ndescription: csv tools\ntools: read, write\n---\nCSV prompt\n",
-		);
-		writeFileSync(
-			path.join(dir, "invalid.md"),
-			"---\nname: [not, a, string]\ndescription: ignored\n---\nInvalid\n",
-		);
 
-		const { agents } = discoverAgents(root, "project");
-		expect(agents.map((agent) => agent.name).sort()).toEqual(["array-agent", "csv-agent"]);
-		expect(agents.find((agent) => agent.name === "array-agent")?.tools).toEqual(["read", "grep"]);
-		expect(agents.find((agent) => agent.name === "csv-agent")?.tools).toEqual(["read", "write"]);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
+test("subagent guidance reflects shell availability and forbids nested subagents", () => {
+	const guidance = subagentGuidance();
+	expect(guidance).toContain("Direct bash is unavailable");
+	expect(guidance).toContain("cannot start subagents of your own");
 
-test("subagent guidance reflects shell availability and inherited depth", () => {
-	const bounded = subagentGuidance(1, 1, false);
-	expect(bounded).toContain("Direct bash is unavailable");
-	expect(bounded).toContain("depth limit (1/1)");
-	expect(bounded).toContain("do not attempt to spawn another subagent");
-
-	const nested = subagentGuidance(1, 2, true);
-	expect(nested).toContain("Direct bash is available");
-	expect(nested).toContain("depth is 1/2");
-	expect(nested).toContain("maxDepth 2");
-
-	const noShell = subagentGuidance(1, 1, false, false);
+	const noShell = subagentGuidance(false);
 	expect(noShell).toContain("No shell execution tool is available");
 });
 
-test("subagent nesting defaults to one level and requires top-level opt-in", () => {
-	expect(planSubagentSpawn(0, {}).allowed).toBe(false);
-	expect(
-		planSubagentSpawn(undefined, {
-			PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "invalid",
-		}).allowed,
-	).toBe(false);
-	expect(planSubagentSpawn(undefined, {})).toEqual({
-		allowed: true,
-		childDepth: 1,
-		maxDepth: 1,
-	});
-
-	const denied = planSubagentSpawn(undefined, {
-		PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "1",
-		PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "1",
-	});
+test("only the top-level pi may start subagents", () => {
+	expect(planSubagentSpawn({})).toEqual({ allowed: true });
+	expect(planSubagentSpawn({ PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" })).toEqual({ allowed: true });
+	expect(planSubagentSpawn({ PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "invalid" }).allowed).toBe(false);
+	const denied = planSubagentSpawn({ PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "1" });
 	expect(denied.allowed).toBe(false);
-	if (!denied.allowed) expect(denied.error).toContain("disabled at depth 1");
-
-	const optedIn = planSubagentSpawn(2, {});
-	expect(optedIn).toEqual({ allowed: true, childDepth: 1, maxDepth: 2 });
-	const inherited = planSubagentSpawn(undefined, {
-		PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "1",
-		PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "2",
-	});
-	expect(inherited).toEqual({ allowed: true, childDepth: 2, maxDepth: 2 });
-	const inheritedCeiling = planSubagentSpawn(undefined, {
-		PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "2",
-		PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "2",
-	});
-	expect(inheritedCeiling.allowed).toBe(false);
-	if (!inheritedCeiling.allowed) {
-		expect(inheritedCeiling.error).toContain("disabled at depth 2");
-	}
-
-	const selfGranted = planSubagentSpawn(3, {
-		PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "1",
-		PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "2",
-	});
-	expect(selfGranted.allowed).toBe(false);
-	if (!selfGranted.allowed) expect(selfGranted.error).toContain("cannot override");
+	if (!denied.allowed) expect(denied.error).toContain("Subagents cannot start subagents");
 });
 
 test("subagent depth limit blocks profile mode but leaves process mode available", async () => {
 	const depthKey = "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH";
-	const maxDepthKey = "PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH";
 	const previousDepth = process.env[depthKey];
-	const previousMaxDepth = process.env[maxDepthKey];
 	process.env[depthKey] = "1";
-	process.env[maxDepthKey] = "1";
 	try {
 		const denied = await tools.get("babysit_run").execute(
 			"test",
@@ -1143,7 +899,7 @@ test("subagent depth limit blocks profile mode but leaves process mode available
 			ctx,
 		);
 		expect(denied.isError).toBe(true);
-		expect(denied.content[0]?.text).toContain("disabled at depth 1");
+		expect(denied.content[0]?.text).toContain("Subagents cannot start subagents");
 
 		const processResult = await run("printf 'process-at-depth-limit\\n'");
 		expect(processResult.isError).toBe(false);
@@ -1151,8 +907,6 @@ test("subagent depth limit blocks profile mode but leaves process mode available
 	} finally {
 		if (previousDepth === undefined) delete process.env[depthKey];
 		else process.env[depthKey] = previousDepth;
-		if (previousMaxDepth === undefined) delete process.env[maxDepthKey];
-		else process.env[maxDepthKey] = previousMaxDepth;
 	}
 });
 
@@ -1973,31 +1727,14 @@ test("babysit_kill returns success only after terminal state is persisted", asyn
 	}
 });
 
-test("direct bash policy only supports the explicit escape hatch", () => {
-	for (const command of [
-		"pwd",
-		"git status --short",
-		"tail -n 50 /tmp/build.log",
-		"rg -n 'error' /tmp/build.log | head -n 80",
-		"wc -l /tmp/build.log",
-	]) {
-		expect(isAllowedDirectBash(command)).toBe(false);
-	}
-	const previous = process.env.PI_BABYSIT_ALLOW_BASH;
-	process.env.PI_BABYSIT_ALLOW_BASH = "1";
-	expect(isAllowedDirectBash("anything")).toBe(true);
-	if (previous === undefined) delete process.env.PI_BABYSIT_ALLOW_BASH;
-	else process.env.PI_BABYSIT_ALLOW_BASH = previous;
-});
 
-test("built-in bash is removed from the active tool set unless explicitly allowed", async () => {
+test("built-in bash is removed from the active tool set", async () => {
 	const active = ["read", "bash", "babysit_run", "write"];
-	expect(activeToolsWithoutDirectBash(active, false)).toEqual([
+	expect(activeToolsWithoutDirectBash(active)).toEqual([
 		"read",
 		"babysit_run",
 		"write",
 	]);
-	expect(activeToolsWithoutDirectBash(active, true)).toEqual(active);
 
 	activeToolNames = [...active];
 	await hooks.get("session_start")(

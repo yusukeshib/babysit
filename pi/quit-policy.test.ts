@@ -3,19 +3,9 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { parseQuitPolicy, terminatedOnQuit } from "./index.ts";
+import { terminatedOnQuit } from "./index.ts";
 
-test("PI_BABYSIT_ON_QUIT defaults to keep and warns about unknown values", () => {
-	expect(parseQuitPolicy(undefined)).toEqual({ policy: "keep" });
-	expect(parseQuitPolicy("")).toEqual({ policy: "keep" });
-	expect(parseQuitPolicy(" Keep ")).toEqual({ policy: "keep" });
-	expect(parseQuitPolicy("terminate")).toEqual({ policy: "terminate" });
-	const invalid = parseQuitPolicy("kill");
-	expect(invalid.policy).toBe("keep");
-	expect(invalid.warning).toContain("PI_BABYSIT_ON_QUIT");
-});
-
-test("only workers that would never end are terminated on quit by default", () => {
+test("only workers that would never end are terminated on quit", () => {
 	const bounded = { kind: "process" as const, timeoutMs: 60_000 };
 	const unbounded = { kind: "process" as const };
 	const agent = { kind: "subagent" as const, timeoutMs: 900_000, reapAfter: "120s" };
@@ -23,12 +13,10 @@ test("only workers that would never end are terminated on quit by default", () =
 	const boundedAgent = { kind: "subagent" as const, timeoutMs: 900_000, reapAfter: "none" };
 	const endlessAgent = { kind: "subagent" as const, reapAfter: "off" };
 	for (const meta of [bounded, agent, reapingAgent, boundedAgent]) {
-		expect(terminatedOnQuit(meta, "keep")).toBe(false);
-		expect(terminatedOnQuit(meta, "terminate")).toBe(true);
+		expect(terminatedOnQuit(meta)).toBe(false);
 	}
 	for (const meta of [unbounded, endlessAgent, { kind: "subagent" as const }, undefined]) {
-		expect(terminatedOnQuit(meta, "keep")).toBe(true);
-		expect(terminatedOnQuit(meta, "terminate")).toBe(true);
+		expect(terminatedOnQuit(meta)).toBe(true);
 	}
 });
 
@@ -60,7 +48,7 @@ else { console.error('unexpected ' + args.join(' ')); save(); process.exit(1); }
 save();
 `;
 
-function runQuitScenario(onQuit: string | undefined, expectedKilled: string[]) {
+function runQuitScenario(expectedKilled: string[]) {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-babysit-quit-"));
 	const fake = path.join(dir, "babysit");
 	writeFileSync(fake, FAKE_BABYSIT, { mode: 0o755 });
@@ -75,17 +63,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map(), hooks = new Map();
-extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {} });
+extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {} });
 const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, isIdle: () => true, ui: { setStatus() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'quit', getSessionFile: () => undefined } };
 const read = () => JSON.parse(fs.readFileSync(process.env.FAKE_STATE, 'utf8'));
 const metaDir = process.env.PI_BABYSIT_DIR + '/meta';
 const meta = (id) => JSON.parse(fs.readFileSync(metaDir + '/' + id + '.json', 'utf8'));
-const run = async (args) => { const result = await tools.get('babysit_run').execute('t', { description: 'Exercise quit policy', continueAfterStart: true, pty: false, command: 'sleep 600', ...args }, undefined, undefined, ctx); assert(!result.isError, JSON.stringify(result)); };
+const run = async (args) => { const result = await tools.get('babysit_run').execute('t', { description: 'Exercise quit behavior', continueAfterStart: true, pty: false, command: 'sleep 600', ...args }, undefined, undefined, ctx); assert(!result.isError, JSON.stringify(result)); };
 await run({ name: 'bounded', timeout: '10m' });
 await run({ name: 'unbounded', timeout: 'none' });
 assert.equal(meta('bounded').timeoutMs, 600000);
 assert.equal(meta('unbounded').timeoutMs, undefined);
-// Subagents are registered directly: the quit policy reads only their metadata.
+// Subagents are registered directly: the quit behavior reads only their metadata.
 const state = read();
 for (const [name, extra] of [['agent', { reapAfter: '120s', timeoutMs: 900000, deadlineAt: Date.now() + 900000 }], ['endless-agent', { reapAfter: 'none' }]]) {
   const babysitId = name + '-000000';
@@ -108,8 +96,6 @@ assert.deepEqual([...new Set(kills())].sort(), expected);
 const running = Object.values(read().sessions).filter((s) => s.state === 'running').map((s) => s.id).sort();
 const all = ['bounded', 'unbounded', 'agent', 'endless-agent', 'manual'].map(idOf);
 assert.deepEqual(running, all.filter((id) => !expected.includes(id)).sort());
-const warnings = errors.filter((line) => line.includes('PI_BABYSIT_ON_QUIT'));
-assert.equal(warnings.length, process.env.EXPECT_WARNING === '1' ? 1 : 0, JSON.stringify(errors));
 console.log('quit scenario passed');
 process.exit(0);
 `,
@@ -122,10 +108,7 @@ process.exit(0);
 			PI_BABYSIT_QUICK_GRACE: "1ms",
 			PI_BABYSIT_RETENTION_DAYS: "0",
 			FAKE_STATE: state,
-			EXPECT_WARNING: onQuit === "bogus" ? "1" : "0",
 		};
-		delete env.PI_BABYSIT_ON_QUIT;
-		if (onQuit !== undefined) env.PI_BABYSIT_ON_QUIT = onQuit;
 		const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env, encoding: "utf8", timeout: 30_000 });
 		expect(result.status, result.stdout + result.stderr).toBe(0);
 		expect(result.stdout).toContain("quit scenario passed");
@@ -135,13 +118,5 @@ process.exit(0);
 }
 
 test("Pi quit keeps subagents and bounded processes and terminates unbounded work", () => {
-	runQuitScenario(undefined, ["unbounded", "endless-agent", "manual"]);
-}, 40_000);
-
-test("an invalid PI_BABYSIT_ON_QUIT warns once and keeps the default", () => {
-	runQuitScenario("bogus", ["unbounded", "endless-agent", "manual"]);
-}, 40_000);
-
-test("PI_BABYSIT_ON_QUIT=terminate terminates every worker on quit", () => {
-	runQuitScenario("terminate", ["bounded", "unbounded", "agent", "endless-agent", "manual"]);
+	runQuitScenario(["unbounded", "endless-agent", "manual"]);
 }, 40_000);

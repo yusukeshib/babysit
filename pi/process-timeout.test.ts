@@ -27,7 +27,7 @@ import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map();
 const hooks = new Map();
 extension({ registerTool: t => tools.set(t.name, t), on: (n, h) => hooks.set(n, h),
-  registerCommand() {}, registerMessageRenderer() {}, sendMessage() {},
+  sendMessage() {},
   getActiveTools: () => [], getThinkingLevel: () => 'low' });
 const ctx = { hasUI: true, cwd: process.cwd(), sessionManager: { getSessionId: () => 'timeout-test', getSessionFile: () => undefined },
   ui: { setStatus() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: s => s } } };

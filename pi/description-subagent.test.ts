@@ -35,7 +35,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map();
-extension({registerTool:t=>tools.set(t.name,t),on(){},registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
+extension({registerTool:t=>tools.set(t.name,t),on(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
 const ctx={hasUI:true,ui:{setStatus(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=> 'description-test',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake-model'}};
 let id=${JSON.stringify(name)};
 try {
@@ -72,7 +72,7 @@ try {
 	try {
 		const result = spawnSync(process.execPath, [scenario], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_DIR: root, PI_BABYSIT_BIN: fake, FAKE_PI_CAPTURE: capture, PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0", PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "1" },
+			env: { ...process.env, PI_BABYSIT_DIR: root, PI_BABYSIT_BIN: fake, FAKE_PI_CAPTURE: capture, PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" },
 			encoding: "utf8",
 			timeout: 25_000,
 		});

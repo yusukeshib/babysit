@@ -47,7 +47,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const hooks = new Map(); const messages = [];
-extension({registerTool(){},on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
+extension({registerTool(){},on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
 let status;
 const ctx={hasUI:true,mode:'tui',ui:{notify(){},setStatus(_key,text){status=text;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/tmp',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
 await hooks.get('session_start')({}, ctx);
@@ -112,31 +112,28 @@ assert(!statusText.includes('finished-offline'), statusText);
 
 // A reachable host that does not list a tracked worker (its record was removed
 // on the host) resolves it as dead once, with no registration grace: launches
-// are tracked only after babysit registered them. Metadata from before
-// pi-babysit 0.10.0 is resolved locally without contacting its host.
-test("poller resolves missing and legacy remote workers", () => {
+// are tracked only after babysit registered them. Metadata without a babysit
+// namespace (written before namespaces) is ignored: not listed, not notified,
+// and its host is never contacted.
+test("poller resolves missing remote workers and ignores metadata without a namespace", () => {
 	runPollScenario(
 		{
 			missing: { kind: "process", host: "gamma", namespace: "pi/fake", babysitId: "missing-abc123", notified: false, startedAt: Date.now() },
 			legacy: { kind: "process", host: "delta", remoteId: "pi-old", notified: false, startedAt: Date.now() },
-			// Before namespaces, sessions lived in per-pi-session state roots.
 			"root-local": { kind: "process", registryDir: "/old/root", notified: false, startedAt: Date.now() },
-			"root-remote": { kind: "process", host: "epsilon", registryDir: "~/.pi-babysit-remote/x", notified: false, startedAt: Date.now() },
 		},
 		3_000,
 		`
 const text = JSON.stringify(messages);
 assert(text.includes('missing') && text.includes("not in the babysit registry on gamma"), text);
-assert(text.includes('legacy') && text.includes('no longer tracked') && text.includes('pi-old'), text);
 assert.equal(readMeta('missing').remoteTerminalState, 'dead');
 assert.equal(readMeta('missing').notified, true);
-assert.equal(readMeta('legacy').remoteTerminalState, 'dead');
-assert.equal(readMeta('legacy').notified, true);
-assert(text.includes('root-local') && text.includes('/old/root'), text);
-assert(text.includes('root-remote') && text.includes('epsilon'), text);
-for (const id of ['root-local', 'root-remote']) assert.equal(readMeta(id).remoteTerminalState, 'dead');
+assert(!text.includes('legacy') && !text.includes('root-local'), text);
+for (const id of ['legacy', 'root-local']) {
+	assert.equal(readMeta(id).remoteTerminalState, undefined);
+	assert.equal(readMeta(id).notified, false);
+}
 assert.equal(connects('delta'), 0);
-assert.equal(connects('epsilon'), 0);
 assert(!lines.some(l => l.startsWith('local events')), lines.join('\\n'));
 assert.equal(connects('gamma'), 1);
 assert(!statusText.includes('missing') && !statusText.includes('legacy'), statusText);

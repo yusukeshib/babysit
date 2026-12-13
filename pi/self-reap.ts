@@ -13,15 +13,14 @@
  *      `before_agent_start` and CANCELS the pending reap. So a subagent you
  *      keep talking to never dies; only a genuinely-abandoned one does.
  *   2. Process parks — a turn that ends only to await a background-process
- *      exit notification (babysit_run inside the subagent, or the legacy
- *      `process` tool) also settles the agent, but pi resumes on its own. We
+ *      exit notification (babysit_run inside the subagent) also settles the agent, but pi resumes on its own. We
  *      detect a parked toolResult anywhere in that run (same rule the parent
  *      uses) and DON'T schedule a reap, so a subagent waiting on a long
  *      build/test is never false-killed.
  *
- * Grace window: $PI_BABYSIT_REAP_AFTER (e.g. "30s", "2m"), default 120s.
- * Set to "off"/"none"/"0" (or any zero duration) to disable (falls back to
- * the absolute --timeout).
+ * Grace window: $PI_BABYSIT_REAP_AFTER, which the parent sets from
+ * babysit_run's `reapAfter` (e.g. "30s", "2m"; default 120s). "off"/"none"/"0"
+ * (or any zero duration) disables it (falls back to the absolute --timeout).
  *
  * index.ts imports this module and installs the reaper when
  * PI_BABYSIT_SUBAGENT=1. It is also the dependency-free leaf both share, so the
@@ -116,7 +115,6 @@ export function isParked(messages: ParkedMessage[] | undefined): boolean {
 			addTerminal(message.details.id);
 			continue;
 		}
-		if (message.toolName === "process") return true; // legacy pi-processes
 		if (message.toolName !== "babysit_run") continue;
 		const text = Array.isArray(message.content)
 			? message.content
@@ -143,9 +141,7 @@ export function isParked(messages: ParkedMessage[] | undefined): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-	const graceMs = reapGraceMs(
-		process.env.PI_BABYSIT_REAP_AFTER ?? process.env.PI_SUBAGENT_REAP_AFTER ?? "120s",
-	);
+	const graceMs = reapGraceMs(process.env.PI_BABYSIT_REAP_AFTER ?? "120s");
 	if (graceMs == null) return; // reaping disabled
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
