@@ -71,7 +71,7 @@ of that call.
 | `babysit_check` | Without an id, list sessions with state/kind filters. With an id, inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
 | `babysit_send` | Process: type `text` / press `keys` into the PTY. Subagent: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state |
 | `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), subagent task completion. Multi-wait: up to 32 unique `ids` + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
-| `babysit_kill` | Terminate a session, verify terminal state, then suppress the exit notification |
+| `babysit_kill` | Terminate a session, verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself |
 
 The built-in `bash` tool is removed from the active tool set so the model does
 not waste a failed tool turn before choosing `babysit_run`. Process commands
@@ -100,6 +100,19 @@ babysit_check { description: "Inspect build errors", id: "build", pattern: "ERRO
 babysit_wait { description: "Wait for the build to finish", id: "build" }
 babysit_send { description: "Ask the reviewer to check authorization too", id: "review", text: "Also check authorization." }
 babysit_kill { description: "Stop the unused development server", id: "dev-server" }
+```
+
+To end the pi session itself (for example when the user asks it to stop),
+the agent calls `babysit_kill` with `id: "self"`. pi shuts down gracefully once
+the current reply is delivered (in RPC mode, when the run settles), which also
+ends the babysit session it runs as. That session's id is read from
+`BABYSIT_SESSION_ID` when the extension loads and named to the agent: the
+commands `babysit_run` starts each get a session (and `BABYSIT_SESSION_ID`) of
+their own, so the agent cannot find it in a command's environment. Its babysit
+id works as well as `"self"`.
+
+```text
+babysit_kill { description: "End this session as the user asked", id: "self" }
 ```
 
 In Pi's main transcript the description is the prominent yellow heading, with

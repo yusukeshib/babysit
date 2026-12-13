@@ -216,10 +216,11 @@ process.exit(0);
 			PI_BABYSIT_VIEW_CMD: "",
 			PI_BABYSIT_QUICK_GRACE: "200ms",
 			FAKE_STATE: state,
-			...options.env,
 		};
-		// The parent pi's own scope must not leak into the extension under test.
+		// The parent pi's own scope must not leak into the extension under test
+		// (a scenario may still set it through `options.env`).
 		for (const name of ["BABYSIT_NAMESPACE", "BABYSIT_SESSION_ID", "PI_BABYSIT_SUBAGENT"]) delete env[name];
+		Object.assign(env, options.env);
 		const result = spawnSync(process.execPath, [script], {
 			cwd: path.join(import.meta.dir, ".."),
 			env: env as NodeJS.ProcessEnv,
