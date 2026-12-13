@@ -198,6 +198,7 @@ _babysit() {
                         '--until=[With --since, stop after the line that holds byte BYTES-1]:bytes:' \
                         '*--skip-json=[Replace matching JSONL lines by a skip marker (with --raw)]:K=V[,K=V...]:' \
                         '--skip-partial[With --since inside a line, replace its rest by one skip marker (with --raw)]' \
+                        '--last-kept=[Only the end of the --since/--until range whose kept lines hold BYTES]:bytes:' \
                         '(-f --follow)'{-f,--follow}'[Stream new output live until exit]' \
                         '--json[Emit JSON {text, offset, done}]' \
                         '--timestamps[With --since --raw --json, add capture times]'

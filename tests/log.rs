@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
-//! `log --raw --since/--until/--skip-json/--skip-partial` against a finished
-//! session's log.
+//! `log --raw --since/--until/--skip-json/--skip-partial/--last-kept` against
+//! a finished session's log.
 
 use serde_json::{Value, json};
 use std::fs;
@@ -296,6 +296,166 @@ fn skip_partial_replaces_the_line_since_starts_in() {
     fs::remove_dir_all(&home).ok();
 }
 
+fn kept_line(i: usize) -> String {
+    format!(
+        "{{\"type\":\"message_update\",\"i\":{i},\"d\":\"{}\"}}\n",
+        "k".repeat(1000)
+    )
+}
+
+fn tool_result() -> String {
+    format!(
+        "{{\"type\":\"message_start\",\"message\":{{\"role\":\"toolResult\",\"toolCallId\":\"x\",\"content\":[\"{}\"]}}}}\n",
+        "t".repeat(400_000)
+    )
+}
+
+const TOOL: [&str; 2] = ["--skip-json", "type=message_start,message.role=toolResult"];
+
+/// Expand the markers of `out`, read from `since`: every other byte must be
+/// the original one at its offset, and the output must end at `offset`.
+/// Returns the number of bytes that are not markers.
+fn assert_exact(orig: &[u8], since: usize, out: &[u8], offset: usize) -> usize {
+    let mut pos = since;
+    let mut kept = 0;
+    for l in out.split_inclusive(|&b| b == b'\n') {
+        if let Some(n) = l
+            .strip_prefix(b"\x1b_babysit-skip:")
+            .and_then(|r| r.strip_suffix(b"\x1b\\\n"))
+        {
+            pos += std::str::from_utf8(n).unwrap().parse::<usize>().unwrap();
+        } else {
+            assert_eq!(l, &orig[pos..pos + l.len()], "bytes at {pos}");
+            pos += l.len();
+            kept += l.len();
+        }
+    }
+    assert_eq!(pos, offset);
+    kept
+}
+
+#[test]
+fn skip_json_dotted_keys_match_nested_members() {
+    let home = temp_home("nested");
+    let tool = tool_result();
+    let user = "{\"type\":\"message_start\",\"message\":{\"role\":\"user\"}}\n";
+    let bytes = format!("{START}{tool}{user}").into_bytes();
+    write_session(&home, "rpc", &bytes);
+    let out = log(&home, &[&["--raw", "--since", "0"][..], &TOOL].concat());
+    let mut want = START.as_bytes().to_vec();
+    want.extend(marker(tool.len()));
+    want.extend(user.as_bytes());
+    assert_eq!(out.stdout, want);
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn last_kept_outputs_the_end_of_the_kept_lines() {
+    let home = temp_home("last-kept");
+    // Kept lines, then an end dominated by huge skipped lines.
+    let mut lines = vec![(START.to_string(), false)];
+    lines.extend((0..40).map(|i| (kept_line(i), false)));
+    lines.push((agent_end(), true));
+    lines.push((tool_result(), true));
+    lines.push((agent_end(), true));
+    lines.extend((40..43).map(|i| (kept_line(i), false)));
+    lines.push((agent_end(), true));
+    let bytes: Vec<u8> = lines.iter().flat_map(|(l, _)| l.bytes()).collect();
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for (l, _) in &lines {
+        starts.push(at);
+        at += l.len();
+    }
+    write_session(&home, "rpc", &bytes);
+    let skip = [&SKIP[..], &TOOL].concat();
+    let len = bytes.len();
+    let since = 7; // inside the first line
+    let run = |until: usize, target: usize| {
+        let (s, u, t) = (since.to_string(), until.to_string(), target.to_string());
+        let args = [
+            &["--raw", "--since", &s, "--until", &u, "--last-kept", &t][..],
+            &skip,
+        ]
+        .concat();
+        let v = json_log(&home, &[&args[..], &["--json"]].concat());
+        let text = v["text"].as_str().unwrap().as_bytes().to_vec();
+        let offset = v["offset"].as_u64().unwrap() as usize;
+        // Without --json the same bytes.
+        assert_eq!(log(&home, &args).stdout, text);
+        (text, offset)
+    };
+    let kept_sum = |r: std::ops::Range<usize>| -> usize {
+        lines[r].iter().filter(|l| !l.1).map(|l| l.0.len()).sum()
+    };
+
+    // The 3 kept lines after the skipped ones hold ~3 KiB; 5000 bytes need
+    // two more before them.
+    let (text, offset) = run(len, 5000);
+    let s = starts[39];
+    let mut want = marker(s - since);
+    want.extend(lines[39].0.bytes());
+    want.extend(lines[40].0.bytes());
+    want.extend(marker(lines[41].0.len()));
+    want.extend(marker(lines[42].0.len()));
+    want.extend(marker(lines[43].0.len()));
+    for l in &lines[44..47] {
+        want.extend(l.0.bytes());
+    }
+    want.extend(marker(lines[47].0.len()));
+    assert_eq!(text, want);
+    assert_eq!(offset, len);
+    assert_eq!(
+        assert_exact(&bytes, since, &text, offset),
+        kept_sum(39..lines.len())
+    );
+    assert!(text.len() < 10_000);
+
+    // --until inside the second agent_end: it is the last line.
+    let until = starts[43] + 100;
+    let (text, offset) = run(until, 2500);
+    assert_eq!(offset, starts[44]);
+    let mut want = marker(starts[38] - since);
+    want.extend(lines[38].0.bytes());
+    want.extend(lines[39].0.bytes());
+    want.extend(lines[40].0.bytes());
+    for l in &lines[41..44] {
+        want.extend(marker(l.0.len()));
+    }
+    assert_eq!(text, want);
+
+    // Never reached: from the first line start after --since, the partial
+    // first line being the first marker.
+    let (text, offset) = run(len, 1 << 30);
+    assert!(text.starts_with(&marker(START.len() - since)));
+    assert_eq!(
+        assert_exact(&bytes, since, &text, offset),
+        kept_sum(1..lines.len())
+    );
+
+    // S == --since at a line start: nothing extra.
+    let (s, u) = (starts[46].to_string(), len.to_string());
+    let args = [
+        &[
+            "--raw",
+            "--since",
+            &s,
+            "--until",
+            &u,
+            "--last-kept",
+            "100000",
+        ][..],
+        &skip,
+    ]
+    .concat();
+    let out = log(&home, &args);
+    let mut want = lines[46].0.as_bytes().to_vec();
+    want.extend(marker(lines[47].0.len()));
+    assert_eq!(out.stdout, want);
+
+    fs::remove_dir_all(&home).ok();
+}
+
 /// `log -f` with `args` on a session whose worker is gone: it must stop on
 /// its own.
 fn follow_until_exit(home: &Path, args: &[&str]) -> Output {
@@ -368,6 +528,42 @@ fn new_flags_reject_bad_combinations() {
         &["--raw", "--since", "1", "--skip-partial", "--grep", "x"],
         &["--raw", "--since", "1", "--skip-partial", "--tail", "3"],
         &["--raw", "--since", "1", "--skip-partial", "--timestamps"],
+        &["--since", "0", "--until", "5", "--last-kept", "9"],
+        &["--raw", "--until", "5", "--last-kept", "9"],
+        &["--raw", "--since", "0", "--last-kept", "9"],
+        &["--raw", "--since", "0", "--until", "5", "--last-kept", "x"],
+        &[
+            "--raw",
+            "--since",
+            "0",
+            "--until",
+            "5",
+            "--last-kept",
+            "9",
+            "--follow",
+        ],
+        &[
+            "--raw",
+            "--since",
+            "0",
+            "--until",
+            "5",
+            "--last-kept",
+            "9",
+            "--grep",
+            "x",
+        ],
+        &[
+            "--raw",
+            "--since",
+            "0",
+            "--until",
+            "5",
+            "--last-kept",
+            "9",
+            "--json",
+            "--timestamps",
+        ],
     ] {
         let out = log(&home, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");

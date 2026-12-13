@@ -183,6 +183,7 @@ impl Babysit {
             until,
             skip_json,
             skip_partial,
+            last_kept,
             follow,
             json,
             timestamps,
@@ -212,6 +213,17 @@ impl Babysit {
                 || (since.is_some() && !follow && re.is_none() && tail.is_none() && !timestamps),
             "--until requires --since and cannot be combined with --follow, --grep, --tail or --timestamps"
         );
+        anyhow::ensure!(
+            last_kept.is_none()
+                || (raw
+                    && since.is_some()
+                    && until.is_some()
+                    && !follow
+                    && re.is_none()
+                    && tail.is_none()
+                    && !timestamps),
+            "--last-kept requires --raw, --since and --until and cannot be combined with --follow, --grep, --tail or --timestamps"
+        );
 
         if follow {
             // `--tail N` starts at the last N (matching) lines, like `tail -f`.
@@ -232,8 +244,14 @@ impl Babysit {
             // A range read straight from the (append-only) log file, ending at
             // `--until` if given, without reading past it.
             let off = since.unwrap_or(0);
-            let (mut bytes, mut offset) =
-                rawlog::read_range(&path, off, until, lines, done).await?;
+            let (mut bytes, mut offset) = match (last_kept, until) {
+                // Only the end of the range; checked above to come with
+                // --until.
+                (Some(target), Some(until)) => {
+                    rawlog::read_last_kept(&path, off, until, lines.skip_json, target, done).await?
+                }
+                _ => rawlog::read_range(&path, off, until, lines, done).await?,
+            };
             if re.is_some() && !done {
                 // With --grep, stop after the last complete line while the
                 // session runs, so a line still being written is matched whole
@@ -1095,6 +1113,9 @@ pub struct LogOptions {
     /// With `since` inside a line: replace that line's rest by one skip
     /// marker (requires `raw`).
     pub skip_partial: bool,
+    /// With `since` and `until`: only the end of the range whose lines that
+    /// are not skipped hold this many bytes, the rest as one skip marker.
+    pub last_kept: Option<u64>,
     /// Stream until the session exits.
     pub follow: bool,
     /// Emit `{text, offset, done}`.
