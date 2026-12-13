@@ -93,6 +93,6 @@ cargo build --release   # target/release/babysit
 ## Docs
 
 - [Concepts](docs/concepts.md): how it works, namespaces, titles, automation across hosts
-- [Remote hosts](docs/hosts.md): SSH and tailnet hosts
+- [Remote hosts](docs/hosts.md): tailnet hosts (`--host ts://<name>`)
 - [pi extension](docs/pi.md)
 - [Library use](docs/library.md)

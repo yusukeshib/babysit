@@ -9,6 +9,7 @@ use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
 use super::health::{self, ConnectTimeouts, Degraded, Startup};
 use super::{AbortOnDrop, ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
+use crate::remote::RemoteOutput;
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -459,7 +460,8 @@ pub async fn hosts_command(bs: &Babysit, json: bool) -> Result<()> {
     let hosts = hosts(bs).await?;
     let probes = futures_join(hosts.iter().map(|host| {
         let target = format!("{}{}", super::HOST_SCHEME, host.name);
-        async move { crate::remote::verify(&target).await }
+        let bs = bs.clone();
+        async move { crate::remote::verify(&bs, &target).await }
     }))
     .await;
     if json {
@@ -546,14 +548,16 @@ pub async fn list_all_hosts(
             list_args.push("--json".into());
         }
         let exe = exe.clone();
+        let bs = bs.clone();
         async move {
             match target {
-                Some(host) => crate::remote::capture(&host, &list_args).await,
+                Some(host) => crate::remote::capture(&bs, &host, &list_args).await,
                 None => tokio::process::Command::new(exe)
                     .args(&list_args)
                     .stdin(std::process::Stdio::null())
                     .output()
                     .await
+                    .map(RemoteOutput::from)
                     .map_err(Into::into),
             }
         }
@@ -608,14 +612,14 @@ struct Listing {
 /// reported and skipped; the other hosts are still listed.
 fn merge_listings(
     targets: &[Option<String>],
-    outputs: Vec<Result<std::process::Output>>,
+    outputs: Vec<Result<RemoteOutput>>,
     json: bool,
 ) -> Listing {
     let mut listing = Listing::default();
     for (target, output) in targets.iter().zip(outputs) {
         let label = target.clone().unwrap_or_else(|| "local".into());
         let output = match output {
-            Ok(output) if output.status.success() => output,
+            Ok(output) if output.success() => output,
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 listing
@@ -785,7 +789,7 @@ where
 }
 
 /// How long a dial may take to find the peer. With [`CONNECT_TIMEOUT`], a
-/// dial answers the helper within 18 seconds, before `remote::verify` and
+/// dial answers the client within 18 seconds, before `remote::verify` and
 /// `remote::capture` give up on the transport (20 seconds), so their
 /// callers see why the dial failed.
 const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -903,16 +907,33 @@ async fn connect_local(bs: &Babysit) -> Result<UnixStream> {
     })
 }
 
-/// `__tailnet-exec <name> -- <args>`: the ssh stand-in for `ts://<name>`.
-/// Returns the remote exit code, or 255 on any transport failure. Without
-/// `forward_stdin`, stdin is never read and the remote command gets EOF at
+/// Run `babysit <args>` on the tailnet host `name` (`ts://<name>`) through
+/// the local serve, in this process: `stdin` (when given) feeds the remote
+/// command, and its output goes to `stdout` and `stderr`. Returns the remote
+/// exit code, or 255 on any transport failure (reported on `stderr`).
+/// Without `stdin` nothing local is read and the remote command gets EOF at
 /// once (see `remote::RemoteStdin`).
-pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_stdin: bool) -> i32 {
+pub async fn exec_remote<I, O, E>(
+    bs: &Babysit,
+    name: &str,
+    args: Vec<String>,
+    stdin: Option<I>,
+    stdout: O,
+    mut stderr: E,
+) -> i32
+where
+    I: tokio::io::AsyncRead + Unpin + Send + 'static,
+    O: tokio::io::AsyncWrite + Unpin,
+    E: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
     let peer = super::node_name(name);
     let stream = match open_exec(bs, &peer).await {
         Ok(stream) => stream,
         Err(error) => {
-            eprintln!("babysit: tailnet: {error:#}");
+            let message = format!("babysit: tailnet: {error:#}\n");
+            let _ = stderr.write_all(message.as_bytes()).await;
+            let _ = stderr.flush().await;
             return TRANSPORT_FAILURE;
         }
     };
@@ -922,13 +943,21 @@ pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_st
         term: std::env::var("TERM").ok(),
         compress: vec![super::compress::ZSTD.into()],
     };
-    exec::client(
-        stream,
-        &header,
+    exec::client(stream, &header, stdin, stdout, stderr, Keepalive::default()).await
+}
+
+/// `__tailnet-exec <name> -- <args>`: [`exec_remote`] on this process's
+/// stdio. babysit itself no longer starts it (`--host ts://` runs the exec
+/// client in-process); it stays for babysit processes that were started
+/// before an upgrade and still spawn it.
+pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_stdin: bool) -> i32 {
+    exec_remote(
+        bs,
+        name,
+        args,
         forward_stdin.then(tokio::io::stdin),
         tokio::io::stdout(),
         tokio::io::stderr(),
-        Keepalive::default(),
     )
     .await
 }
@@ -1161,10 +1190,9 @@ mod tests {
         assert!(handled.is_empty());
     }
 
-    fn output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
+    fn output(code: i32, stdout: &str, stderr: &str) -> RemoteOutput {
+        RemoteOutput {
+            code,
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }

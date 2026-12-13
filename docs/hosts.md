@@ -1,27 +1,26 @@
 # Remote hosts
 
-## Remote hosts over SSH
-
-Pass an OpenSSH destination directly to global `--host`:
+A remote host is a machine on your Tailscale tailnet running `babysit serve`,
+addressed as `ts://<name>` with the global `--host`:
 
 ```console
-$ babysit --host user@devbox run -- pi
-$ babysit --host user@devbox list
-$ babysit --host user@devbox attach -s ab12
+$ babysit --host ts://devbox run -- pi
+$ babysit --host ts://devbox list
+$ babysit --host ts://devbox attach -s ab12
 ```
 
-SSH config aliases work too, so `--host dev` uses the `Host dev` entry from
-`~/.ssh/config` (including its user, port, ProxyJump, and keys). The remote host
-must already have a compatible `babysit` in its non-interactive PATH, and the
-remote user's login shell must be a POSIX shell (sh, bash, dash, zsh, ksh):
-sshd runs the command line through it, and babysit quotes arguments for POSIX
-shells. fish and csh/tcsh treat backslashes and newlines inside single quotes
-differently and can mangle arguments; use the tailnet transport below for such
-hosts (it passes arguments without a shell).
+`--host local` is the default and runs directly. Any other value is an error:
+SSH hosts are no longer supported (babysit 0.37.0). The embedding API remains
+local-only.
+
+A remote call runs in the babysit process itself: it asks the local
+`babysit serve` to dial the host, then speaks the exec protocol to the remote
+serve, which runs `babysit <args>` there. No `ssh` or helper process is
+started.
 
 A foreground remote `run` starts one detached worker on the remote machine and
-then attaches to it. SSH server-alive probes detect a silent transport failure
-(such as Wi-Fi loss) within roughly 10 seconds. Babysit then clears the stale
+then attaches to it. Keepalives detect a silent transport failure (such as
+Wi-Fi loss) within roughly 10 seconds. Babysit then clears the stale
 local display and shows the host, session, disconnect reason, offline duration,
 raw-log offset, retry attempt, and backoff while reconnecting. The same process
 and PTY continue remotely. Once connected, babysit replays the bounded raw
@@ -35,15 +34,11 @@ instead of replaying duplicate output. `run -d` starts the remote worker without
 attaching.
 
 A remote command gets your stdin only when it reads it: `attach`, a foreground
-`run` (both send keystrokes), and `events` (sync requests). Every other command
-(`list`, `status`, `log`, `send`, `expect`, …) runs like `ssh -n` over either
-transport: local stdin is never read and the remote command sees EOF. So a call
+`run` (both send keystrokes), `events` (sync requests) and `put` (the file).
+Every other command (`list`, `status`, `log`, `send`, `expect`, …) runs like
+`ssh -n`: local stdin is never read and the remote command sees EOF. So a call
 such as `out=$(timeout 60 babysit --host H list --json)` from a background
 process group of a terminal returns instead of stopping on SIGTTIN.
-
-`--host local` is the default and runs directly without SSH. `ts://<name>`
-selects the tailnet transport below; any other value is passed to `ssh` as its
-destination. The embedding API remains local-only.
 
 ## Remote hosts over your tailnet
 
@@ -67,8 +62,7 @@ $ babysit --host ts://devbox run -- pi
 $ babysit --host ts://devbox list
 ```
 
-`ts://<name>` reaches the node `babysit-<name>`. Every `--host` feature works
-the same as over SSH, including attach reconnects. The local `babysit serve`
+`ts://<name>` reaches the node `babysit-<name>`. The local `babysit serve`
 dials the peer, so it must run on the client too.
 
 - **Authorization:** both ends check ownership. serve only accepts
@@ -79,7 +73,7 @@ dials the peer, so it must run on the client too.
   an error. Tailnet ACLs still apply.
 - **Environment:** remote commands inherit serve's environment, not a login
   shell. `serve install` records the current `PATH` in the service. They
-  start in the home directory, as over SSH, whatever serve's own working
+  start in the home directory, as sshd does, whatever serve's own working
   directory is (`/` under launchd).
 - **Gateway only:** sessions belong to their workers, so restarting or
   upgrading serve never stops them. On Linux this relies on the unit from

@@ -164,7 +164,7 @@ removes clients even when they stopped reading. Piped stdin is kept across
 reconnects: input written before the connection is ready, while
 reconnecting, or whose send failed when the connection broke is delivered
 once connected. Input that a dying connection had already accepted before the
-loss was detected (up to about 10 seconds over either transport) can be lost,
+loss was detected (up to about 10 seconds) can be lost,
 so a protocol that must not lose requests needs its own acknowledgement and
 retry; `send --key` (see [Idempotent send](#idempotent-send)) delivers one
 request without duplicating it when it has to be retried. A local `attach` forwards piped stdin byte for byte (the Ctrl-\

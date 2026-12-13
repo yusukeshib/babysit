@@ -223,7 +223,7 @@ function bs(
 	if (args[0] !== "--version") {
 		// Every session lives in its host's babysit registry; `-s` names pi's id,
 		// which is rewritten to the session's babysit id there. The same command
-		// line shape serves this machine and SSH hosts.
+		// line shape serves this machine and remote hosts.
 		const sessionIndex = args.indexOf("-s");
 		const meta = sessionIndex >= 0 ? readMeta(args[sessionIndex + 1]) : null;
 		const host = opts.host ?? meta?.host ?? LOCAL_HOST;
@@ -244,9 +244,9 @@ function bs(
 		setBabysitScope(env);
 		// The subagent marker belongs to this pi only, not to the sessions it starts.
 		delete env[SUBAGENT_ENV];
-		// Own a process group: remote commands run `ssh` as a grandchild that
-		// shares our pipes, so signalling only the CLI would leave the transport
-		// alive and `close` (and therefore cancellation) blocked on it.
+		// Own a process group: a process the CLI starts (an older babysit's
+		// transport helper) shares our pipes, so signalling only the CLI would
+		// leave it alive and `close` (and therefore cancellation) blocked on it.
 		const child = spawn(BABYSIT_BIN, args, {
 			cwd: opts.cwd,
 			env,
@@ -464,7 +464,7 @@ export function registryBackoffDelayMs(failures: number): number {
 const hostBackoff = new Map<string, { failures: number; nextAt: number; error: string }>();
 const hostBackoffUntil = (host: string): number | undefined => hostBackoff.get(host)?.nextAt;
 
-/** Sessions report `host` only for SSH hosts; this machine is the default. */
+/** Sessions report `host` only for remote hosts; this machine is the default. */
 const hostField = (host: string): { host?: string } => (host === LOCAL_HOST ? {} : { host });
 
 const unknownSession = (id: string, host: string, error: string): BsSession => ({
@@ -791,7 +791,7 @@ async function terminateSessionsOnQuit(): Promise<void> {
 		listed = await listSessions();
 		// Commands launched here inherit BABYSIT_NAMESPACE, so work they start
 		// with `babysit run -d` lands in this Pi session's local namespace without
-		// pi metadata. Terminate it too. SSH hosts get no inherited namespace, and
+		// pi metadata. Terminate it too. Remote hosts get no inherited namespace, and
 		// sessions this extension did not start are never touched there.
 		const tracked = new Set(trackedMetadata().map(({ id, meta }) => babysitIdOf(id, meta)));
 		const local = await registrySnapshot(LOCAL_HOST, currentNamespace());
@@ -852,7 +852,7 @@ export interface SubagentBudget {
 }
 
 interface Meta {
-	/** SSH destination; absent for this machine. */
+	/** Remote host (`ts://<name>`); absent for this machine. */
 	host?: string;
 	/** babysit namespace of the session. Metadata without one (written before namespaces) is ignored. */
 	namespace: string;
@@ -1201,7 +1201,7 @@ function fmtDuration(ms: number): string {
 }
 
 // Both timestamps come from the same babysit host. Never use the time the
-// extension observed the exit: a busy turn or SSH outage can delay delivery.
+// extension observed the exit: a busy turn or network outage can delay delivery.
 export function processRuntime(session: BsSession): string | undefined {
 	if (!isConfirmedTerminalState(session.state) || session.transportError) return;
 	const start = Date.parse(session.started_at ?? "");
@@ -2603,8 +2603,8 @@ export function processSessionEnvironment(
 }
 
 export function validateProcessHost(host?: string): void {
-	if (host && host !== "local" && (!/^[A-Za-z0-9][A-Za-z0-9_.@:\[\]-]*$/.test(host) || host.startsWith("-"))) {
-		throw new Error("Invalid host: use an SSH destination or config alias, not options or whitespace.");
+	if (host && host !== "local" && (!/^(ts:\/\/)?[A-Za-z0-9][A-Za-z0-9_.@:\[\]-]*$/.test(host) || host.startsWith("-"))) {
+		throw new Error("Invalid host: use `local` or a tailnet host `ts://<name>`, not options or whitespace.");
 	}
 }
 
@@ -2695,7 +2695,7 @@ async function launchRegisteredSession(
 	bsArgs: string[],
 ): Promise<{ ok: true } | { error: string }> {
 	const r = await bs(bsArgs, { host });
-	// Exit 255 from a remote host (SSH or tailnet) is a transport failure: the
+	// Exit 255 from a remote host (over the tailnet) is a transport failure: the
 	// reply was lost, but the worker may have registered. The registry decides.
 	// Only a remote host has a transport; any other failure, including babysit reporting that the
 	// command could not be started, is the CLI's final answer.
@@ -2757,7 +2757,7 @@ interface SubagentOpts {
 	task: string;
 	model?: string;
 	tools?: string[];
-	/** Working directory; undefined means the host's default (the login home on SSH hosts). */
+	/** Working directory; undefined means the host's default (the login home on remote hosts). */
 	cwd?: string;
 	host?: string;
 	budget?: SubagentBudget;
@@ -2778,7 +2778,7 @@ async function spawnSubagent(
 		return { error: "Invalid reapAfter: use a duration such as 30s or 5m, or none/off/0 to disable." };
 	}
 	// A zero duration disables reaping like "0". Hand the worker "none", which
-	// every pi-babysit version (including an older one on an SSH host) reads as
+	// every pi-babysit version (including an older one on a remote host) reads as
 	// disabled rather than as "exit right after the first settle".
 	const reapAfter = reapGraceMs(requestedReapAfter) === null ? "none" : requestedReapAfter;
 	validateProcessHost(opts.host);
@@ -4522,7 +4522,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		parameters: Type.Object({
 			description: descriptionSchema,
-			host: Type.Optional(Type.String({ description: "SSH destination/config alias for a process or subagent (default local). A remote subagent runs the host's own pi." })),
+			host: Type.Optional(Type.String({ description: "Tailnet host `ts://<name>` (running `babysit serve`) for a process or subagent (default local). A remote subagent runs the host's own pi." })),
 			cwd: Type.Optional(Type.String({ description: "Working directory for a process or subagent. Remote default is login home; never inferred from local cwd." })),
 			command: Type.Optional(
 				Type.String({
@@ -4889,7 +4889,7 @@ export default function (pi: ExtensionAPI) {
 				task: params.task as string,
 				model: params.model,
 				tools: params.tools,
-				// Like processes: Pi's cwd here, the login home on SSH hosts.
+				// Like processes: Pi's cwd here, the login home on remote hosts.
 				cwd: params.cwd ?? (host ? undefined : ctx.cwd),
 				host,
 				budget:

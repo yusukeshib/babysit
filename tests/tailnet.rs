@@ -1,5 +1,5 @@
 #![cfg(all(unix, feature = "tailnet"))]
-//! `--host ts://<name>` end to end through the real `__tailnet-exec` helper and
+//! `--host ts://<name>` end to end through the in-process exec client and
 //! the real exec server, with the tailnet hop replaced by a fake local
 //! `serve.sock` that relays straight into the exec server.
 
@@ -110,7 +110,7 @@ async fn cli(home: &Path, args: &[&str]) -> Output {
 }
 
 /// A caller with every signal blocked (as GUI executor threads have) must
-/// not make a ts:// call hang waiting for its `__tailnet-exec` helper.
+/// not make a ts:// call hang.
 #[tokio::test(flavor = "multi_thread")]
 async fn ts_call_finishes_when_started_with_signals_blocked() {
     let home = short_home("mask");
@@ -540,7 +540,7 @@ async fn unknown_peer_and_missing_serve_are_transport_failures() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A command that never reads stdin gets none over ts://: the helper does not
+/// A command that never reads stdin gets none over ts://: babysit does not
 /// read the caller's stdin (a terminal in a background process group would
 /// stop it with SIGTTIN) and the remote command sees EOF at once.
 #[tokio::test(flavor = "multi_thread")]

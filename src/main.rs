@@ -11,8 +11,8 @@ fn main() -> Result<()> {
     // A caller can start us with signals blocked (posix_spawn keeps the
     // spawning thread's mask; GUI executor threads block most signals).
     // Inherited by every runtime thread, a blocked SIGCHLD means tokio never
-    // reaps a child (a remote call waits forever on its `__tailnet-exec`
-    // helper), and a blocked SIGTERM/SIGHUP makes us unkillable. Clear the
+    // reaps a child (a call waits forever on a process it started), and a
+    // blocked SIGTERM/SIGHUP makes us unkillable. Clear the
     // mask before the runtime starts its threads; children inherit the
     // cleared mask too.
     #[cfg(unix)]
@@ -89,10 +89,15 @@ async fn run() -> Result<()> {
         return remote::print_info();
     }
 
-    // Route non-local operational commands over SSH. The remote worker itself
-    // is invoked without --host and therefore uses its own local state root.
+    // Route non-local operational commands over the tailnet (through the local
+    // `babysit serve`). The remote worker itself is invoked without --host and
+    // therefore uses its own local state root.
     if cli.host != "local" {
         let host = cli.host.clone();
+        // Only `ts://<name>` hosts are remote; anything else fails here, before
+        // anything is sent.
+        remote::tailnet_name(&host)?;
+        let bs = Babysit::from_home()?;
         match cli.command {
             cli::Command::Run {
                 id,
@@ -116,7 +121,7 @@ async fn run() -> Result<()> {
                     bail!("internal worker flags cannot be routed remotely");
                 }
                 if !detach {
-                    remote::verify(&host).await?;
+                    remote::verify(&bs, &host).await?;
                 }
                 let generated = id.is_none();
                 let id = id.unwrap_or_else(session::new_id);
@@ -174,11 +179,11 @@ async fn run() -> Result<()> {
                 }
                 args.push("--".into());
                 args.extend(cmd.clone());
-                let mut output = remote::capture(&host, &args).await?;
+                let mut output = remote::capture(&bs, &host, &args).await?;
                 // A babysit there older than parents rejects the flag before
                 // it starts anything: start the session without a parent.
                 if let Some(parent) = &parent
-                    && !output.status.success()
+                    && !output.success()
                     && rejects_parent_flag(&output.stderr)
                 {
                     let flag = format!("--parent={parent}");
@@ -187,25 +192,29 @@ async fn run() -> Result<()> {
                         .position(|a| *a == flag)
                         .expect("--parent was added");
                     args.remove(at);
-                    output = remote::capture(&host, &args).await?;
+                    output = remote::capture(&bs, &host, &args).await?;
                 }
-                let created = if output.status.success() {
+                let created = if output.success() {
                     true
-                } else if generated && output.status.code() == Some(255) {
-                    remote::confirm_session(&host, &id).await?
+                } else if generated && output.code == remote::TRANSPORT_FAILURE {
+                    remote::confirm_session(&bs, &host, &id).await?
                 } else {
                     false
                 };
                 if !created {
                     let detail = String::from_utf8_lossy(&output.stderr);
-                    if output.status.code() == Some(255) {
+                    if output.code == remote::TRANSPORT_FAILURE {
                         bail!(
                             "remote run outcome is unknown for session `{id}`; check with `babysit --host {} status -s {id}`\n{}",
                             host,
                             detail.trim()
                         );
                     }
-                    bail!("remote run failed ({}): {}", output.status, detail.trim());
+                    bail!(
+                        "remote run failed (exit {}): {}",
+                        output.code,
+                        detail.trim()
+                    );
                 }
                 if json {
                     println!("{}", serde_json::json!({"id": id}));
@@ -215,7 +224,7 @@ async fn run() -> Result<()> {
                 if detach {
                     std::process::exit(0);
                 }
-                let code = remote::attach_in(&host, id, true, None).await?;
+                let code = remote::attach_in(&bs, &host, id, true, None).await?;
                 std::process::exit(code);
             }
             cli::Command::Attach {
@@ -229,10 +238,10 @@ async fn run() -> Result<()> {
                     .or_else(|| std::env::var("BABYSIT_SESSION_ID").ok())
                     .context("remote attach requires --session <ID>")?;
                 let since = match (since, from_now) {
-                    (_, true) => Some(remote::output_end(&host, &id).await?),
+                    (_, true) => Some(remote::output_end(&bs, &host, &id).await?),
                     (since, false) => since,
                 };
-                let code = remote::attach_in(&host, id, !no_reconnect, since).await?;
+                let code = remote::attach_in(&bs, &host, id, !no_reconnect, since).await?;
                 std::process::exit(code);
             }
             cli::Command::Config { .. }
@@ -250,7 +259,7 @@ async fn run() -> Result<()> {
             }
             _ => {
                 let args = remote::strip_host_args(&raw[1..])?;
-                let code = remote::proxy(&host, &args).await?;
+                let code = remote::proxy(&bs, &host, &args).await?;
                 std::process::exit(code);
             }
         }
