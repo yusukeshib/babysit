@@ -455,13 +455,30 @@ pub async fn hosts(bs: &Babysit) -> Result<Vec<Host>> {
         .map_err(|error| anyhow::anyhow!(error))
 }
 
-/// `babysit hosts`: list babysit hosts and probe each with `__remote-info`.
+/// Runs `contact` unless control reports `host` offline: a connection to an
+/// offline node is never answered and would only wait out the connect
+/// timeout, holding up every command that waits for all hosts.
+async fn unless_offline<T>(
+    host: &Host,
+    contact: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if host.online == Some(false) {
+        anyhow::bail!("offline");
+    }
+    contact.await
+}
+
+/// `babysit hosts`: list babysit hosts and probe each with `__remote-info`
+/// (except those control reports offline).
 pub async fn hosts_command(bs: &Babysit, json: bool) -> Result<()> {
     let hosts = hosts(bs).await?;
     let probes = futures_join(hosts.iter().map(|host| {
-        let target = format!("{}{}", super::HOST_SCHEME, host.name);
+        let host = host.clone();
         let bs = bs.clone();
-        async move { crate::remote::verify(&bs, &target).await }
+        async move {
+            let target = format!("{}{}", super::HOST_SCHEME, host.name);
+            unless_offline(&host, crate::remote::verify(&bs, &target)).await
+        }
     }))
     .await;
     if json {
@@ -524,7 +541,8 @@ where
     out
 }
 
-/// `babysit list --all-hosts`: `list` on this host and every babysit host.
+/// `babysit list --all-hosts`: `list` on this host and every babysit host
+/// (those control reports offline are reported, not contacted).
 /// `cmd_max` shortens the merged JSON rows' `cmd` here, so that it does not
 /// depend on every host's babysit knowing `--cmd-max`.
 pub async fn list_all_hosts(
@@ -535,33 +553,47 @@ pub async fn list_all_hosts(
 ) -> Result<()> {
     let hosts = hosts(bs).await?;
     let exe = super::stable_exe();
-    let mut targets: Vec<Option<String>> = vec![None];
-    targets.extend(
-        hosts
-            .iter()
-            .map(|host| Some(format!("{}{}", super::HOST_SCHEME, host.name))),
-    );
-    let outputs = futures_join(targets.clone().into_iter().map(|target| {
-        let mut list_args = vec!["list".to_string()];
-        list_args.extend(args.clone());
-        if json {
-            list_args.push("--json".into());
-        }
-        let exe = exe.clone();
-        let bs = bs.clone();
-        async move {
-            match target {
-                Some(host) => crate::remote::capture(&bs, &host, &list_args).await,
-                None => tokio::process::Command::new(exe)
-                    .args(&list_args)
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .await
-                    .map(RemoteOutput::from)
-                    .map_err(Into::into),
-            }
-        }
-    }))
+    // This host (`None`) first, then each babysit host.
+    let peers: Vec<Option<Host>> = std::iter::once(None)
+        .chain(hosts.into_iter().map(Some))
+        .collect();
+    let targets: Vec<Option<String>> = peers
+        .iter()
+        .map(|peer| {
+            peer.as_ref()
+                .map(|host| format!("{}{}", super::HOST_SCHEME, host.name))
+        })
+        .collect();
+    let outputs = futures_join(
+        targets
+            .clone()
+            .into_iter()
+            .zip(peers)
+            .map(|(target, peer)| {
+                let mut list_args = vec!["list".to_string()];
+                list_args.extend(args.clone());
+                if json {
+                    list_args.push("--json".into());
+                }
+                let exe = exe.clone();
+                let bs = bs.clone();
+                async move {
+                    match (target, peer) {
+                        (Some(target), Some(peer)) => {
+                            unless_offline(&peer, crate::remote::capture(&bs, &target, &list_args))
+                                .await
+                        }
+                        _ => tokio::process::Command::new(exe)
+                            .args(&list_args)
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                            .await
+                            .map(RemoteOutput::from)
+                            .map_err(Into::into),
+                    }
+                }
+            }),
+    )
     .await;
     let mut listing = merge_listings(&targets, outputs, json);
     if let Some(max) = cmd_max {
@@ -1093,6 +1125,32 @@ mod tests {
             |peer| peer.0 == name,
             |peer| peer.1.clone(),
         )
+    }
+
+    #[tokio::test]
+    async fn offline_hosts_are_not_contacted() {
+        let host = |online| Host {
+            name: "box".into(),
+            node: "babysit-box".into(),
+            ipv4: "100.64.0.1".into(),
+            online,
+        };
+        let offline = unless_offline(&host(Some(false)), async {
+            panic!("an offline host was contacted");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await;
+        assert_eq!(offline.unwrap_err().to_string(), "offline");
+        // Online, or not known yet: contacted.
+        for online in [Some(true), None] {
+            assert_eq!(
+                unless_offline(&host(online), async { Ok(7) })
+                    .await
+                    .unwrap(),
+                7
+            );
+        }
     }
 
     #[test]
