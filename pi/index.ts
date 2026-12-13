@@ -841,6 +841,17 @@ async function statusOf(id: string): Promise<BsSession | null> {
  * shared with other Pi sessions and manual use, so an untracked id would reach
  * a session this Pi session does not own.
  */
+/** The babysit_kill id that ends this pi session itself. */
+export const SELF_ID = "self";
+
+/**
+ * The babysit session this pi runs as (`pi --mode rpc` started under babysit,
+ * e.g. by babysit-app or as a subagent), read once at load: the commands this
+ * extension starts each get a session (and BABYSIT_SESSION_ID) of their own,
+ * so the agent cannot find it from a command's environment.
+ */
+const ownSessionId = process.env.BABYSIT_SESSION_ID?.trim() || undefined;
+
 export function untrackedSessionError(id: string): string | null {
 	if (trackedMetadata([id]).length > 0) return null;
 	const owner = trackedMetadata().find((entry) => babysitIdOf(entry.id, entry.meta) === id);
@@ -6131,13 +6142,30 @@ export default function (pi: ExtensionAPI) {
 	registerTool({
 		name: "babysit_kill",
 		label: "Babysit: kill",
-		description: "Terminate a babysit session (process or subagent).",
-		promptSnippet: "Terminate a babysit session",
+		description:
+			"Terminate a babysit session (process or subagent), or with id \"self\" end this pi session itself once the current reply is delivered.",
+		promptSnippet: "Terminate a babysit session, or end this one (self)",
+		promptGuidelines: [
+			ownSessionId
+				? `This pi runs as babysit session ${ownSessionId}. When the user asks to end, stop, quit or kill this session (or you), call babysit_kill with id "self": pi shuts down once your reply is delivered, which ends the session. Do not look for this session's id in a command's environment: babysit_run gives each command a session of its own.`
+				: 'When the user asks to end, stop, quit or kill this session (or you), call babysit_kill with id "self": pi shuts down once your reply is delivered.',
+		],
 		parameters: Type.Object({
 			description: descriptionSchema,
-			id: Type.String({ description: "Session id." }),
+			id: Type.String({ description: 'Session id, or "self" for this pi session itself.' }),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
+			if (params.id === SELF_ID || (ownSessionId !== undefined && params.id === ownSessionId)) {
+				// Graceful: pi defers the shutdown until this run settles (RPC mode)
+				// or the agent is idle (interactive), so the reply still reaches the
+				// user; then it exits, and so does the babysit session it runs in.
+				ctx.shutdown();
+				const which = ownSessionId ? `babysit session ${ownSessionId}` : "this pi session";
+				return {
+					content: [{ type: "text" as const, text: `Ending ${which} once this reply is delivered.` }],
+					details: { id: ownSessionId ?? SELF_ID, self: true },
+				};
+			}
 			await requireBabysit();
 			const untracked = untrackedSessionError(params.id);
 			if (untracked) {
