@@ -105,7 +105,10 @@ dials the peer, so it must run on the client too.
 
 `babysit hosts` lists the babysit nodes you can reach (same owner, untagged)
 and probes each one; `babysit list --all-hosts` runs `list` locally and on all
-of them (`--json` rows gain a `host` field). `babysit serve status` and
+of them (`--json` rows gain a `host` field). Nodes that Tailscale control
+reports offline are not contacted: `hosts` shows them `offline` (`--json`:
+`reachable: false`, `error: "offline"`) and `list --all-hosts` reports them
+as not listed, at once instead of after the connect timeout. `babysit serve status` and
 `babysit tailnet status` show the service and the node's state. Once the node
 listens, `babysit tailnet status --json` also has `host`: this machine as other
 machines address it (`ts://<name>`, as `babysit hosts` lists it). pi-babysit
