@@ -125,6 +125,139 @@ fn send_to_a_command_that_does_not_read_times_out() {
     assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }
 
+fn json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)))
+}
+
+/// `send --key` writes once: a repeat of the key reports the first send as a
+/// duplicate and writes nothing.
+#[test]
+fn send_with_a_repeated_key_writes_once() {
+    let root = temp_root("send-key");
+    let id = start(&root, &["--no-tty", "--", "cat"]);
+    let first = cli(
+        &root,
+        &["send", "-s", &id, "--key", "k1", "--json", "hello"],
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    let again = cli(
+        &root,
+        &["send", "-s", &id, "--key", "k1", "--json", "hello"],
+    );
+    assert!(again.status.success(), "{}", stderr(&again));
+    let plain = cli(&root, &["send", "-s", &id, "--key", "k1", "hello"]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    let other = cli(&root, &["send", "-s", &id, "--key", "k2", "world"]);
+    assert!(other.status.success(), "{}", stderr(&other));
+    wait_for_output(&root, &id, b"world\n");
+    let log = std::fs::read(session_dir(&root, &id).join("output.log")).unwrap();
+    let _ = cli(&root, &["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(String::from_utf8_lossy(&log), "hello\nworld\n");
+    let (first, again) = (json(&first), json(&again));
+    assert_eq!(first["duplicate"], false, "{first}");
+    assert_eq!(again["duplicate"], true, "{again}");
+    assert_eq!(first["sent"], 6);
+    assert_eq!(again["sent"], first["sent"]);
+    assert_eq!(again["offset"], first["offset"]);
+    assert!(plain.stdout.is_empty());
+    assert!(
+        stderr(&plain).contains("duplicate key `k1`"),
+        "{}",
+        stderr(&plain)
+    );
+    assert!(other.stdout.is_empty() && other.stderr.is_empty());
+}
+
+/// A keyed send that times out after its input was handed over is recorded
+/// as failed: a request with the key sent meanwhile waits for it and gets the
+/// same failure as a duplicate, without writing.
+#[test]
+fn a_keyed_send_in_flight_is_shared_with_its_duplicate() {
+    let root = temp_root("send-key-stalled");
+    let id = start(&root, &["--no-tty", "--", "sleep", "30"]);
+    let text = "x".repeat(100 * 1024);
+    let send = |delay: u64| {
+        let (root, id, text) = (root.clone(), id.clone(), text.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay));
+            cli(&root, &["send", "-s", &id, "--key", "k", "--json", &text])
+        })
+    };
+    let first = send(0);
+    let second = send(500);
+    let (first, second) = (first.join().unwrap(), second.join().unwrap());
+    let later = cli(&root, &["send", "-s", &id, "--key", "k", "y"]);
+    let _ = cli(&root, &["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(!first.status.success() && !second.status.success());
+    let (first_json, second_json) = (json(&first), json(&second));
+    assert_eq!(first_json["duplicate"], false, "{first_json}");
+    assert_eq!(second_json["duplicate"], true, "{second_json}");
+    assert_eq!(first_json["written"], "maybe", "{first_json}");
+    assert_eq!(second_json["written"], "maybe", "{second_json}");
+    assert!(
+        first_json["error"].as_str().unwrap().contains("timed out"),
+        "{first_json}"
+    );
+    assert_eq!(first_json["error"], second_json["error"]);
+    assert!(
+        stderr(&first).contains("may have been written"),
+        "{}",
+        stderr(&first)
+    );
+    assert!(!later.status.success());
+    assert!(
+        stderr(&later).contains("duplicate key `k`"),
+        "{}",
+        stderr(&later)
+    );
+}
+
+/// A keyed send that wrote nothing prints `{error, written: "none"}` and is
+/// not recorded, so the same key is tried again; so does a send to a session
+/// that does not exist.
+#[test]
+fn a_keyed_send_that_wrote_nothing_reports_it_as_json() {
+    let root = temp_root("send-key-closed");
+    let id = start(
+        &root,
+        &[
+            "--no-tty",
+            "--",
+            "sh",
+            "-c",
+            "exec 0<&-; echo ready; exec sleep 30",
+        ],
+    );
+    wait_for_output(&root, &id, b"ready");
+    let send = || cli(&root, &["send", "-s", &id, "--key", "k", "--json", "hello"]);
+    let (first, retry) = (send(), send());
+    let missing = cli(
+        &root,
+        &["send", "-s", "nosuch", "--key", "k", "--json", "x"],
+    );
+    let _ = cli(&root, &["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+    for output in [&first, &retry, &missing] {
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(output));
+        let value = json(output);
+        assert_eq!(value["written"], "none", "{value}");
+        assert!(value.get("duplicate").is_none(), "{value}");
+        assert!(value["error"].is_string(), "{value}");
+    }
+    assert!(
+        json(&retry)["error"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("broken pipe")
+    );
+}
+
 /// Screenshots of a `--no-tty` session show each line at column 0, live and
 /// after the session ended.
 #[test]

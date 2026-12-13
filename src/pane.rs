@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -479,10 +479,58 @@ const INPUT_QUEUE: usize = 16;
 struct InputRequest {
     bytes: Vec<u8>,
     /// Where the outcome goes, for writers that wait for it (`send`).
-    reply: Option<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
-    /// Set when the waiting writer gave up: the rest is discarded.
-    cancelled: Option<Arc<AtomicBool>>,
+    reply: Option<tokio::sync::oneshot::Sender<InputOutcome>>,
+    /// Progress of a waited-for write ([`INPUT_QUEUED`], [`INPUT_WRITING`],
+    /// [`INPUT_CANCELLED`]), shared with the waiting writer so it can tell
+    /// whether any byte may have been written when it gives up.
+    progress: Option<Arc<AtomicU8>>,
 }
+
+/// The request waits in the queue; nothing of it has been written.
+const INPUT_QUEUED: u8 = 0;
+/// The input thread took the request and may have written part of it.
+const INPUT_WRITING: u8 = 1;
+/// The waiting writer gave up: the input thread discards what is left.
+const INPUT_CANCELLED: u8 = 2;
+
+/// What the input thread reports for a waited-for write.
+struct InputOutcome {
+    result: std::io::Result<()>,
+    /// Bytes handed to the command before the write finished or failed.
+    written: usize,
+}
+
+/// Why [`Pane::send_input`] failed, and whether any of its bytes may have
+/// reached the command.
+#[derive(Debug)]
+pub struct InputError {
+    message: String,
+    may_have_written: bool,
+}
+
+impl InputError {
+    /// False only when none of the bytes was written (the input was closed
+    /// before the first byte, or the write never started), so the same input
+    /// can be sent again without duplicating any of it.
+    pub fn may_have_written(&self) -> bool {
+        self.may_have_written
+    }
+
+    fn closed(may_have_written: bool) -> Self {
+        Self {
+            message: "the command's input is closed".into(),
+            may_have_written,
+        }
+    }
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InputError {}
 
 pub struct Pane {
     /// Queue of writes to the command's stdin. A dedicated thread owns the
@@ -774,7 +822,7 @@ impl Pane {
             .send(InputRequest {
                 bytes,
                 reply: None,
-                cancelled: None,
+                progress: None,
             })
             .await;
     }
@@ -782,36 +830,54 @@ impl Pane {
     /// Write `bytes` to the command's stdin as one unit (no other input is
     /// interleaved) and wait up to `timeout` for the write to finish. Fails
     /// when the command closed its input, or when it does not read it within
-    /// `timeout`; the part not yet written is then discarded.
-    pub async fn send_input(&self, bytes: Vec<u8>, timeout: Duration) -> Result<()> {
+    /// `timeout`; the part not yet written is then discarded. The error tells
+    /// whether any byte may have been written ([`InputError::may_have_written`]).
+    pub async fn send_input(
+        &self,
+        bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> std::result::Result<(), InputError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (reply, outcome) = tokio::sync::oneshot::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU8::new(INPUT_QUEUED));
         let request = InputRequest {
             bytes,
             reply: Some(reply),
-            cancelled: Some(cancelled.clone()),
+            progress: Some(progress.clone()),
         };
-        let result = tokio::time::timeout(timeout, async {
-            self.input
-                .send(request)
-                .await
-                .map_err(|_| anyhow::anyhow!("the command's input is closed"))?;
-            outcome
-                .await
-                .map_err(|_| anyhow::anyhow!("the command's input is closed"))?
+        let timed_out = |may_have_written| InputError {
+            message: format!(
+                "timed out after {:.1}s writing to the command's input: it is not \
+                 reading its stdin, so the text was not (fully) delivered",
+                timeout.as_secs_f64()
+            ),
+            may_have_written,
+        };
+        // Waiting for room in the queue: the request is not queued yet.
+        match tokio::time::timeout_at(deadline, self.input.send(request)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(InputError::closed(false)),
+            Err(_) => return Err(timed_out(false)),
+        }
+        match tokio::time::timeout_at(deadline, outcome).await {
+            Ok(Ok(InputOutcome { result: Ok(()), .. })) => Ok(()),
+            Ok(Ok(InputOutcome {
+                result: Err(error),
+                written,
+            })) => Err(InputError {
                 // One line: the control protocol reports only the top error.
-                .map_err(|error| anyhow::anyhow!("writing to the command's input: {error}"))
-        })
-        .await;
-        match result {
-            Ok(result) => result,
+                message: format!("writing to the command's input: {error}"),
+                may_have_written: written > 0,
+            }),
+            // The input thread ended without reporting.
+            Ok(Err(_)) => Err(InputError::closed(
+                progress.load(Ordering::SeqCst) != INPUT_QUEUED,
+            )),
             Err(_) => {
-                cancelled.store(true, Ordering::SeqCst);
-                anyhow::bail!(
-                    "timed out after {:.1}s writing to the command's input: it is not \
-                     reading its stdin, so the text was not (fully) delivered",
-                    timeout.as_secs_f64()
-                )
+                // Cancel it; if the input thread had not taken it yet, it
+                // never writes any of it.
+                let previous = progress.swap(INPUT_CANCELLED, Ordering::SeqCst);
+                Err(timed_out(previous != INPUT_QUEUED))
             }
         }
     }
@@ -968,35 +1034,52 @@ fn spawn_input_writer(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<InputRequest>(INPUT_QUEUE);
     thread::spawn(move || {
         while let Some(request) = rx.blocking_recv() {
-            let result = write_input(&mut writer, &request);
+            let (result, written) = write_input(&mut writer, &request);
             if let Some(reply) = request.reply {
-                let _ = reply.send(result);
+                let _ = reply.send(InputOutcome { result, written });
             }
         }
     });
     tx
 }
 
-fn write_input(writer: &mut Box<dyn Write + Send>, request: &InputRequest) -> std::io::Result<()> {
-    let cancelled = || {
-        request
-            .cancelled
+/// Write one request; returns the outcome and how many bytes were written.
+fn write_input(
+    writer: &mut Box<dyn Write + Send>,
+    request: &InputRequest,
+) -> (std::io::Result<()>, usize) {
+    let cancelled = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    if let Some(progress) = &request.progress
+        && progress
+            .compare_exchange(
+                INPUT_QUEUED,
+                INPUT_WRITING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+    {
+        // The waiting writer gave up before the write started.
+        return (Err(cancelled()), 0);
+    }
+    let data = request.bytes.as_slice();
+    let mut written = 0;
+    while written < data.len() {
+        if request
+            .progress
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-    };
-    let mut data = request.bytes.as_slice();
-    while !data.is_empty() {
-        if cancelled() {
-            return Err(std::io::ErrorKind::TimedOut.into());
+            .is_some_and(|progress| progress.load(Ordering::SeqCst) == INPUT_CANCELLED)
+        {
+            return (Err(cancelled()), written);
         }
-        match writer.write(data) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
+        match writer.write(&data[written..]) {
+            Ok(0) => return (Err(std::io::ErrorKind::WriteZero.into()), written),
+            Ok(n) => written += n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Err(error) => return (Err(error), written),
         }
     }
-    writer.flush()
+    (writer.flush(), written)
 }
 
 /// Pump one output stream to the hub + log on its own blocking thread. When
@@ -1390,15 +1473,70 @@ mod tests {
                 // while there is room.
                 pane.queue_input(b"k".to_vec()).await;
                 kill_pane(&pane);
-                (error.to_string(), started.elapsed())
+                (error, started.elapsed())
             });
             let _ = done_tx.send(result);
         });
         let (error, elapsed) = done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("a blocked input write stalled the runtime");
-        assert!(error.contains("timed out"), "{error}");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        // A pipe buffer's worth was written before the write blocked.
+        assert!(error.may_have_written());
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// A send that times out while it still waits behind another write wrote
+    /// nothing, and is never written afterwards.
+    #[tokio::test]
+    async fn a_send_that_never_started_reports_that_nothing_was_written() {
+        let hub = OutputHub::new();
+        let mut output = hub.subscribe();
+        // Reads one line after a while, then echoes whatever arrives.
+        let pane = Pane::spawn(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "sleep 1; head -c 70000 >/dev/null; echo drained; exec cat".into(),
+            ],
+            24,
+            80,
+            &[],
+            None,
+            hub,
+            false,
+        )
+        .unwrap();
+        let (blocked, queued) = tokio::join!(
+            pane.send_input(vec![b'x'; 70000], Duration::from_secs(5)),
+            async {
+                // Let the first write start and block on the full pipe.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                pane.send_input(b"late\n".to_vec(), Duration::from_millis(200))
+                    .await
+            }
+        );
+        blocked.unwrap();
+        let error = queued.unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(!error.may_have_written());
+        let mut seen = Vec::new();
+        for until in [&b"drained\n"[..], b"next\n"] {
+            if until == b"next\n" {
+                // Only once `head` is gone, so it cannot take this input.
+                pane.send_input(b"next\n".to_vec(), Duration::from_secs(2))
+                    .await
+                    .unwrap();
+            }
+            while !seen.ends_with(until) {
+                let item = tokio::time::timeout(Duration::from_secs(5), output.recv())
+                    .await
+                    .unwrap();
+                seen.extend_from_slice(&chunk(item).data);
+            }
+        }
+        kill_pane(&pane);
+        assert_eq!(seen, b"drained\nnext\n", "the cancelled send was written");
     }
 
     /// A command that closed its stdin makes `send_input` fail (EPIPE) instead
@@ -1425,6 +1563,7 @@ mod tests {
             format!("{error:#}").to_lowercase().contains("broken pipe"),
             "{error:#}"
         );
+        assert!(!error.may_have_written(), "no byte was taken");
     }
 
     /// `send_input` writes its bytes as one unit and they arrive in order.

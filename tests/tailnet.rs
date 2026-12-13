@@ -246,6 +246,48 @@ async fn ts_run_forwards_the_title_and_title_command_is_relayed() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `send --key` works over ts:// like locally: a repeat of the key is
+/// reported as a duplicate and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_send_with_a_repeated_key_writes_once() {
+    let home = short_home("tskey");
+    fake_serve(&home);
+    let run = cli(
+        &home,
+        &[
+            "--host", "ts://box", "run", "--id", "tskeyed", "--detach", "--no-tty", "--", "cat",
+        ],
+    )
+    .await;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let send = |home: PathBuf| async move {
+        let args = [
+            "--host", "ts://box", "send", "-s", "tskeyed", "--key", "k", "--json", "hi",
+        ];
+        let out = cli(&home, &args).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let first = send(home.clone()).await;
+    let again = send(home.clone()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let log = std::fs::read(home.join(".babysit/sessions/tskeyed/output.log")).unwrap();
+    let _ = cli(&home, &["--host", "ts://box", "kill", "-s", "tskeyed"]).await;
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(first["duplicate"], false, "{first}");
+    assert_eq!(again["duplicate"], true, "{again}");
+    assert_eq!(again["offset"], first["offset"]);
+    assert_eq!(String::from_utf8_lossy(&log), "hi\n");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn foreground_ts_run_attaches_and_returns_the_exit_code() {
     let home = short_home("tsfg");

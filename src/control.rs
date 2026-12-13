@@ -15,8 +15,9 @@
 use crate::attach::{
     self, C_INPUT, C_RESIZE, S_DETACHED, S_ERROR, S_EXIT, S_OUTPUT, S_OUTPUT_OFFSET, S_READY,
 };
-use crate::pane::{ExitInfo, OutputChunk, OutputHub, OutputReceiver, Pane, Received};
+use crate::pane::{ExitInfo, InputError, OutputChunk, OutputHub, OutputReceiver, Pane, Received};
 use crate::paths::Babysit;
+use crate::send_keys::{self, Claim, Outcome, SendKeys};
 use crate::session;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,16 @@ pub enum Request {
         text: String,
         #[serde(default = "default_true")]
         newline: bool,
+    },
+    /// `Send` with an idempotency key: a repeat of the key writes nothing and
+    /// gets the first request's outcome. A separate op rather than a field of
+    /// `Send`, because a worker that predates keys ignores unknown fields and
+    /// would write without deduplicating; it rejects an unknown op before
+    /// writing anything.
+    SendKeyed {
+        text: String,
+        newline: bool,
+        key: String,
     },
     /// Resize the PTY (and the virtual terminal) to the given dimensions.
     Resize { cols: u16, rows: u16 },
@@ -151,6 +162,8 @@ pub struct Handle {
     /// client (e.g. a JSONL→human formatter). `None` streams raw bytes. The
     /// recorded log and vt100 screenshot always stay raw regardless.
     pub view_cmd: Option<String>,
+    /// Outcomes of `send --key` requests (survive restarts).
+    send_keys: Arc<SendKeys>,
 }
 
 impl Handle {
@@ -176,6 +189,7 @@ impl Handle {
             detach_tx,
             attached,
             view_cmd,
+            send_keys: Arc::default(),
         }
     }
 
@@ -386,9 +400,13 @@ async fn handle_conn(stream: UnixStream, handle: Handle) -> Result<()> {
     let _in_flight = AttachedGuard(handle.attached.clone());
     let is_kill = matches!(req, Request::Kill);
     let (response_flushed_tx, response_flushed_rx) = oneshot::channel();
-    let resp = match dispatch(req, &handle, is_kill.then_some(response_flushed_rx)).await {
-        Ok(data) => Response::ok(data),
-        Err(e) => Response::err(format!("{e}")),
+    let resp = match req {
+        // Its failures carry data (whether the key recorded them).
+        Request::SendKeyed { text, newline, key } => send_keyed(&handle, text, newline, &key).await,
+        req => match dispatch(req, &handle, is_kill.then_some(response_flushed_rx)).await {
+            Ok(data) => Response::ok(data),
+            Err(e) => Response::err(format!("{e}")),
+        },
     };
 
     let write_result = async {
@@ -440,25 +458,10 @@ async fn dispatch(
             Ok(pane.screenshot(format, trim))
         }
         Request::Send { text, newline } => {
-            // Capture the log size BEFORE injecting input: this is the
-            // race-free offset to hand to `expect --since` so it scans only
-            // the output the command produces in response.
-            let path = handle.bs.output_log_path(&handle.session_id);
-            let offset = tokio::fs::metadata(&path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let pane = handle.cmd_pane.lock().await.clone();
-            // One write, so no other input lands between the text and its
-            // newline; report it only once the command has taken it.
-            let mut bytes = text.into_bytes();
-            if newline {
-                bytes.push(b'\n');
-            }
-            let sent = bytes.len();
-            pane.send_input(bytes, SEND_TIMEOUT).await?;
+            let (sent, offset) = send_text(handle, text, newline).await?;
             Ok(serde_json::json!({ "sent": sent, "offset": offset }))
         }
+        Request::SendKeyed { .. } => unreachable!("keyed sends are handled before dispatch"),
         Request::Resize { cols, rows } => {
             resize_pane(handle, cols, rows).await;
             Ok(serde_json::json!({ "cols": cols, "rows": rows }))
@@ -515,6 +518,81 @@ async fn dispatch(
             Ok(serde_json::json!({"detached": true}))
         }
         Request::Attach { .. } => unreachable!("attach handled before dispatch"),
+    }
+}
+
+/// Write `text` (and its newline) to the command's stdin; returns the bytes
+/// sent and the raw-log offset just before them.
+async fn send_text(
+    handle: &Handle,
+    text: String,
+    newline: bool,
+) -> std::result::Result<(usize, u64), InputError> {
+    // Capture the log size BEFORE injecting input: this is the race-free
+    // offset to hand to `expect --since` so it scans only the output the
+    // command produces in response.
+    let path = handle.bs.output_log_path(&handle.session_id);
+    let offset = tokio::fs::metadata(&path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let pane = handle.cmd_pane.lock().await.clone();
+    // One write, so no other input lands between the text and its newline;
+    // report it only once the command has taken it.
+    let mut bytes = text.into_bytes();
+    if newline {
+        bytes.push(b'\n');
+    }
+    let sent = bytes.len();
+    pane.send_input(bytes, SEND_TIMEOUT).await?;
+    Ok((sent, offset))
+}
+
+/// `send --key`: send at most once per key. The outcome is recorded once any
+/// byte may have been written, and a repeat of the key gets it back marked as
+/// a duplicate instead of writing again. A failure that wrote nothing is not
+/// recorded, so the key can be retried. Waits while another request with the
+/// same key is sending.
+async fn send_keyed(handle: &Handle, text: String, newline: bool, key: &str) -> Response {
+    if let Err(error) = send_keys::validate(key) {
+        return Response::err(error);
+    }
+    loop {
+        let claim = match handle.send_keys.claim(key) {
+            Claim::Owner(claim) => claim,
+            Claim::Recorded(outcome) => return keyed_response(outcome, true),
+            Claim::InFlight(mut done) => {
+                // Fails once the claimant recorded or released the key.
+                let _ = done.changed().await;
+                continue;
+            }
+        };
+        let outcome = match send_text(handle, text, newline).await {
+            Ok((sent, offset)) => Outcome::Sent { sent, offset },
+            Err(error) if error.may_have_written() => Outcome::Failed(error.to_string()),
+            // Nothing was written: release the key (by dropping the claim).
+            Err(error) => return Response::err(error.to_string()),
+        };
+        claim.record(outcome.clone());
+        return keyed_response(outcome, false);
+    }
+}
+
+/// The answer to a keyed send whose outcome the key recorded. A failure
+/// carries `{"duplicate": …}` as its data, which tells the client that the
+/// key recorded it (the input may have been partly written).
+fn keyed_response(outcome: Outcome, duplicate: bool) -> Response {
+    match outcome {
+        Outcome::Sent { sent, offset } => Response::ok(serde_json::json!({
+            "sent": sent,
+            "offset": offset,
+            "duplicate": duplicate,
+        })),
+        Outcome::Failed(error) => Response {
+            ok: false,
+            error: Some(error),
+            data: serde_json::json!({ "duplicate": duplicate }),
+        },
     }
 }
 
@@ -1234,8 +1312,8 @@ pub fn cleanup(bs: &Babysit, session_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Handle, cleanup, ensure_private_dir, handle_attach, handle_conn, last_n_lines,
-        secure_socket,
+        Handle, Request, cleanup, dispatch, ensure_private_dir, handle_attach, handle_conn,
+        last_n_lines, secure_socket, send_keyed,
     };
     use crate::pane::{CLIENT_QUEUE_CAP, ExitInfo, OutputHub, Pane};
     use crate::{attach, paths::Babysit};
@@ -1306,6 +1384,11 @@ mod tests {
 
     impl TestSession {
         fn new(label: &str, view_cmd: Option<&str>) -> Self {
+            Self::with_command(label, view_cmd, &["cat"])
+        }
+
+        fn with_command(label: &str, view_cmd: Option<&str>, cmd: &[&str]) -> Self {
+            let cmd: Vec<String> = cmd.iter().map(|arg| (*arg).to_owned()).collect();
             let root = std::env::temp_dir().join(format!(
                 "babysit-{label}-{}-{}",
                 std::process::id(),
@@ -1315,9 +1398,8 @@ mod tests {
             std::fs::create_dir_all(bs.session_dir("s")).unwrap();
             let hub = OutputHub::new();
             hub.configure_log(&bs.output_log_path("s")).unwrap();
-            let pane = Arc::new(
-                Pane::spawn(&["cat".into()], 24, 80, &[], None, OutputHub::new(), false).unwrap(),
-            );
+            let pane =
+                Arc::new(Pane::spawn(&cmd, 24, 80, &[], None, OutputHub::new(), false).unwrap());
             let (action_tx, _) = mpsc::unbounded_channel();
             let (exit_tx, exit_rx) = watch::channel(None);
             let detach_tx = Arc::new(watch::channel(0).0);
@@ -1375,8 +1457,120 @@ mod tests {
 
     impl Drop for TestSession {
         fn drop(&mut self) {
+            if let Ok(pane) = self.handle.cmd_pane.try_lock() {
+                let _ = pane.force_kill();
+            }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// A repeated key writes nothing and gets the first outcome back, marked
+    /// as a duplicate; invalid keys are refused.
+    #[tokio::test]
+    async fn a_repeated_send_key_returns_the_first_outcome() {
+        let session = TestSession::new("send-key", None);
+        let first = send_keyed(&session.handle, "hi".into(), true, "k").await;
+        assert!(first.ok, "{:?}", first.error);
+        assert_eq!(first.data["sent"], 3);
+        assert_eq!(first.data["duplicate"], false);
+        let offset = first.data["offset"].clone();
+        let again = send_keyed(&session.handle, "other text".into(), false, "k").await;
+        assert!(again.ok, "{:?}", again.error);
+        assert_eq!(again.data["sent"], 3);
+        assert_eq!(again.data["offset"], offset);
+        assert_eq!(again.data["duplicate"], true);
+        // A different key sends.
+        let other = send_keyed(&session.handle, "x".into(), false, "k2").await;
+        assert_eq!(other.data["duplicate"], false);
+        for key in [String::new(), "k".repeat(257)] {
+            let refused = send_keyed(&session.handle, "x".into(), true, &key).await;
+            assert!(!refused.ok);
+            assert!(refused.data.is_null(), "{:?}", refused.data);
+        }
+    }
+
+    /// A send that wrote nothing (the command closed its stdin) is not
+    /// recorded: a retry with the key sends again.
+    #[tokio::test]
+    async fn a_send_key_that_wrote_nothing_can_be_retried() {
+        let session = TestSession::with_command(
+            "send-key-closed",
+            None,
+            &["sh", "-c", "exec 0<&-; exec sleep 30"],
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut attempt = 0;
+        let key = loop {
+            // The shell may not have closed stdin yet; each success records
+            // its key, so every attempt uses a new one.
+            let key = format!("k{attempt}");
+            if !send_keyed(&session.handle, "hi".into(), true, &key)
+                .await
+                .ok
+            {
+                break key;
+            }
+            assert!(std::time::Instant::now() < deadline, "input never failed");
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let retry = send_keyed(&session.handle, "hi".into(), true, &key).await;
+        assert!(!retry.ok);
+        assert!(
+            retry
+                .error
+                .as_deref()
+                .unwrap()
+                .to_lowercase()
+                .contains("broken pipe"),
+            "{:?}",
+            retry.error
+        );
+        assert!(retry.data.is_null(), "recorded: {:?}", retry.data);
+    }
+
+    /// A send that timed out after its input was handed over is recorded as
+    /// failed; a request with the key that arrives meanwhile waits for it and
+    /// gets the same failure, as does a later one.
+    #[tokio::test]
+    async fn a_send_key_in_flight_and_a_recorded_failure_are_shared() {
+        let session = TestSession::with_command("send-key-stalled", None, &["sleep", "30"]);
+        // More than a pipe buffer holds.
+        let text = "x".repeat(100 * 1024);
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::join!(
+            send_keyed(&session.handle, text.clone(), true, "k"),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                send_keyed(&session.handle, text.clone(), true, "k").await
+            }
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert!(!first.ok && !second.ok);
+        assert!(first.error.as_deref().unwrap().contains("timed out"));
+        assert_eq!(first.error, second.error);
+        assert_eq!(first.data["duplicate"], false);
+        assert_eq!(second.data["duplicate"], true);
+        let later = send_keyed(&session.handle, "y".into(), true, "k").await;
+        assert_eq!(later.error, first.error);
+        assert_eq!(later.data["duplicate"], true);
+    }
+
+    /// A send without a key is answered as before: no `duplicate` field.
+    #[tokio::test]
+    async fn a_send_without_a_key_is_unchanged() {
+        let session = TestSession::new("send-plain", None);
+        let data = dispatch(
+            Request::Send {
+                text: "hi".into(),
+                newline: true,
+            },
+            &session.handle,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(data, serde_json::json!({ "sent": 3, "offset": 0 }));
     }
 
     /// A failing log write flags the session with a note, and the note is

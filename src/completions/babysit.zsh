@@ -233,6 +233,7 @@ _babysit() {
                         '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '(-n --no-newline)'{-n,--no-newline}'[Do not append a trailing newline]' \
                         '--json[Emit JSON {sent, offset}]' \
+                        '--key=[Idempotency key: a repeat writes nothing]:key: ' \
                         ':text: '
                     ;;
                 key)
