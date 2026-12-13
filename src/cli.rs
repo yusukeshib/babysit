@@ -297,6 +297,10 @@ pub enum Command {
     /// `--skip-partial` is for readers that start inside a line and drop its
     /// rest: that rest is replaced by one such marker, N = its bytes from
     /// `--since` through its LF.
+    ///
+    /// `--last-kept BYTES` reads only the end of a `--since`/`--until` range:
+    /// enough whole lines that are not skipped to hold BYTES, with everything
+    /// before them as one marker.
     #[command(alias = "logs")]
     Log {
         #[command(flatten)]
@@ -338,7 +342,10 @@ pub enum Command {
         /// without escapes count; numbers, true, false and null are skipped
         /// over; the scan stops at the first object or array value and reads
         /// at most the line's first 1 KiB. Repeat for alternatives (a line
-        /// matching any one flag is skipped). A first line whose start lies
+        /// matching any one flag is skipped). A dotted K such as message.role
+        /// names a member of a nested object: an object value is descended
+        /// into (within the same 1 KiB), and the scan continues with the
+        /// members after it once it ends. A first line whose start lies
         /// before --since is not judged (see --skip-partial). While the session runs, an
         /// unfinished last line that could still be replaced is held back (the
         /// JSON offset stops before it); once it has finished, such a line is
@@ -365,6 +372,23 @@ pub enum Command {
             conflicts_with_all = ["grep", "tail", "timestamps"]
         )]
         skip_partial: bool,
+        /// Output only the end of the --since/--until range: scanning the log
+        /// backwards from --until, start at the latest line start S at or
+        /// after --since from which the lines that are not skipped (by
+        /// --skip-json) hold at least BYTES bytes, or at the first line start
+        /// at or after --since if they never do. When S is after --since, the
+        /// bytes [--since, S) are output as one marker line `ESC _
+        /// babysit-skip:N ESC \` + LF first, so offsets stay exact; the rest
+        /// is the --until read from S, with --skip-partial behaviour. Skipped
+        /// lines are judged by their heads and never output. Requires --raw,
+        /// --since and --until.
+        #[arg(
+            long = "last-kept",
+            value_name = "BYTES",
+            requires_all = ["raw", "since", "until"],
+            conflicts_with_all = ["follow", "grep", "tail", "timestamps"]
+        )]
+        last_kept: Option<u64>,
         /// Stream new output live until the session exits (like tail -f).
         #[arg(short = 'f', long, conflicts_with = "json")]
         follow: bool,

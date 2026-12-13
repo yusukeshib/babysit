@@ -210,7 +210,14 @@ whitespace) with `{` and its leading top-level members contain every `K` of one
 flag with exactly the string value `V`. Only the first 1 KiB of a line is read;
 members whose key and value are strings without escapes count, numbers,
 `true`, `false` and `null` are skipped over, and the scan stops at the first
-object or array value or anything unparsable. Other lines are output byte for
+array value or anything unparsable. An object value is descended into: its
+leading members count under the dotted path `parent.key` (recursively, within
+the same 1 KiB, stopping at an array or anything unparsable at any level), and
+once it ends the scan continues with the parent's members after it. So
+`--skip-json type=message_start,message.role=toolResult` matches
+`{"type":"message_start","message":{"role":"toolResult","content":[...]}}`.
+Below a key with an escape nothing counts. A `K` that is not seen within the
+head does not match. Other lines are output byte for
 byte. A line is only judged when its start is known: it starts at offset 0, or
 the byte before it is an LF, so the first line of a `--since` read that starts
 inside a line passes unchanged (see `--skip-partial` below). While the session runs, an unfinished last
@@ -234,6 +241,24 @@ marker is written once the LF arrives); once the session has finished, the
 line is output unchanged. With `--until`, a partial line that holds byte
 `BYTES-1` (or runs into `--since` from before it) is the last line: the output
 is that one marker.
+
+`--last-kept BYTES` (requires `--raw`, `--since` and `--until`; combines with
+`--skip-json` and `--json`; not with `--follow`, `--grep`, `--tail` or
+`--timestamps`) reads only the end of the range, for a reader that wants the
+last `BYTES` of lines that are not skipped before an offset when the end of the
+log is dominated by huge skipped lines, so that no fixed byte window fits.
+Scanning the log backwards from `--until`, judging each line by its head as
+`--skip-json` does, it finds the latest line start `S` at or after `--since`
+from which the lines that the `--until` read keeps (not replaced, not held
+back; the line that holds byte `--until - 1` counts whole) hold at least
+`BYTES` bytes, or the first line start at or after `--since` if they never do.
+When `S` is after `--since`, the output starts with one marker for exactly
+`[--since, S)` (which also covers a partial first line), followed by the
+`--until` read from `S`; otherwise it is the `--until` read from `--since`
+with `--skip-partial` behaviour. Offsets stay exact for a reader that starts
+at `--since`, the `--json` offset and the hold-back of an unfinished last line
+are those of `--until`, and the bytes before `S` are read from disk only to
+find line starts and heads, never output.
 
 ## kill
 
