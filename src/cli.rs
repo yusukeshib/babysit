@@ -696,8 +696,9 @@ pub enum Command {
     /// (foreground; `serve install` runs it as a user service)
     Serve {
         /// Tailnet node name suffix (default: the short hostname); the node is
-        /// named `babysit-<name>`
-        #[arg(long, value_name = "NAME")]
+        /// named `babysit-<name>`. With `install`, the service runs with it
+        /// (a later `install` without it keeps the installed name)
+        #[arg(long, value_name = "NAME", global = true)]
         hostname: Option<String>,
         #[command(subcommand)]
         action: Option<ServeAction>,

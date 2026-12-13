@@ -56,8 +56,10 @@ $ babysit serve install     # systemd user unit (Linux) / LaunchAgent (macOS)
 $ babysit tailnet login     # open the printed URL once
 ```
 
-The node is named `babysit-<short hostname>` (override with
-`babysit serve --hostname NAME`); its keys live in `~/.babysit/tailnet/`. Then
+The node is named `babysit-<short hostname>`; `babysit serve install --hostname
+NAME` names it `babysit-NAME` instead (`ts://NAME`), and a later `serve install`
+without `--hostname` keeps that name. Its keys live in `~/.babysit/tailnet/`, so
+a rename keeps the same node. Then
 from any other babysit host on the tailnet:
 
 ```sh

@@ -34,7 +34,25 @@ fn current_path() -> String {
     std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
 }
 
-pub fn systemd_unit(exe: &Path, path: &str) -> String {
+/// The `babysit serve` arguments of the service: `serve`, plus
+/// `--hostname NAME` when the node name is set explicitly.
+fn serve_args(hostname: Option<&str>) -> Vec<String> {
+    let mut args = vec!["serve".to_string()];
+    if let Some(name) = hostname {
+        args.extend(["--hostname".to_string(), name.to_string()]);
+    }
+    args
+}
+
+fn systemd_quote(arg: &str) -> String {
+    format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+pub fn systemd_unit(exe: &Path, path: &str, hostname: Option<&str>) -> String {
+    let args: Vec<String> = serve_args(hostname)
+        .iter()
+        .map(|arg| systemd_quote(arg))
+        .collect();
     format!(
         "[Unit]\n\
          Description=babysit tailnet gateway\n\
@@ -42,7 +60,7 @@ pub fn systemd_unit(exe: &Path, path: &str) -> String {
          Wants=network-online.target\n\
          \n\
          [Service]\n\
-         ExecStart=\"{exe}\" serve\n\
+         ExecStart=\"{exe}\" {args}\n\
          Environment=\"PATH={path}\"\n\
          Restart=always\n\
          RestartSec=3\n\
@@ -53,6 +71,7 @@ pub fn systemd_unit(exe: &Path, path: &str) -> String {
          [Install]\n\
          WantedBy=default.target\n",
         exe = exe.display(),
+        args = args.join(" "),
     )
 }
 
@@ -64,7 +83,11 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-pub fn launchd_plist(exe: &Path, path: &str, log: &Path) -> String {
+pub fn launchd_plist(exe: &Path, path: &str, log: &Path, hostname: Option<&str>) -> String {
+    let args: String = serve_args(hostname)
+        .iter()
+        .map(|arg| format!("<string>{}</string>", xml_escape(arg)))
+        .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -72,7 +95,7 @@ pub fn launchd_plist(exe: &Path, path: &str, log: &Path) -> String {
 <dict>
   <key>Label</key><string>{LAUNCHD_LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>{exe}</string><string>serve</string></array>
+  <array><string>{exe}</string>{args}</array>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>{path}</string></dict>
   <key>RunAtLoad</key><true/>
@@ -120,15 +143,72 @@ pub fn outdated_unit_warning() -> Option<String> {
     })
 }
 
-pub fn install(bs: &Babysit) -> Result<()> {
+/// The `--hostname` an installed service file passes to `babysit serve`.
+fn installed_hostname(text: &str) -> Option<String> {
+    if let Some(rest) = text.split("<string>--hostname</string><string>").nth(1) {
+        let name = rest.split("</string>").next()?;
+        return Some(
+            name.replace("&quot;", "\"")
+                .replace("&gt;", ">")
+                .replace("&lt;", "<")
+                .replace("&amp;", "&"),
+        );
+    }
+    let exec = text
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart="))?;
+    let rest = exec.split("\"--hostname\" \"").nth(1)?;
+    let mut name = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => name.push(chars.next()?),
+            '"' => return Some(name),
+            c => name.push(c),
+        }
+    }
+    None
+}
+
+/// The node name suffix the service runs with: `hostname` if given, else the
+/// one the installed service already uses (so a reinstall keeps the name).
+fn resolve_hostname(hostname: Option<String>, installed: &Path) -> Result<Option<String>> {
+    let name = match hostname {
+        Some(name) => Some(name),
+        None => std::fs::read_to_string(installed)
+            .ok()
+            .and_then(|text| installed_hostname(&text)),
+    };
+    if let Some(name) = &name
+        && super::sanitize_label(name).is_empty()
+    {
+        bail!("--hostname {name:?} gives an empty node name");
+    }
+    Ok(name)
+}
+
+pub fn install(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     let exe = super::stable_exe();
     let path = current_path();
+    let installed = if cfg!(target_os = "macos") {
+        launchd_path()?
+    } else {
+        systemd_path()?
+    };
+    let hostname = resolve_hostname(hostname, &installed)?;
+    let node = match &hostname {
+        Some(name) => super::node_name(name),
+        None => super::default_node_name()?,
+    };
     if cfg!(target_os = "macos") {
-        let plist = launchd_path()?;
+        let plist = installed;
         std::fs::create_dir_all(plist.parent().unwrap())?;
         std::fs::create_dir_all(bs.root())?;
         let log = bs.root().join("serve.log");
-        std::fs::write(&plist, launchd_plist(&exe, &path, &log))?;
+        std::fs::write(
+            &plist,
+            launchd_plist(&exe, &path, &log, hostname.as_deref()),
+        )?;
         let _ = Command::new("launchctl")
             .args(["bootout", &format!("{}/{LAUNCHD_LABEL}", launchd_domain())])
             .stderr(std::process::Stdio::null())
@@ -136,9 +216,9 @@ pub fn install(bs: &Babysit) -> Result<()> {
         launchctl_bootstrap(&plist)?;
         println!("installed {} (logs: {})", plist.display(), log.display());
     } else {
-        let unit = systemd_path()?;
+        let unit = installed;
         std::fs::create_dir_all(unit.parent().unwrap())?;
-        std::fs::write(&unit, systemd_unit(&exe, &path))?;
+        std::fs::write(&unit, systemd_unit(&exe, &path, hostname.as_deref()))?;
         run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
         run(Command::new("systemctl").args(["--user", "enable", SYSTEMD_UNIT]))?;
         run(Command::new("systemctl").args(["--user", "restart", SYSTEMD_UNIT]))?;
@@ -156,6 +236,7 @@ pub fn install(bs: &Babysit) -> Result<()> {
             unit.display()
         );
     }
+    println!("node: {node}");
     println!("next: `babysit tailnet login` if this node is not on the tailnet yet");
     Ok(())
 }
@@ -285,8 +366,9 @@ mod tests {
 
     #[test]
     fn service_files_pin_exe_and_path() {
-        let unit = systemd_unit(Path::new("/home/u/.cargo/bin/babysit"), "/a:/b");
-        assert!(unit.contains("ExecStart=\"/home/u/.cargo/bin/babysit\" serve"));
+        let unit = systemd_unit(Path::new("/home/u/.cargo/bin/babysit"), "/a:/b", None);
+        assert!(unit.contains("ExecStart=\"/home/u/.cargo/bin/babysit\" \"serve\"\n"));
+        assert_eq!(installed_hostname(&unit), None);
         assert!(unit.contains("Environment=\"PATH=/a:/b\""));
         assert!(unit.contains("Restart=always"));
         assert!(unit.lines().any(|l| l == "KillMode=process"));
@@ -294,9 +376,54 @@ mod tests {
             Path::new("/opt/homebrew/bin/babysit"),
             "/x&y",
             Path::new("/Users/u/.babysit/serve.log"),
+            None,
         );
-        assert!(plist.contains("<string>/opt/homebrew/bin/babysit</string><string>serve</string>"));
+        assert!(
+            plist.contains(
+                "<string>/opt/homebrew/bin/babysit</string><string>serve</string></array>"
+            )
+        );
+        assert_eq!(installed_hostname(&plist), None);
         assert!(plist.contains("/x&amp;y"));
         assert!(plist.contains("<key>KeepAlive</key><true/>"));
+    }
+
+    /// `install --hostname` runs serve with it, and a later install without
+    /// `--hostname` reads it back from the service file.
+    #[test]
+    fn service_files_round_trip_the_hostname() {
+        for name in ["jerboa-conformance-mac", "a\"b&c<d>\\e"] {
+            let unit = systemd_unit(Path::new("/b"), "/p", Some(name));
+            assert_eq!(installed_hostname(&unit).as_deref(), Some(name), "{unit}");
+            let plist = launchd_plist(Path::new("/b"), "/p", Path::new("/l"), Some(name));
+            assert_eq!(installed_hostname(&plist).as_deref(), Some(name), "{plist}");
+        }
+        let plist = launchd_plist(Path::new("/b"), "/p", Path::new("/l"), Some("mac"));
+        assert!(plist.contains(
+            "<string>serve</string><string>--hostname</string><string>mac</string></array>"
+        ));
+        let unit = systemd_unit(Path::new("/b"), "/p", Some("box"));
+        assert!(unit.contains("ExecStart=\"/b\" \"serve\" \"--hostname\" \"box\"\n"));
+    }
+
+    #[test]
+    fn resolve_hostname_prefers_the_flag_then_the_installed_unit() {
+        let dir = std::env::temp_dir().join(format!("babysit-svc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("unit");
+        assert_eq!(resolve_hostname(None, &file).unwrap(), None);
+        std::fs::write(&file, systemd_unit(Path::new("/b"), "/p", Some("old"))).unwrap();
+        assert_eq!(
+            resolve_hostname(None, &file).unwrap().as_deref(),
+            Some("old")
+        );
+        assert_eq!(
+            resolve_hostname(Some("new".into()), &file)
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert!(resolve_hostname(Some("...".into()), &file).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
