@@ -55,7 +55,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map(); const hooks = new Map(); const messages = [];
-extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
+extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
 let status;
 const ctx={hasUI:true,mode:'tui',ui:{notify(){},setStatus(_key,text){status=text;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
 const call=async(name,args)=>{try {return await tools.get('babysit_'+name).execute('call',{description:'Verify remote '+name,...args},undefined,undefined,ctx);} catch(e){return {isError:true,content:[{text:e.message}],details:{}};}};

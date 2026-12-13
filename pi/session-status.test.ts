@@ -54,10 +54,9 @@ let hyperlinks=false;
 const capabilities=tui.getCapabilities();
 mock.module(tuiPath,()=>({...tui,getCapabilities:()=>({...capabilities,hyperlinks})}));
 const {default:extension}=await import(${JSON.stringify(path.join(import.meta.dir, "index.ts"))});
-const commands=new Map(), hooks=new Map(), messages=[], statuses=[];
-let selected;
-extension({registerTool(){},on:(n,h)=>hooks.set(n,h),registerMessageRenderer(){},registerCommand:(n,c)=>commands.set(n,c),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=> 'low',sendMessage:m=>messages.push(m)});
-const ctx={hasUI:true,mode:'tui',cwd:${JSON.stringify(import.meta.dir)},isIdle:()=>true,ui:{setStatus:(...args)=>statuses.push(args),setWidget:()=>assert.fail('the session list is a status, not a widget'),notify(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s},select:async(_title,labels)=>labels.find(label=>label.includes(selected))},sessionManager:{getSessionId:()=> 'status-test',getSessionFile:()=>undefined}};
+const hooks=new Map(), messages=[], statuses=[];
+extension({registerTool(){},on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=> 'low',sendMessage:m=>messages.push(m)});
+const ctx={hasUI:true,mode:'tui',cwd:${JSON.stringify(import.meta.dir)},isIdle:()=>true,ui:{setStatus:(...args)=>statuses.push(args),setWidget:()=>assert.fail('the session list is a status, not a widget'),notify(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},sessionManager:{getSessionId:()=> 'status-test',getSessionFile:()=>undefined}};
 const read=()=>JSON.parse(fs.readFileSync(process.env.FAKE_LOG_STATE,'utf8'));
 const until=async(predicate,what)=>{for(let i=0;i<100&&!predicate();i++) await new Promise(r=>setTimeout(r,50)); assert(predicate(),what+': '+JSON.stringify({statuses,calls:read().calls.map(c=>c.args.join(' '))}));};
 await hooks.get('session_start')({},ctx);
@@ -81,18 +80,6 @@ assert.deepEqual(statuses[1],['pi-babysit',[
 ].join(' · ')]);
 await new Promise(r=>setTimeout(r,500));
 assert.equal(statuses.length,2);
-// The keyboard picker keeps the session's log command for manual copying.
-for(const [id,expectedArgs] of [
- [${JSON.stringify(localId)},['log','-s',${JSON.stringify(localId)}]],
- [${JSON.stringify(remoteId)},['--host','user@server','log','-s',"remote-it's"]],
-]) {
- selected=id; await commands.get('babysit').handler('',ctx);
- const command=/\\*\\*Log command\\*\\*\\n\`\`\`sh\\n(.*)\\n\`\`\`/.exec(messages.at(-1).details.body)?.[1];
- assert(command,messages.at(-1).details.body);
- const result=spawnSync('sh',['-c',command],{encoding:'utf8'});
- assert.equal(result.status,0,result.stderr); assert.equal(result.stdout.trim(),'selected log');
- assert.deepEqual(read().calls.at(-1).args,expectedArgs);
-}
 // Reload and session switches start the next instance without a status.
 await hooks.get('session_shutdown')({reason:'reload'},ctx);
 assert.deepEqual(statuses.at(-1),['pi-babysit',undefined]);

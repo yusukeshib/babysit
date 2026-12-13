@@ -48,7 +48,7 @@ status('running', null);
 const hooks = new Map(), messages = [], uiRequests = [];
 let complete;
 const completion = new Promise(resolve => { complete = resolve; });
-extension({registerTool(){}, on:(name, handler)=>hooks.set(name, handler), registerCommand(){}, registerMessageRenderer(){}, getActiveTools:()=>[], getThinkingLevel:()=>'low', sendMessage:message=>{messages.push(message);complete();}});
+extension({registerTool(){}, on:(name, handler)=>hooks.set(name, handler), getActiveTools:()=>[], getThinkingLevel:()=>'low', sendMessage:message=>{messages.push(message);complete();}});
 const ctx = {
  hasUI:true, mode:'rpc', cwd:${JSON.stringify(import.meta.dir)}, isIdle:()=>true,
  ui:{setStatus:(...args)=>uiRequests.push(['setStatus', ...args]), notify:(...args)=>uiRequests.push(['notify', ...args]), theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},

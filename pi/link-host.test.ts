@@ -39,7 +39,7 @@ const mod=await import(${JSON.stringify(path.join(import.meta.dir, "index.ts"))}
 // Before the extension starts, nothing is looked up.
 assert.equal(mod.sessionLink('local','x'),'babysit://open?host=local&session=x');
 const hooks=new Map();
-mod.default({registerTool(){},on:(n,h)=>hooks.set(n,h),registerMessageRenderer(){},registerCommand(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage(){}});
+mod.default({registerTool(){},on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage(){}});
 const ctx={hasUI:false,cwd:'/tmp',sessionManager:{getSessionId:()=>'links',getSessionFile:()=>undefined}};
 await hooks.get('session_start')({},ctx);
 await mod.startSelfHostLookup();

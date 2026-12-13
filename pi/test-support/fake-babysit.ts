@@ -192,7 +192,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "..", "index.ts"))};
 const tools = new Map(); const hooks = new Map(); const messages = [];
-extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage: (m) => messages.push(m) });
+extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage: (m) => messages.push(m) });
 const ctx = { hasUI: true, mode: 'rpc', cwd: ${JSON.stringify(dir)}, isIdle: () => true, ui: { setStatus() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'fake', getSessionFile: () => undefined, getLeafEntry: () => undefined }, model: { provider: 'test', id: 'test' } };
 const call = async (name, args, signal) => { args = { description: 'Exercise babysit_' + name, ...args }; try { return await tools.get('babysit_' + name).execute('call', args, signal, undefined, ctx); } catch (e) { return { isError: true, content: [{ type: 'text', text: e.message }], details: {}, thrown: true }; } };
 const read = () => JSON.parse(fs.readFileSync(process.env.FAKE_STATE, 'utf8'));
@@ -213,7 +213,6 @@ process.exit(0);
 			PI_BABYSIT_CLI: fake,
 			PI_BABYSIT_DIR: path.join(dir, "root"),
 			PI_BABYSIT_RETENTION_DAYS: "0",
-			PI_BABYSIT_VIEW_CMD: "",
 			PI_BABYSIT_QUICK_GRACE: "200ms",
 			FAKE_STATE: state,
 		};

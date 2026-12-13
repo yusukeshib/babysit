@@ -23,13 +23,17 @@ with pi (`pi install ~/.babysit/pi`). It also removes the old npm package
 load together. Without `pi` on `PATH` it writes the files and prints the
 `pi install` command to run.
 
-The extension keeps itself current: when the local `babysit` has a different
-version at session start, it runs `babysit pi install --files-only` and asks
-you to `/reload`. `babysit upgrade` refreshes it too. Remove it with
-`babysit pi uninstall`.
+`babysit upgrade` refreshes the files after replacing the binary. Remove it
+with `babysit pi uninstall`.
 
-If `babysit` is missing or older than 0.16.0, every tool and the `/babysit`
-command fail with upgrade instructions.
+If `babysit` is missing or older than 0.16.0, every tool fails with upgrade
+instructions.
+
+pi-babysit is built for agents: pi runs as `pi --mode rpc` (for example under
+babysit-app), and the only human-facing surfaces are the status line,
+notifications and the session links in tool results. It registers no slash
+commands and no custom renderers; pi renders its tool calls and messages with
+the default renderers.
 
 ## The model
 
@@ -48,12 +52,10 @@ The **profile is a tool parameter, not a separate tool set**: domain knowledge
 message delivery, spawn validation) lives in code, while the LLM sees one small
 generic surface.
 
-Subagent recursion is **disabled by default**: a top-level pi may create workers
-(depth 1), but those workers cannot create more workers. A top-level caller can
-explicitly opt in for a specific tree with `maxDepth: 2` (or higher) when it
-creates the first worker. Descendants inherit that ceiling and cannot raise it.
-Normal `babysit_run { description, command }` process execution remains available
-at every depth.
+Subagents cannot start subagents: a top-level pi may create workers (depth
+1), but those workers cannot create more workers. Normal
+`babysit_run { description, command }` process execution remains available to
+workers.
 
 Because sessions are real PTYs, the agent can also **drive interactive
 programs** (installers, wizards, REPLs): type with `babysit_send`
@@ -67,7 +69,7 @@ of that call.
 
 | Tool | What it does |
 | ---- | ------------ |
-| `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start a named background subagent (`description`, `profile: "subagent"`, `task`, optional `name`/`agent`/`model`/`tools`/`maxDepth` and budget fields), then always collect it with `babysit_wait`. `maxDepth` defaults to 1. Subagent `continueAfterStart: true` is accepted as a compatibility alias for this default background behavior. Quick commands return inline; longer process runs notify in the background |
+| `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start a named background subagent (`description`, `profile: "subagent"`, `task`, optional `name`/`model`/`tools` and budget fields), then always collect it with `babysit_wait`. Subagent `continueAfterStart: true` is accepted as a compatibility alias for this default background behavior. Quick commands return inline; longer process runs notify in the background |
 | `babysit_check` | Without an id, list sessions with state/kind filters. With an id, inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
 | `babysit_send` | Process: type `text` / press `keys` into the PTY. Subagent: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state |
 | `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), subagent task completion. Multi-wait: up to 32 unique `ids` + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
@@ -79,8 +81,7 @@ retain the built-in Bash tool's dynamic Pi metadata environment:
 `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, and
 `PI_REASONING_LEVEL`. A fallback `tool_call` hook still blocks direct shell
 calls if another extension or preset re-enables `bash`, including shell
-backgrounding (`… &`, `nohup`, `setsid`, `disown`). Set
-`PI_BABYSIT_ALLOW_BASH=1` to retain direct `bash` explicitly.
+backgrounding (`… &`, `nohup`, `setsid`, `disown`).
 
 ## Describe every operation
 
@@ -115,15 +116,10 @@ id works as well as `"self"`.
 babysit_kill { description: "End this session as the user asked", id: "self" }
 ```
 
-In Pi's main transcript the description is the prominent yellow heading, with
-the tool name and execution kind in muted gray. The full command or task (or
-all other operation arguments, including target IDs and input) is always visible
-in gray beneath it, even when tool results are collapsed. Session lists, the
-status line, and completion notifications show the session's original description.
-Older saved sessions and tool calls without descriptions remain readable,
-falling back to their command, task, or other arguments. Callers must supply a
-description for every new call; blank or missing values are rejected before
-execution.
+Session lists, the status line, and completion notifications show the
+session's original description. Older saved sessions without a description
+fall back to their command or task. Callers must supply a description for
+every call; blank or missing values are rejected before execution.
 
 The `babysit_run` description also becomes the babysit session title, shown by
 `babysit list` and nursery instead of the opaque id. It is set best effort with
@@ -193,9 +189,7 @@ defaults to Pi's cwd on this machine and to the login home on an SSH host,
 SSH host. Pi metadata environment values are passed as `--env` arguments
 (visible in process listings, so never pass secrets that way); the local
 `PI_SESSION_FILE` path is not forwarded to SSH hosts. A subagent runs `pi`
-from the host's `PATH` with that host's Pi configuration; attaching to a remote
-subagent shows its raw JSONL stream, because the pretty printer
-(`PI_BABYSIT_VIEW_CMD`) is a script on this machine.
+from the host's `PATH` with that host's Pi configuration.
 
 Sessions outside the Pi session's namespace (including manual sessions) are
 never listed, adopted, or killed. Resume the same Pi session to reconnect.
@@ -211,16 +205,14 @@ error, on every host, and is not tracked. Attached foreground interruption
 stops the transport immediately (the CLI runs in its own process group), then
 explicitly kills the worker and claims cleanup only after terminal-state
 confirmation; unreachable cleanup is reported as unverified. Detached waits do not own the worker. Pi quit attempts
-cleanup of tracked workers that would never end on their own (all tracked
-workers with `PI_BABYSIT_ON_QUIT=terminate`; see
+cleanup of tracked workers that would never end on their own (see
 [shutdown](#process-ownership-interruption-shutdown-and-reload)) and of
 untracked work in this machine's namespace, which commands inherit as
 `BABYSIT_NAMESPACE`, reporting unverified cleanup to stderr. Local GC retains
 roots with unresolved remote identities.
 
-Sessions recorded by pi-babysit 0.13 or older (per-Pi-session babysit state
-roots) are no longer tracked: they resolve once as `dead` with a note naming
-their babysit id and old state root, and they may still be running.
+Sessions recorded by pi-babysit 0.13 or older (metadata without a babysit
+namespace) are ignored: they are not listed, polled, notified or killed.
 
 When a registry answers but does not list a tracked worker (for example a
 record removed on the host), the session is resolved as `dead` with a "not in
@@ -245,12 +237,7 @@ work. Explicit `babysit_check`/`wait`/`kill` calls for a session always query
 its registry; session lists, the status line and quit cleanup report persisted
 terminal states without contacting hosts that have nothing else running.
 
-## Commands (human)
-
-| Command | What it does |
-| ------- | ------------ |
-| `/babysit` | Arrow-key picker over all sessions. Renders an **inline snapshot** (no tmux): running **process** → current rendered screen + recent output + a copy-paste `babysit attach` take-over hint (detach `Ctrl-\ Ctrl-\`); running **subagent** → read-only progress (RPC stdin stays untouchable); finished → summary. Re-run `/babysit` to refresh |
-| `/babysit gc [days]` | Preview and confirm deletion of old Pi-session roots (default 14 days). Active leases, live sessions in the root's babysit namespace (or any root when the local babysit registry cannot be read), live supervisor/child PIDs in legacy roots, unknown states, the current root, and recent roots are retained; old empty roots are eligible once their lease is gone. Deletion uses a GC lock and atomic rename, then runs `babysit prune --namespace` for the deleted root |
+## Status line
 
 One extension status line (key `pi-babysit`; Pi shows it in the TUI footer) lists
 the running sessions of this Pi session side by side, newest first, including
@@ -270,12 +257,6 @@ an app that handles the `babysit` URL scheme (for example nursery), on the
 machine running Pi. The links are emitted only when the terminal supports
 hyperlinks. The status is cleared when no session is running, and on
 reload or session switch.
-The status line replaces the former session widget and its copy-log button.
-To copy a log command, use the keyboard picker `/babysit`; its snapshot includes
-the log command for manual copying. The babysit tools also remain available to
-inspect output.
-Transcript details from tool results, snapshots, and completion notifications still
-use Pi's tool-output toggle (`Ctrl+O` by default).
 
 ## Logs without context flooding
 
@@ -324,7 +305,7 @@ partial update with empty content, and a started session is announced the same
 way, so a client can link a long wait or a foreground run while it is still running.
 `links` is absent when no session is known (for example when validation fails
 before a session starts). RPC clients may show these links; they are not part
-of the tool content the model sees, and the TUI does not render them.
+of the tool content the model sees.
 
 Subagents run in RPC mode with normal Pi session persistence enabled, using
 Pi's configured session storage (by default `~/.pi/agent/sessions/`). Each worker
@@ -337,7 +318,6 @@ parallel checks, do not issue sibling `foreground: true` calls: start them with
 During fix loops, prefer targeted checks after each edit and one full validation
 suite at the end. Background subagents must likewise be collected before the
 parent task finishes so their answer and nested usage are not lost.
-Set `PI_BABYSIT_ALLOW_BASH=1` only as an explicit emergency escape hatch.
 
 ### Subagent log format
 
@@ -414,8 +394,8 @@ interrupted and still deliver steering when they finish.
 A real Pi quit terminates only the workers in the current Pi session namespace
 that would otherwise never end, and leaves the rest to finish on their own:
 
-| worker | on Pi quit (default `PI_BABYSIT_ON_QUIT=keep`) |
-| ------ | ---------------------------------------------- |
+| worker | on Pi quit |
+| ------ | ---------- |
 | process with an absolute timeout (the 60s default or any explicit duration) | keeps running until it exits or its timeout stops it |
 | subagent | keeps running: it finishes its current task, then self-reaps after its idle grace (`reapAfter`) or stops at its absolute `timeout` |
 | process started with `timeout: "none"` | terminated |
@@ -423,10 +403,7 @@ that would otherwise never end, and leaves the rest to finish on their own:
 | worker without pi-babysit metadata (for example started by a command with the inherited `BABYSIT_NAMESPACE`), or process metadata from a version that did not record its timeout | terminated |
 
 The decision uses the timeout and `reapAfter` recorded in pi-babysit's own
-metadata when the worker was launched. Set `PI_BABYSIT_ON_QUIT=terminate` to
-restore the earlier behavior of terminating every running process and subagent
-in the namespace on quit. Any other value is reported once as a warning and the
-default `keep` is used. Workers left running stay in the namespace; resuming
+metadata when the worker was launched. Workers left running stay in the namespace; resuming
 the same Pi session reconnects to them and delivers their completions.
 
 Terminated workers are killed concurrently, so shutdown time does not grow
@@ -475,7 +452,7 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   Unlike `agent_end`, `agent_settled` cannot precede an automatic retry,
   compaction retry, or queued continuation. A settled run containing a
   **parked** toolResult — a `babysit_run { description, command }` result carrying the
-  `[notify-on-exit]` marker (or the legacy `process` tool) — only means "turn
+  `[notify-on-exit]` marker — only means "turn
   parked awaiting a process-exit notification; pi resumes on its own", so the
   wait continues. The marker-bearing result may be followed by a short
   assistant note without defeating parked detection. Per-task byte offsets
@@ -486,8 +463,9 @@ Subagents run `self-reap.ts` (installed by pi-babysit in the worker when
 `PI_BABYSIT_SUBAGENT=1`), which exits an idle finished subagent after a
 grace window using the same parked-turn rule, so a subagent waiting on a long
 build is never false-killed. Callers can set `reapAfter: "5m"` on
-`babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`. Omission uses
-`PI_BABYSIT_REAP_AFTER`, then `PI_SUBAGENT_REAP_AFTER`, then 120s.
+`babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`; the
+default is 120s. The parent hands the value to the worker as
+`PI_BABYSIT_REAP_AFTER`.
 `reapAfter: "none"` (also `"off"`, `"0"`, or any zero duration such as `"0s"`)
 disables idle reaping; the absolute
 `timeout` still applies. Follow-up tasks cancel the idle timer. This differs
@@ -500,7 +478,7 @@ expected calls. At 80% of a limit the worker is steered to wrap up; reaching the
 configured limit starts the hard grace immediately, even if a wedged worker
 cannot accept steering. An in-flight model call or parallel tool batch can
 still overshoot before the next poll. If the worker remains active
-after `PI_BABYSIT_BUDGET_GRACE`, termination is verified before it is marked
+after a 90s grace, termination is verified before it is marked
 budget-killed. Usage shown by check/wait is cumulative, and the first terminal
 wait for each task charges that nested usage exactly once to the parent Pi
 session totals.
@@ -514,30 +492,19 @@ the remaining time in its prompt instead. `timeout: "none"` adds neither.
 
 ## Environment overrides
 
+These exist for installation paths and tests; nothing needs to set them.
+
 | Var | Default | Purpose |
 | --- | ------- | ------- |
 | `PI_BABYSIT_DIR` | `~/.pi-babysit` | pi-babysit metadata root (one directory per pi session; babysit sessions live in `~/.babysit`) |
 | `PI_BABYSIT_BIN` | `pi` | agent binary for subagents |
 | `PI_BABYSIT_CLI` | `babysit` | babysit binary |
-| `PI_BABYSIT_VIEW_CMD` | bundled `format-stream.mjs` | live-attach pretty printer for subagent JSONL (`""` disables) |
 | `PI_BABYSIT_QUICK_GRACE` | `2s` | interactive process grace before a still-running command is returned as background work; use `foreground: true` to wait explicitly |
-| `PI_BABYSIT_REAP_AFTER` | `120s` | idle grace before a finished subagent self-exits (`off`/`none`/`0` or any zero duration disables) |
-| `PI_BABYSIT_BUDGET_GRACE` | `90s` | grace after a subagent budget is exceeded before verified termination |
 | `PI_BABYSIT_RETENTION_DAYS` | `3` | at most once per day, remove safe terminal roots older than this (in a background child process, so session start never waits); set `0` to disable automatic retention |
-| `PI_BABYSIT_TAIL_MAX_BYTES` | `4000` | default cap for explicit log tails/screens returned by `babysit_check`; override per call with `maxBytes` |
-| `PI_BABYSIT_INLINE_OUTPUT_MAX_BYTES` | `8000` | cap for complete process output and aggregate multi-wait results |
-| `PI_BABYSIT_NOTIFY_OUTPUT_MAX_BYTES` | `2000` | per-process output cap for unsolicited completion notifications (`0` omits all output) |
-| `PI_BABYSIT_NOTIFY_COMMAND_MAX_BYTES` | `240` | cap for each command preview in completion notifications |
-| `PI_BABYSIT_NOTIFY_BATCH_MAX_BYTES` | `8000` | hard cap for one aggregated completion notification |
-| `PI_BABYSIT_ON_QUIT` | `keep` | on a real Pi quit, `keep` terminates only workers that would never end (processes with `timeout: "none"`, subagents with neither timeout nor idle reaping, and workers without metadata); `terminate` terminates every worker in the session namespace |
-| `PI_BABYSIT_ALLOW_BASH` | unset | set to `1` to bypass direct-Bash redirection (emergency escape hatch) |
 
 Requires `babysit` 0.16.0 or newer and `pi` on `PATH`. The extension does **not**
-auto-install `babysit`: if the binary is missing or too old, every tool and the
-`/babysit` command fail with install instructions (`cargo install --git
+auto-install `babysit`: if the binary is missing or too old, every tool fails
+with install instructions (`cargo install --git
 https://github.com/yusukeshib/babysit` or a prebuilt release), and a warning is
 shown at session start. Point `$PI_BABYSIT_CLI` at a custom binary path if
 needed.
-
-(No tmux dependency — `/babysit` renders inline; take over a live process
-manually with the `babysit attach` command it shows.)

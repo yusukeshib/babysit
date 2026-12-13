@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-test("tool rendering links session ids to babysit:// URLs without changing model-visible content", () => {
+test("model-visible tool content never carries babysit:// URLs, even when the terminal supports hyperlinks", () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-tool-links-"));
 	const root = path.join(dir, "root");
 	const cli = path.join(dir, "babysit");
@@ -28,39 +28,16 @@ import {mock} from 'bun:test';
 const tuiPath=${JSON.stringify(import.meta.resolve("@earendil-works/pi-tui"))};
 const tui=await import(tuiPath);
 const capabilities=tui.getCapabilities();
-let hyperlinks=true;
-mock.module(tuiPath,()=>({...tui,getCapabilities:()=>({...capabilities,hyperlinks})}));
+mock.module(tuiPath,()=>({...tui,getCapabilities:()=>({...capabilities,hyperlinks:true})}));
 const {default:extension}=await import(${JSON.stringify(path.join(import.meta.dir, "index.ts"))});
 const tools=new Map();
-extension({registerTool:t=>tools.set(t.name,t),on(){},registerMessageRenderer(){},registerCommand(){},getActiveTools:()=>[],getThinkingLevel:()=>'low',sendMessage(){}});
-const theme={fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s};
+extension({registerTool:t=>tools.set(t.name,t),on(){},getActiveTools:()=>[],getThinkingLevel:()=>'low',sendMessage(){}});
 const ctx={hasUI:false,cwd:'/tmp',sessionManager:{getSessionId:()=>'links',getSessionFile:()=>undefined}};
-const url='babysit://open?host=ts%3A%2F%2Fyusuke-t4&session=job-3f9a1c';
-const linked='\\x1b]8;;'+url+'\\x1b\\\\job\\x1b]8;;\\x1b\\\\';
-const rendered=component=>component.render(200).join('\\n');
 // The model-visible result never carries the URL or OSC 8 sequences.
 const checked=await tools.get('babysit_check').execute('c',{description:'Inspect the job',id:'job'},undefined,undefined,ctx);
 assert(!checked.isError,JSON.stringify(checked));
 const checkedText=JSON.stringify(checked.content);
 assert(!checkedText.includes('babysit://')&&!checkedText.includes('\\\\u001b]8'),checkedText);
-// Calls of check/send/wait/kill link the target id; unknown ids stay plain.
-for(const name of ['babysit_check','babysit_send','babysit_wait','babysit_kill']) {
- const call=rendered(tools.get(name).renderCall({description:'Do it',id:'job'},theme,{}));
- assert(call.includes(linked),name+': '+JSON.stringify(call));
- assert(!rendered(tools.get(name).renderCall({description:'Do it',id:'unknown'},theme,{})).includes('babysit://'));
-}
-assert(rendered(tools.get('babysit_wait').renderCall({description:'Wait',ids:['job','unknown']},theme,{})).includes(linked));
-// babysit_run and babysit_wait results link the id; the content object is untouched.
-const runResult={content:[{type:'text',text:'Process started (id: job).'}],details:{id:'job',kind:'process',status:'started'}};
-const before=JSON.stringify(runResult);
-assert(rendered(tools.get('babysit_run').renderResult(runResult,{expanded:false,isPartial:false},theme,{isError:false})).includes(linked));
-assert.equal(JSON.stringify(runResult),before);
-const waitResult={content:[{type:'text',text:'done'}],details:{completions:[{id:'job',status:'success',runtime:'1s'}]}};
-assert(rendered(tools.get('babysit_wait').renderResult(waitResult,{expanded:false},theme,{})).includes(linked));
-// Without hyperlink support nothing is linked.
-hyperlinks=false;
-assert(!rendered(tools.get('babysit_check').renderCall({description:'Do it',id:'job'},theme,{})).includes('babysit://'));
-assert(!rendered(tools.get('babysit_run').renderResult(runResult,{expanded:false,isPartial:false},theme,{isError:false})).includes('babysit://'));
 process.exit(0);
 `);
 	try {

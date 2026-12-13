@@ -28,7 +28,6 @@
  * (RPC bookkeeping, byte offsets, parked-turn detection) stays in code.
  *
  * Tools (LLM):  babysit_run, babysit_check, babysit_send, babysit_wait, babysit_kill
- * Commands:     /babysit (arrow-key picker: attach/tail/inspect)
  * Status:       one footer line naming the active sessions, linked by babysit:// URL
  */
 
@@ -37,17 +36,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	Theme,
-	ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Box, getCapabilities, hyperlink, Markdown, sliceByColumn, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { getCapabilities, hyperlink, sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents";
 import { RegistryChannel } from "./registry-channel";
 import installSelfReaper, { parseDuration, parseDurationMs, reapGraceMs } from "./self-reap";
 import {
@@ -112,30 +104,16 @@ const PI_BIN = process.env.PI_BABYSIT_BIN ?? "pi";
 const BABYSIT_BIN = process.env.PI_BABYSIT_CLI ?? "babysit";
 const SHELL = process.env.SHELL ?? "sh";
 const SUBAGENT_DEPTH_ENV = "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH";
-const SUBAGENT_MAX_DEPTH_ENV = "PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH";
-const DEFAULT_SUBAGENT_MAX_DEPTH = 1;
 
-export type SubagentSpawnPlan =
-	| { allowed: true; childDepth: number; maxDepth: number }
-	| { allowed: false; error: string };
+export type SubagentSpawnPlan = { allowed: true } | { allowed: false; error: string };
 
 /**
- * Plan a subagent spawn without letting an already-spawned worker raise its
- * inherited recursion allowance. Depth 0 is the user-facing pi process; the
- * first worker is depth 1 and is allowed by default, but that worker cannot
- * create depth 2 unless its top-level parent explicitly opted in.
+ * Whether this pi may start a subagent. Depth 0 is the top-level pi process;
+ * its workers run at depth 1 and cannot start subagents of their own.
  */
 export function planSubagentSpawn(
-	requestedMaxDepth?: number,
 	env: Record<string, string | undefined> = process.env,
 ): SubagentSpawnPlan {
-	if (
-		requestedMaxDepth !== undefined &&
-		(!Number.isInteger(requestedMaxDepth) || requestedMaxDepth < 1)
-	) {
-		return { allowed: false, error: "`maxDepth` must be a positive integer." };
-	}
-
 	const rawDepth = env[SUBAGENT_DEPTH_ENV];
 	let currentDepth = 0;
 	if (rawDepth !== undefined) {
@@ -148,40 +126,13 @@ export function planSubagentSpawn(
 		}
 	}
 
-	const nested = currentDepth > 0;
-	if (nested && requestedMaxDepth !== undefined) {
+	if (currentDepth > 0) {
 		return {
 			allowed: false,
-			error:
-				`Nested subagents cannot override \`maxDepth\` (current depth ${currentDepth}). ` +
-				"Only the top-level parent may opt in when it creates the first subagent.",
+			error: `Subagents cannot start subagents (current depth ${currentDepth}).`,
 		};
 	}
-
-	let maxDepth = requestedMaxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH;
-	if (nested) {
-		const rawMaxDepth = env[SUBAGENT_MAX_DEPTH_ENV];
-		// Missing/corrupt inherited state fails closed at the current depth.
-		maxDepth = rawMaxDepth === undefined ? currentDepth : Number(rawMaxDepth);
-		if (!Number.isInteger(maxDepth) || maxDepth < currentDepth) {
-			return {
-				allowed: false,
-				error: `Invalid inherited max subagent depth ${JSON.stringify(rawMaxDepth)}; refusing to spawn recursively.`,
-			};
-		}
-	}
-
-	const childDepth = currentDepth + 1;
-	if (childDepth > maxDepth) {
-		return {
-			allowed: false,
-			error:
-				`Nested subagent creation is disabled at depth ${currentDepth}: spawning would reach depth ${childDepth}, ` +
-				`but the inherited maxDepth is ${maxDepth}. Have the top-level parent explicitly opt in with ` +
-				`babysit_run { description, profile: "subagent", task, maxDepth: ${childDepth} } when creating the first worker.`,
-		};
-	}
-	return { allowed: true, childDepth, maxDepth };
+	return { allowed: true };
 }
 
 // Marker embedded in babysit_run's tool RESULT text for kind=process runs.
@@ -189,32 +140,17 @@ export function planSubagentSpawn(
 // apart from any other turn end (see isParkedMessages / self-reap.ts).
 export const NOTIFY_MARKER = "[notify-on-exit]";
 
-// Human-readable view for the subagent's Pi RPC event stream when a human
-// attaches. Set PI_BABYSIT_VIEW_CMD="" to disable formatting, or provide a
-// custom command.
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-const VIEW_CMD =
-	process.env.PI_BABYSIT_VIEW_CMD ??
-	`${shq(process.execPath)} ${shq(path.join(EXT_DIR, "format-stream.mjs"))}`;
 
 // Appended to every subagent's system prompt. The subagent is a long-lived
 // headless `pi --mode rpc` worker: turns can end and resume, so babysit_run
 // (process kind) works normally inside it. It just cannot talk to a human.
-export function subagentGuidance(
-	depth: number,
-	maxDepth: number,
-	directBashAvailable: boolean,
-	babysitRunAvailable = true,
-): string {
-	const shellGuidance = directBashAvailable
-		? "Direct bash is available, and babysit_run can supervise longer commands."
-		: babysitRunAvailable
-			? "Direct bash is unavailable; run shell commands with babysit_run { description, command }."
-			: "No shell execution tool is available in this task's tool allowlist; do not attempt shell commands.";
-	const nestingGuidance = depth >= maxDepth
-		? `You are at the inherited subagent depth limit (${depth}/${maxDepth}); do not attempt to spawn another subagent.`
-		: `Your inherited subagent depth is ${depth}/${maxDepth}; child subagents may not exceed maxDepth ${maxDepth}.`;
+export function subagentGuidance(babysitRunAvailable = true): string {
+	const shellGuidance = babysitRunAvailable
+		? "Direct bash is unavailable; run shell commands with babysit_run { description, command }."
+		: "No shell execution tool is available in this task's tool allowlist; do not attempt shell commands.";
+	const nestingGuidance = "You are a subagent and cannot start subagents of your own.";
 	return [
 		"You are a headless background worker driven over pi's RPC protocol.",
 		"Work autonomously: you cannot ask the user questions, so state assumptions",
@@ -410,56 +346,7 @@ export function isSupportedBabysitVersion(output: string): boolean {
 // undefined = not probed, null = supported, string = actionable error.
 let babysitPreflightError: string | null | undefined;
 let babysitPreflightCheckedAt = 0;
-/** stdout of the last successful local `babysit --version`. */
-let babysitVersionOutput: string | undefined;
 
-// ---------------------------------------------------------------------------
-// self-update: the extension ships inside babysit (`babysit pi install`)
-// ---------------------------------------------------------------------------
-
-function ownVersion(): string | undefined {
-	try {
-		return JSON.parse(fs.readFileSync(path.join(EXT_DIR, "package.json"), "utf-8")).version;
-	} catch {
-		return undefined;
-	}
-}
-
-function samePath(a: string, b: string): boolean {
-	try {
-		return fs.realpathSync(a) === fs.realpathSync(b);
-	} catch {
-		return path.resolve(a) === path.resolve(b);
-	}
-}
-
-let selfUpdateStarted = false;
-/**
- * When the local babysit is a different version than this extension, rewrite
- * the extension files from the binary (`babysit pi install --files-only`) once
- * per process and ask the user to /reload. Only applies when this extension was
- * loaded from babysit's install dir (`~/.babysit/pi`, what `babysit pi path`
- * prints), so a development checkout or an old npm copy is never reported as
- * updated. Failures are ignored. Returns the version it updated to, or
- * undefined.
- */
-export async function selfUpdate(
-	notify?: (message: string, level: "info" | "warning" | "error") => void,
-): Promise<string | undefined> {
-	if (selfUpdateStarted || babysitVersionOutput === undefined) return undefined;
-	selfUpdateStarted = true;
-	try {
-		const version = /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/.exec(babysitVersionOutput)?.[0];
-		if (!version || version === ownVersion()) return undefined;
-		if (!samePath(path.join(os.homedir(), ".babysit", "pi"), EXT_DIR)) return undefined;
-		const r = await bs(["pi", "install", "--files-only"]);
-		if (r.code !== 0) return undefined;
-		notify?.(`pi-babysit updated to ${version}; run /reload`, "info");
-		return version;
-	} catch {
-		return undefined;
-	}
-}
 async function babysitAvailable(): Promise<boolean> {
 	if (babysitPreflightError === null) return true;
 	// Briefly negative-cache failures so repeated mistaken calls do not fork a
@@ -467,7 +354,6 @@ async function babysitAvailable(): Promise<boolean> {
 	if (babysitPreflightError && Date.now() - babysitPreflightCheckedAt < 2_000) return false;
 	const r = await bs(["--version"]);
 	babysitPreflightCheckedAt = Date.now();
-	if (r.code === 0) babysitVersionOutput = r.stdout;
 	if (r.code !== 0) {
 		babysitPreflightError = INSTALL_HINT;
 	} else if (!isSupportedBabysitVersion(r.stdout)) {
@@ -527,11 +413,10 @@ function setBabysitScope(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 /**
  * Session id on its host. pi ids are unique only within one pi session, but a
- * host registry is shared, so sessions get a distinct babysit id. Legacy
- * (pre-0.10.0) remote metadata stored it as `remoteId`.
+ * host registry is shared, so sessions get a distinct babysit id.
  */
-export function babysitIdOf(id: string, meta: Pick<Meta, "babysitId" | "remoteId">): string {
-	return meta.babysitId ?? meta.remoteId ?? id;
+export function babysitIdOf(id: string, meta: Pick<Meta, "babysitId">): string {
+	return meta.babysitId ?? id;
 }
 
 /** A fresh babysit id for pi id `id` (babysit ids allow at most 64 characters). */
@@ -550,12 +435,6 @@ export function remoteVersionHint(host: string, error: string): string {
 	return /unrecognized subcommand|unexpected argument/.test(error)
 		? `${error.trim()}\npi-babysit requires babysit ${MIN_BABYSIT_VERSION_TEXT} or newer on ${hostLabel(host)}.`
 		: error;
-}
-
-/** Registry view of a tracked session; null for legacy metadata without one. */
-function registryOf(meta: Meta): { host: string; namespace: string } | null {
-	if (!meta.namespace) return null;
-	return { host: meta.host ?? LOCAL_HOST, namespace: meta.namespace };
 }
 
 async function registrySnapshot(host: string, namespace: string, fresh = true): Promise<{ sessions: BsSession[]; error?: string }> {
@@ -662,15 +541,6 @@ function unreachableTimedOutSession(id: string, host: string, meta: Meta, error:
 	return { id, ...hostField(host), state: "dead", alive: false, exit_code: null, note };
 }
 
-/**
- * Metadata written before babysit namespaces (pi-babysit 0.14.0) names a
- * per-pi-session babysit state root that is no longer tracked.
- */
-export function legacySessionNote(id: string, meta: Pick<Meta, "host" | "registryDir" | "remoteId" | "babysitId">): string {
-	const where = meta.registryDir ? ` in the babysit state root ${meta.registryDir}` : "";
-	return `created by an older pi-babysit as babysit session ${babysitIdOf(id, meta)}${where} on ${hostLabel(meta.host ?? LOCAL_HOST)} and no longer tracked; it may still be running`;
-}
-
 const sessionRecency = (session: BsSession): number => {
 	const changed = Date.parse(session.last_change ?? "");
 	return Number.isFinite(changed) ? changed : Number.POSITIVE_INFINITY;
@@ -689,20 +559,12 @@ async function listSessions(
 	const sessions: BsSession[] = [];
 	// Targeted status checks (including the subagent wait loop) must not
 	// stat and clone the metadata of every unrelated session.
-	const known = trackedMetadata(options.ids, options.poll).flatMap(({ id, meta }) => {
-		const registry = registryOf(meta);
-		if (registry) return [{ id, meta, ...registry }];
-		// Legacy metadata is resolved once, locally, without contacting the host.
-		if (!isResolvedState(meta.remoteTerminalState)) {
-			const note = legacySessionNote(id, meta);
-			const current = readMeta(id);
-			if (current) writeMeta(id, { ...current, remoteTerminalState: "dead", remoteExitCode: undefined, remoteTerminalNote: note });
-			meta.remoteTerminalState = "dead";
-			meta.remoteTerminalNote = note;
-		}
-		sessions.push(persistedSession(id, meta.host ?? LOCAL_HOST, meta)!);
-		return [];
-	});
+	const known = trackedMetadata(options.ids, options.poll).map(({ id, meta }) => ({
+		id,
+		meta,
+		host: meta.host ?? LOCAL_HOST,
+		namespace: meta.namespace,
+	}));
 	await Promise.all([...new Set(known.map(({ host }) => host))].map(async (host) => {
 		let tracked = known.filter((entry) => entry.host === host);
 		if (options.poll) {
@@ -907,37 +769,8 @@ export function shouldTerminateSessionsOnShutdown(reason: string | undefined): b
 }
 
 /**
- * What a real Pi quit does with this Pi session's workers
- * (`PI_BABYSIT_ON_QUIT`): `keep` (default) terminates only workers that would
- * otherwise never end; `terminate` terminates every worker in the namespace.
- */
-export type QuitPolicy = "keep" | "terminate";
-
-export function parseQuitPolicy(raw: string | undefined): { policy: QuitPolicy; warning?: string } {
-	const value = raw?.trim().toLowerCase() ?? "";
-	if (value === "" || value === "keep") return { policy: "keep" };
-	if (value === "terminate") return { policy: "terminate" };
-	return {
-		policy: "keep",
-		warning: `pi-babysit: ignoring PI_BABYSIT_ON_QUIT=${JSON.stringify(raw)} (expected "keep" or "terminate"); using "keep".`,
-	};
-}
-
-let quitPolicyWarned = false;
-
-/** The configured quit policy; an invalid value is reported once per process. */
-function quitPolicy(warn: (message: string) => void): QuitPolicy {
-	const { policy, warning } = parseQuitPolicy(process.env.PI_BABYSIT_ON_QUIT);
-	if (warning && !quitPolicyWarned) {
-		quitPolicyWarned = true;
-		warn(warning);
-	}
-	return policy;
-}
-
-/**
- * Whether a running worker is terminated when Pi quits. Under `keep`, a worker
- * that ends on its own is left running: a process with an absolute timeout,
+ * Whether a running worker is terminated when Pi quits. A worker that ends on
+ * its own is left running: a process with an absolute timeout,
  * and a subagent that finishes its task and then self-reaps after its idle
  * grace or stops at its absolute timeout. A process started with
  * `timeout: "none"` (or metadata from versions that did not record the
@@ -946,14 +779,13 @@ function quitPolicy(warn: (message: string) => void): QuitPolicy {
  */
 export function terminatedOnQuit(
 	meta: Pick<Meta, "kind" | "timeoutMs" | "reapAfter"> | undefined,
-	policy: QuitPolicy,
 ): boolean {
-	if (policy === "terminate" || !meta) return true;
+	if (!meta) return true;
 	if (meta.timeoutMs !== undefined) return false;
 	return meta.kind !== "subagent" || reapGraceMs(meta.reapAfter) === null;
 }
 
-async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
+async function terminateSessionsOnQuit(): Promise<void> {
 	let listed: Awaited<ReturnType<typeof listSessions>>;
 	try {
 		listed = await listSessions();
@@ -985,7 +817,7 @@ async function terminateSessionsOnQuit(policy: QuitPolicy): Promise<void> {
 	const metadata = new Map(trackedMetadata().map(({ id, meta }) => [id, meta]));
 	await Promise.allSettled(
 		listed.sessions
-			.filter((session) => session.state === "running" && terminatedOnQuit(metadata.get(session.id), policy))
+			.filter((session) => session.state === "running" && terminatedOnQuit(metadata.get(session.id)))
 			.map(async (session) => {
 				if (session.transportError) {
 					console.error(`Babysit shutdown cleanup unknown for ${session.id}: ${session.transportError}`);
@@ -1022,14 +854,10 @@ export interface SubagentBudget {
 interface Meta {
 	/** SSH destination; absent for this machine. */
 	host?: string;
-	/** Legacy (pre-0.10.0) host-side id. */
-	remoteId?: string;
-	/** babysit namespace of the session; absent only in legacy metadata. */
-	namespace?: string;
+	/** babysit namespace of the session. Metadata without one (written before namespaces) is ignored. */
+	namespace: string;
 	/** Session id in the host's babysit registry (see babysitIdOf). */
 	babysitId?: string;
-	/** Legacy (before namespaces): per-pi-session babysit state root. */
-	registryDir?: string;
 	// The `remote*` names predate local sessions using them; they apply to every
 	// host and keep the stored format (and gc.mjs) compatible.
 	/** Final state: observed `exited`/`killed`, or `dead` when the registry no longer lists the worker. */
@@ -1068,9 +896,6 @@ interface Meta {
 	promptOffset?: number;
 	model?: string;
 	tools?: string[];
-	messageTempDirs?: Array<{ dir: string; afterAgentEnd: number }>;
-	depth?: number;
-	maxDepth?: number;
 	budget?: SubagentBudget;
 	/** Soft-limit warning (80% by default) was accepted for this task. */
 	budgetWarnedAt?: number;
@@ -1115,7 +940,8 @@ function trackedMetadata(ids?: readonly string[], poll = false): Array<{ id: str
 		// direct lookups confined to that same directory.
 		if (path.basename(`${id}.json`) !== `${id}.json` || (poll && settledSessionIds.has(id))) return [];
 		const meta = readMeta(id);
-		return meta ? [{ id, meta }] : [];
+		// Metadata from before babysit namespaces names no registry view; it is ignored.
+		return meta?.namespace ? [{ id, meta }] : [];
 	});
 }
 
@@ -1300,28 +1126,6 @@ export function runGcWorker(options: BabysitGcOptions): Promise<BabysitGcResult>
 			}
 		});
 	});
-}
-
-/**
- * One-time cleanup at session start of the task-message temp directories that
- * pi-babysit versions before inline tasks recorded in `messageTempDirs`.
- * Nothing records them any more. A worker that has stopped (persisted terminal
- * state) cannot read them again, so they are removed with the field; a session
- * still running keeps them until a later start finds it stopped.
- */
-function cleanupLegacyMessageTempDirs(): void {
-	for (const { id, meta } of trackedMetadata()) {
-		if (!meta.messageTempDirs?.length || !isResolvedState(meta.remoteTerminalState)) continue;
-		for (const entry of meta.messageTempDirs) {
-			try {
-				fs.rmSync(entry.dir, { recursive: true, force: true });
-			} catch {
-				/* best-effort */
-			}
-		}
-		delete meta.messageTempDirs;
-		writeMeta(id, meta);
-	}
 }
 
 export function shouldDeliverProcessCompletion(
@@ -1666,26 +1470,18 @@ const QUICK_COMMAND_GRACE_MS = parseDurMs(process.env.PI_BABYSIT_QUICK_GRACE ?? 
 // megabytes, so we also cap bytes, eliding the middle so both the head and
 // the tail of the output stay visible.
 
-function byteLimitFromEnv(name: string, fallback: number): number {
-	const raw = process.env[name];
-	if (raw == null || raw.trim() === "") return fallback;
-	const value = Number(raw);
-	return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
-}
-
-const TAIL_MAX_BYTES = byteLimitFromEnv("PI_BABYSIT_TAIL_MAX_BYTES", 4_000);
+const TAIL_MAX_BYTES = 4_000;
 // Direct run/wait results can carry more context because the caller explicitly
 // requested them. Unsolicited completion notifications default much smaller.
-const INLINE_OUTPUT_MAX_BYTES = byteLimitFromEnv("PI_BABYSIT_INLINE_OUTPUT_MAX_BYTES", 8_000);
-const NOTIFY_OUTPUT_MAX_BYTES = byteLimitFromEnv("PI_BABYSIT_NOTIFY_OUTPUT_MAX_BYTES", 2_000);
-const NOTIFY_COMMAND_MAX_BYTES = byteLimitFromEnv("PI_BABYSIT_NOTIFY_COMMAND_MAX_BYTES", 240);
-const NOTIFY_BATCH_MAX_BYTES = byteLimitFromEnv("PI_BABYSIT_NOTIFY_BATCH_MAX_BYTES", 8_000);
+const INLINE_OUTPUT_MAX_BYTES = 8_000;
+const NOTIFY_OUTPUT_MAX_BYTES = 2_000;
+const NOTIFY_COMMAND_MAX_BYTES = 240;
+const NOTIFY_BATCH_MAX_BYTES = 8_000;
 const ANSWER_MAX_BYTES = 24_000; // single subagent answers / structured error messages
 const MAX_MULTI_WAIT_SESSIONS = 32;
-const SUBAGENT_BUDGET_GRACE_MS =
-	parseDurMs(process.env.PI_BABYSIT_BUDGET_GRACE ?? "90s") ?? 90_000;
-const SUBAGENT_REAP_AFTER =
-	process.env.PI_BABYSIT_REAP_AFTER ?? process.env.PI_SUBAGENT_REAP_AFTER ?? "120s";
+const SUBAGENT_BUDGET_GRACE_MS = 90_000;
+/** Default idle grace of a subagent (babysit_run's `reapAfter`). */
+const SUBAGENT_REAP_AFTER = "120s";
 export function subagentReuseHint(reapAfter = SUBAGENT_REAP_AFTER): string {
 	return reapGraceMs(reapAfter) === null
 		? "Session remains available until its absolute timeout."
@@ -1819,32 +1615,6 @@ function escapeCommandForDisplay(command: string): string {
 		);
 }
 
-/**
- * A tracked session's id as an OSC 8 link to its babysit:// URL when the
- * terminal supports hyperlinks. Rendering only: never put this in tool content.
- */
-export function linkedSessionId(id: string, text: string = id): string {
-	if (!getCapabilities().hyperlinks) return text;
-	const meta = readMeta(id);
-	return meta ? hyperlink(text, sessionLink(meta.host ?? LOCAL_HOST, babysitIdOf(id, meta))) : text;
-}
-
-function renderOperationCall(name: string, args: Record<string, unknown> | undefined, theme: Theme) {
-	const { description, ...operationArgs } = args ?? {};
-	const purpose = typeof description === "string" ? description.trim() : "";
-	const ids = [operationArgs.id, ...(Array.isArray(operationArgs.ids) ? operationArgs.ids : [])]
-		.filter((id): id is string => typeof id === "string" && id !== "");
-	const links = getCapabilities().hyperlinks
-		? ids.map((id) => linkedSessionId(id, escapeCommandForDisplay(id))).filter((text, i) => text !== escapeCommandForDisplay(ids[i]))
-		: [];
-	const title = theme.fg("muted", theme.bold(name)) + (links.length ? ` ${links.join(" ")}` : "");
-	const heading = purpose
-		? `${title}  ${theme.fg("warning", theme.bold(escapeCommandForDisplay(purpose)))}`
-		: title;
-	const raw = Object.keys(operationArgs).length ? JSON.stringify(operationArgs) : "";
-	return new Text(heading + (raw ? `\n${theme.fg("muted", escapeCommandForDisplay(raw))}` : ""), 0, 0);
-}
-
 export function readableLaunchCommand(command: string): string {
 	// Older sessions quoted every argv element, including safe paths and flags.
 	if (!command.startsWith("'") || !command.endsWith("'") || !command.includes("' '")) return command;
@@ -1855,11 +1625,7 @@ export function summarizeNotificationCommand(command: string | undefined): strin
 	const preview = escapeCommandForDisplay((command ?? "?").trim()) || "?";
 	const bytes = Buffer.from(preview, "utf8");
 	if (bytes.length <= NOTIFY_COMMAND_MAX_BYTES) return preview;
-	if (NOTIFY_COMMAND_MAX_BYTES === 0) return "";
 	const ellipsis = Buffer.from("…", "utf8");
-	if (NOTIFY_COMMAND_MAX_BYTES <= ellipsis.length) {
-		return ".".repeat(NOTIFY_COMMAND_MAX_BYTES);
-	}
 	const prefix = bytes
 		.subarray(0, NOTIFY_COMMAND_MAX_BYTES - ellipsis.length)
 		.toString("utf8")
@@ -2074,8 +1840,6 @@ export function deliverProcessCompletionMessage(
 // automatic process-exit notification. A later terminal babysit_wait/kill for
 // that same id consumes the start, however, so it must not make a completed
 // subagent task look parked. (A subagent-profile run does not carry the marker.)
-// `process` is the legacy pi-processes tool and remains conservative because it
-// does not expose equivalent structured collection metadata.
 type ParkedMessage = {
 	role?: string;
 	toolName?: string;
@@ -2126,7 +1890,6 @@ function isParkedMessages(messages: ParkedMessage[] | undefined): boolean {
 			addTerminal(message.details.id);
 			continue;
 		}
-		if (message.toolName === "process") return true; // legacy pi-processes
 		if (message.toolName !== "babysit_run") continue;
 		const text = Array.isArray(message.content)
 			? message.content
@@ -2991,15 +2754,12 @@ export const SUBAGENT_ENV = "PI_BABYSIT_SUBAGENT";
 interface SubagentOpts {
 	description: string;
 	name?: string;
-	agent?: AgentConfig;
 	task: string;
 	model?: string;
 	tools?: string[];
 	/** Working directory; undefined means the host's default (the login home on SSH hosts). */
 	cwd?: string;
 	host?: string;
-	depth: number;
-	maxDepth: number;
 	budget?: SubagentBudget;
 	reapAfter?: string;
 	// Idle-timeout is OFF by default: an RPC-mode pi is silent while it works,
@@ -3029,23 +2789,13 @@ async function spawnSubagent(
 	// below as an RPC `prompt` command, whose response we validate so spawn
 	// failures (bad model, missing API key) are loud instead of a silent exit=1.
 	const piArgs: string[] = ["--mode", "rpc"];
-	const model = opts.model ?? opts.agent?.model;
+	const model = opts.model;
 	if (model) piArgs.push("--model", model);
-	const tools = opts.tools ?? opts.agent?.tools;
+	const tools = opts.tools;
 	if (tools && tools.length > 0) piArgs.push("--tools", tools.join(","));
-	piArgs.push(
-		"--append-system-prompt",
-		subagentGuidance(
-			opts.depth,
-			opts.maxDepth,
-			isAllowedDirectBash("") && (!tools || tools.includes("bash")),
-			!tools || tools.includes("babysit_run"),
-		),
-	);
-	if (opts.agent?.systemPrompt?.trim()) piArgs.push("--append-system-prompt", opts.agent.systemPrompt);
+	piArgs.push("--append-system-prompt", subagentGuidance(!tools || tools.includes("babysit_run")));
 
-	// A real PTY is used (NOT --no-tty): it lets a human `attach` and fully
-	// take over the subagent.
+	// A real PTY is used (NOT --no-tty): see SUBAGENT_TTY_WRAPPER.
 	const bsArgs = [
 		"run",
 		"-d",
@@ -3055,9 +2805,6 @@ async function spawnSubagent(
 		"--timeout",
 		opts.timeout,
 	];
-	// Pretty-print the JSONL stream for humans who `attach`. The viewer is a
-	// script on this machine, so an attach to an SSH host shows the raw stream.
-	if (!remote && VIEW_CMD.trim()) bsArgs.push("--view-cmd", VIEW_CMD);
 	if (opts.idleTimeout && opts.idleTimeout !== "none") {
 		bsArgs.push("--idle-timeout", opts.idleTimeout);
 	}
@@ -3072,8 +2819,7 @@ async function spawnSubagent(
 	pushEnvArgs(bsArgs, {
 		PI_BABYSIT_REAP_AFTER: reapAfter,
 		[SUBAGENT_ENV]: "1",
-		[SUBAGENT_DEPTH_ENV]: String(opts.depth),
-		[SUBAGENT_MAX_DEPTH_ENV]: String(opts.maxDepth),
+		[SUBAGENT_DEPTH_ENV]: "1",
 	}, remote);
 	// The pi binary is a fact of the host: PI_BIN here, `pi` on its PATH elsewhere.
 	const piBin = remote ? "pi" : PI_BIN;
@@ -3102,8 +2848,6 @@ async function spawnSubagent(
 		task: opts.task,
 		launchCommand,
 		notified: true,
-		depth: opts.depth,
-		maxDepth: opts.maxDepth,
 		budget: opts.budget,
 		reapAfter,
 		timeoutMs,
@@ -3235,14 +2979,8 @@ export function sessionStatusText(items: SessionStatusItem[]): string | undefine
 	return rendered.join(" · ");
 }
 
-// ---------------------------------------------------------------------------
-// human take-over hint (no tmux dependency)
-// ---------------------------------------------------------------------------
-
-// The command a human can run in their OWN terminal/pane to take over a live
-// process interactively (detach with Ctrl-\ Ctrl-\). `/babysit` shows this as a
-// hint alongside an inline snapshot instead of spawning a tmux window itself.
-function sessionCliCommand(id: string, command: "log" | "attach"): string {
+/** The babysit CLI command that runs `command` against a session on its host. */
+function sessionCliCommand(id: string, command: "log"): string {
 	const meta = readMeta(id);
 	return commandFor(meta?.host ?? LOCAL_HOST, command, meta ? babysitIdOf(id, meta) : id);
 }
@@ -3371,10 +3109,6 @@ export function withSessionLinks<R extends { details?: unknown }>(result: R, cal
 	if (links.length === 0) return result;
 	const details = result.details && typeof result.details === "object" ? result.details : {};
 	return { ...result, details: { ...details, links } };
-}
-
-function attachCmd(id: string): string {
-	return sessionCliCommand(id, "attach");
 }
 
 // ---------------------------------------------------------------------------
@@ -4057,13 +3791,9 @@ function backgroundsItself(command: string): boolean {
 	return false;
 }
 
-/** Emergency escape hatch only. All ordinary shell commands go through babysit_run. */
-export function isAllowedDirectBash(_command: string): boolean {
-	return process.env.PI_BABYSIT_ALLOW_BASH === "1";
-}
-
-export function activeToolsWithoutDirectBash(activeTools: string[], allowDirectBash: boolean): string[] {
-	return allowDirectBash ? activeTools : activeTools.filter((name) => name !== "bash");
+/** Direct bash is never offered: every shell command goes through babysit_run. */
+export function activeToolsWithoutDirectBash(activeTools: string[]): string[] {
+	return activeTools.filter((name) => name !== "bash");
 }
 
 /**
@@ -4216,7 +3946,6 @@ export default function (pi: ExtensionAPI) {
 				"Every babysit tool call requires a short description explaining its purpose for the user. Operation descriptions for check/send/wait/kill do not change the session's original description.",
 				...(tool.promptGuidelines ?? []),
 			],
-			renderCall: tool.renderCall ?? ((args, theme) => renderOperationCall(tool.name, args as Record<string, unknown>, theme)),
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				requireDescription((params as { description?: unknown }).description);
 				const called = calledSessionLinks(params);
@@ -4560,25 +4289,6 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	type DisplayStatus = "started" | "running" | "idle" | "success" | "failed" | "terminated";
-	const renderStatus = (status: DisplayStatus, theme: Theme, prefix?: string): string => {
-		const labels: Record<
-			DisplayStatus,
-			{ icon: string; text: string; color: "accent" | "warning" | "success" | "error" }
-		> = {
-			started: { icon: "", text: "STARTED", color: "accent" },
-			running: { icon: "", text: "RUNNING", color: "accent" },
-			idle: { icon: "", text: "IDLE", color: "warning" },
-			success: { icon: "", text: "SUCCESS", color: "success" },
-			failed: { icon: "", text: "FAILED", color: "error" },
-			terminated: { icon: "", text: "TERMINATED", color: "error" },
-		};
-		const label = labels[status];
-		const text = prefix ? `${prefix} ${label.text}` : label.text;
-		const decorated = label.icon ? `${label.icon} ${text}` : text;
-		return theme.fg(label.color, theme.bold(decorated));
-	};
-	const renderTimedStatus = (status: DisplayStatus, runtime: string | undefined, theme: Theme) =>
-		renderStatus(status, theme) + (runtime && runtime !== "?" ? theme.fg("muted", ` · ${runtime}`) : "");
 	const outcomeStatus = (outcome: WaitOutcome): DisplayStatus =>
 		outcome.ok
 			? "success"
@@ -4591,77 +4301,13 @@ export default function (pi: ExtensionAPI) {
 		outcome.runtime ? [{ id: outcome.id, status: outcomeStatus(outcome), runtime: outcome.runtime }] : [],
 	);
 
-	// Render snapshots and subagent answers INLINE in the transcript as formatted
-	// markdown, with a semantic status label that remains readable on any theme.
-	pi.registerMessageRenderer("pi-babysit-result", (message, { expanded }, theme) => {
-		const d = (message.details ?? {}) as {
-			title?: string;
-			body?: string;
-			status?: DisplayStatus;
-		};
-		const body =
-			d.body ?? (typeof message.content === "string" ? message.content : "");
-		const box = new Box(1, 0, (t) => theme.bg("toolSuccessBg", t));
-		if (d.status) box.addChild(new Text(renderStatus(d.status, theme), 0, 0));
-		if (d.title) box.addChild(new Text(theme.fg("accent", d.title), 0, 0));
-		if (expanded && body) box.addChild(new Markdown(body, 0, 0, getMarkdownTheme()));
-		return box;
-	});
-
-	// Process-end notification rendering with a colored lifecycle label. Keep the
-	// box background subtle: coloring a potentially large log excerpt is noisy.
-	pi.registerMessageRenderer(
-		"pi-babysit-process-end",
-		(message, { expanded }, theme) => {
-			const content = typeof message.content === "string" ? message.content : "";
-			const d = (message.details ?? {}) as {
-				status?: DisplayStatus;
-				success?: boolean;
-				exitCode?: number | null;
-				command?: string;
-				description?: string;
-				count?: number;
-				runtime?: string;
-				processes?: ProcessCompletionMessage["details"]["processes"];
-			};
-			const status =
-				d.status ??
-				(d.success ? "success" : d.exitCode == null ? "terminated" : "failed");
-			const payload = d.description?.trim()
-				? theme.fg("warning", theme.bold(summarizeNotificationCommand(d.description)))
-				: d.command
-					? theme.fg("muted", summarizeNotificationCommand(d.command))
-					: d.count && d.count > 1
-						? theme.fg("muted", `×${d.count}`)
-						: "";
-			const header = theme.fg("muted", theme.bold("babysit_run PROCESS")) + (payload ? `  ${payload}` : "");
-			const box = new Box(1, 1, (t) => theme.bg("toolSuccessBg", t));
-			box.addChild(new Text(header, 0, 0));
-			box.addChild(new Text(renderTimedStatus(status, d.runtime, theme), 0, 0));
-			if (!d.runtime && d.processes) {
-				for (const process of d.processes.filter((p) => p.runtime)) {
-					box.addChild(new Text(`${process.id}  ${renderTimedStatus(process.status, process.runtime, theme)}`, 0, 0));
-				}
-			}
-			if (expanded && content) {
-				box.addChild(new Text(content.split("\n").map((line) =>
-					theme.fg(line.startsWith("Command: ") ? "muted" : "toolOutput", line),
-				).join("\n"), 0, 0));
-			}
-			return box;
-		},
-	);
-
 	let polling = false;
 	pi.on("session_start", async (_event, ctx) => {
 		// Do not expose the built-in bash tool only to reject it after the model has
 		// already paid for a failed tool turn. The tool_call hook remains a fallback
 		// if another extension/preset re-enables bash later in the session.
 		const activeTools = pi.getActiveTools();
-		const supervisedTools = activeToolsWithoutDirectBash(
-			activeTools,
-			isAllowedDirectBash(""),
-		);
+		const supervisedTools = activeToolsWithoutDirectBash(activeTools);
 		if (supervisedTools.length !== activeTools.length) pi.setActiveTools(supervisedTools);
 
 		// Session-local metadata root and babysit namespace, so other sessions'
@@ -4689,13 +4335,10 @@ export default function (pi: ExtensionAPI) {
 		settledSessionIds.clear();
 		closeRegistryChannels();
 		hostBackoff.clear();
-		cleanupLegacyMessageTempDirs();
 		armPolling();
 		// Republish links once this machine's tailnet host is known.
 		selfHostChanged = () => runPollTick();
 		void startSelfHostLookup();
-		// Report an invalid PI_BABYSIT_ON_QUIT now, while the user can still see it.
-		quitPolicy((message) => (ctx.hasUI ? ctx.ui.notify(message, "warning") : console.error(message)));
 		const retentionDays = Number(process.env.PI_BABYSIT_RETENTION_DAYS ?? "3");
 		if (
 			!automaticGcRan &&
@@ -4731,8 +4374,6 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.hasUI && !(await babysitAvailable())) {
 			ctx.ui.notify(babysitPreflightError ?? INSTALL_HINT, "warning");
 		}
-		// Fire and forget: startup never waits for the rewrite.
-		if (ctx.hasUI) void selfUpdate((message, level) => ctx.ui.notify(message, level));
 		pollCtx = ctx;
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = setInterval(() => runPollTick(), POLL_TICK_MS);
@@ -4814,11 +4455,10 @@ export default function (pi: ExtensionAPI) {
 		pollCtx = undefined;
 		// Pi also emits session_shutdown while hot-reloading and switching sessions.
 		// Preserve detached work for those lifecycle transitions; only a real Pi
-		// quit terminates workers in the current session namespace: by default only
-		// the ones that would never end, or all of them with
-		// PI_BABYSIT_ON_QUIT=terminate.
+		// quit terminates the workers in the current session namespace that would
+		// never end on their own.
 		if (shouldTerminateSessionsOnShutdown(event?.reason)) {
-			await terminateSessionsOnQuit(quitPolicy((message) => console.error(message)));
+			await terminateSessionsOnQuit();
 		}
 		clearTaskProgress();
 		closeRegistryChannels();
@@ -4848,7 +4488,6 @@ export default function (pi: ExtensionAPI) {
 					`babysit_run({ description: "Describe this background process's purpose", name: "background-process", command: ${JSON.stringify(command.replace(/\s*&\s*$/, ""))} })`,
 			};
 		}
-		if (isAllowedDirectBash(command)) return;
 		return {
 			block: true,
 			reason:
@@ -4876,8 +4515,7 @@ export default function (pi: ExtensionAPI) {
 			"Inspect large logs with a narrow babysit_check pattern and maxBytes rather than broad tails.",
 			"Use retryOnWorkerDeath only once and only for idempotent commands; retries may duplicate side effects.",
 			"When you start a subagent, prefer foreground for one result needed now; every background subagent must be collected with babysit_wait before the parent task finishes. Size budgets above the worker's initial context and expected tool count; maxUsageTokens counts cumulative input/cache tokens and can overshoot by one in-flight model call.",
-			"Omit babysit_run.agent unless you know a named agent definition exists in the selected agentScope.",
-			"Subagent recursion defaults to depth 1; only a top-level caller may explicitly raise maxDepth.",
+			"Subagents cannot start subagents of their own.",
 		],
 		prepareArguments(args) {
 			return prepareBabysitRunArguments(args) as never;
@@ -4904,19 +4542,9 @@ export default function (pi: ExtensionAPI) {
 			task: Type.Optional(
 				Type.String({ description: "The task for the subagent to perform (subagent profile)." }),
 			),
-			agent: Type.Optional(
-				Type.String({ description: "Named agent definition (see ~/.pi/agent/agents). Subagent profile only." }),
-			),
 			model: Type.Optional(Type.String({ description: "Model override for the subagent, e.g. 'sonnet'." })),
 			tools: Type.Optional(
 				Type.Array(Type.String(), { description: "Tool allowlist for the subagent." }),
-			),
-			maxDepth: Type.Optional(
-				Type.Integer({
-					minimum: 1,
-					description:
-						"Maximum subagent nesting depth. Top-level subagent mode only; default 1 prevents workers from spawning workers. Nested workers inherit this limit and cannot override it.",
-				}),
 			),
 			maxCost: Type.Optional(
 				Type.Number({
@@ -4945,11 +4573,6 @@ export default function (pi: ExtensionAPI) {
 						"Subagent only: observed cumulative reported totalTokens threshold for steering it to wrap up.",
 				}),
 			),
-			agentScope: Type.Optional(
-				StringEnum(["user", "project", "both"] as const, {
-					description: "Where to discover named agents. Default 'user'.",
-				}),
-			),
 			timeout: Type.Optional(
 				Type.String({
 					description:
@@ -4958,7 +4581,7 @@ export default function (pi: ExtensionAPI) {
 			),
 			reapAfter: Type.Optional(
 				Type.String({
-					description: "Subagent only: stop the worker after this long in task-complete IDLE (e.g. 30s, 5m). Defaults to PI_BABYSIT_REAP_AFTER, then PI_SUBAGENT_REAP_AFTER, then 120s. none/off/0 disables; absolute timeout still applies. Follow-up tasks cancel the idle timer.",
+					description: "Subagent only: stop the worker after this long in task-complete IDLE (e.g. 30s, 5m). Default 120s. none/off/0 disables; absolute timeout still applies. Follow-up tasks cancel the idle timer.",
 				}),
 			),
 			idleTimeout: Type.Optional(
@@ -5104,11 +4727,8 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			// Compute nesting only for subagent mode. Ordinary command processes remain
-			// available even when the hosting agent is at its subagent depth limit.
-			const nesting = isSubagent
-				? planSubagentSpawn(params.maxDepth)
-				: undefined;
+			// Only subagent mode is limited: a subagent can still run processes.
+			const nesting = isSubagent ? planSubagentSpawn() : undefined;
 			if (nesting && !nesting.allowed) {
 				return {
 					content: [{ type: "text", text: nesting.error }],
@@ -5240,8 +4860,7 @@ export default function (pi: ExtensionAPI) {
 								`${retried ? "Retried once after external worker death.\n" : ""}` +
 								`Process started (id: ${res.id}). ${NOTIFY_MARKER}\nDescription: ${escapeCommandForDisplay(description)}\nLog: ${logPath(res.id)}\n${nextStep}\n` +
 								`Inspect: babysit_check { description: "Inspect session output", id: "${res.id}" } (screen: true for TUIs) · ` +
-								`Wait: babysit_wait { description: "Wait for completion", id: "${res.id}" } · Kill: babysit_kill { description: "Stop this session", id: "${res.id}" }\n` +
-								`Human can watch/take over: /babysit`,
+								`Wait: babysit_wait { description: "Wait for completion", id: "${res.id}" } · Kill: babysit_kill { description: "Stop this session", id: "${res.id}" }`,
 						},
 					],
 					details: {
@@ -5264,37 +4883,15 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// --- subagent mode ---
-			let agent: AgentConfig | undefined;
-			if (params.agent) {
-				const scope = (params.agentScope ?? "user") as AgentScope;
-				const { agents } = discoverAgents(ctx.cwd, scope);
-				agent = agents.find((a) => a.name === params.agent);
-				if (!agent) {
-					const avail = agents.map((a) => a.name).join(", ") || "none";
-					return {
-						content: [
-							{ type: "text", text: `Unknown agent "${params.agent}". Available: ${avail}. Omit \`agent\` to use the default subagent configuration.` },
-						],
-						isError: true,
-						details: {},
-					};
-				}
-			}
-
-			// The branch above guarantees a successful plan in subagent mode.
-			const subagentNesting = nesting as Extract<SubagentSpawnPlan, { allowed: true }>;
 			const res = await spawnSubagent({
 				description,
 				name: params.name,
-				agent,
 				task: params.task as string,
 				model: params.model,
 				tools: params.tools,
 				// Like processes: Pi's cwd here, the login home on SSH hosts.
 				cwd: params.cwd ?? (host ? undefined : ctx.cwd),
 				host,
-				depth: subagentNesting.childDepth,
-				maxDepth: subagentNesting.maxDepth,
 				budget:
 					hasBudget
 						? {
@@ -5333,12 +4930,9 @@ export default function (pi: ExtensionAPI) {
 						id: res.id,
 						kind: "subagent",
 						name: params.name ?? res.id,
-						agent: agent?.name,
 						model: res.model,
 						task: params.task,
 						description,
-						depth: subagentNesting.childDepth,
-						maxDepth: subagentNesting.maxDepth,
 						status: outcomeStatus(outcome),
 					},
 				};
@@ -5348,84 +4942,22 @@ export default function (pi: ExtensionAPI) {
 					{
 						type: "text",
 						text:
-							`Subagent started (id: ${res.id})${agent ? ` [agent: ${agent.name}]` : ""}${res.model ? ` [model: ${res.model}]` : ""} [depth: ${subagentNesting.childDepth}/${subagentNesting.maxDepth}].\n` +
+							`Subagent started (id: ${res.id})${res.model ? ` [model: ${res.model}]` : ""}.\n` +
 							`Description: ${escapeCommandForDisplay(description)}\nTask accepted — running in the background. You MUST collect it with babysit_wait before finishing the parent task; use foreground: true next time when no independent work is available.\n` +
 							`Progress: babysit_check { description: "Inspect agent progress", id: "${res.id}" } (only when inspection is needed)\n` +
-							`Collect:  babysit_wait  { description: "Collect the agent result", id: "${res.id}" }\n` +
-							`Human can watch/steer: /babysit (pick ${res.id})`,
+							`Collect:  babysit_wait  { description: "Collect the agent result", id: "${res.id}" }`,
 					},
 				],
 				details: {
 					id: res.id,
 					kind: "subagent",
 					name: params.name ?? res.id,
-					agent: agent?.name,
 					model: res.model,
 					task: params.task,
 					description,
-					depth: subagentNesting.childDepth,
-					maxDepth: subagentNesting.maxDepth,
 					status: "started" satisfies DisplayStatus,
 				},
 			};
-		},
-		// The human-readable purpose is primary; the executable payload is secondary.
-		// Legacy calls without descriptions still render their original payload safely.
-		renderCall(args, theme) {
-			const isSubagent = args.profile === "subagent";
-			const kind = isSubagent ? "AGENT" : "PROCESS";
-			const payload = isSubagent ? args.task : args.command;
-			const agent = isSubagent && args.agent ? ` [${escapeCommandForDisplay(args.agent)}]` : "";
-			const title = theme.fg("muted", `${theme.bold(`babysit_run ${kind}`)}${agent}`);
-			const description = typeof args.description === "string" ? args.description.trim() : "";
-			const raw = typeof payload === "string" ? escapeCommandForDisplay(payload) : "";
-			const heading = description
-				? `${title}  ${theme.fg("warning", theme.bold(escapeCommandForDisplay(description)))}`
-				: `${title}${raw ? theme.fg("muted", `  ${raw}`) : ""}`;
-			const detail = description && raw
-				? `\n${theme.fg("muted", raw)}`
-				: "";
-			return new Text(heading + detail, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const details = (result.details ?? {}) as {
-				kind?: "process" | "subagent";
-				status?: DisplayStatus;
-				runtime?: string;
-			};
-			const content = result.content
-				.filter((item): item is { type: "text"; text: string } => item.type === "text")
-				.map((item) => item.text)
-				.join("\n");
-			// The empty update announcing a started session is for RPC clients only.
-			if (isPartial && !content) return new Text("", 0, 0);
-			// A vanished supervisor must never be presented as success, even if an
-			// older/stale result omitted status details or the host did not preserve
-			// the custom isError field. The textual diagnosis is part of our stable
-			// tool contract, so give it precedence over all fallback classification.
-			const workerDead =
-				content.includes("worker-dead") ||
-				content.includes("babysit supervisor disappeared");
-			const status: DisplayStatus = isPartial
-				? "running"
-				: workerDead
-					? "terminated"
-					: details.status ??
-						(context.isError
-							? "failed"
-							: details.kind === "subagent" || content.includes(NOTIFY_MARKER)
-								? "started"
-								: "success");
-			const timed = renderTimedStatus(status, isPartial ? undefined : details.runtime, theme);
-			const id = (result.details as { id?: unknown } | undefined)?.id;
-			const linkedId = typeof id === "string" ? linkedSessionId(id, escapeCommandForDisplay(id)) : undefined;
-			// Name the session only when it links somewhere; the plain label is unchanged.
-			const label = linkedId && linkedId !== escapeCommandForDisplay(id as string) ? `${linkedId}  ${timed}` : timed;
-			return new Text(
-				expanded && content ? `${label}\n${theme.fg("toolOutput", content)}` : label,
-				0,
-				0,
-			);
 		},
 	});
 
@@ -5521,13 +5053,9 @@ export default function (pi: ExtensionAPI) {
 					const kind = meta?.kind ?? "process";
 					const flag = s.note ? ` ⚑ ${s.note}` : "";
 					const ec = s.exit_code != null ? ` exit=${s.exit_code}` : "";
-					const depth =
-						kind === "subagent" && meta?.depth != null
-							? ` depth=${meta.depth}/${meta.maxDepth ?? "?"}`
-							: "";
 					const what = escapeCommandForDisplay(sessionPreview(meta));
 					const preview = what.length > 60 ? `${what.slice(0, 57)}…` : what;
-					return `${s.id}  [${kind}${s.host ? ` host=${s.host}` : ""}] ${s.transportError ? "unknown" : s.state}${ec}${depth}${flag}${preview ? `  — ${preview}` : ""}`;
+					return `${s.id}  [${kind}${s.host ? ` host=${s.host}` : ""}] ${s.transportError ? "unknown" : s.state}${ec}${flag}${preview ? `  — ${preview}` : ""}`;
 				});
 				const hidden = sessions.length - selected.length;
 				const suffix = hidden > 0 ? `\n… ${hidden} session(s) hidden${revealHint}.` : "";
@@ -5625,7 +5153,6 @@ export default function (pi: ExtensionAPI) {
 
 			const parts: string[] = [];
 			let header = `[subagent${meta.host ? ` host=${meta.host}` : ""}] state=${st.state}`;
-			if (meta.depth != null) header += ` depth=${meta.depth}/${meta.maxDepth ?? "?"}`;
 			if (st.state === "running") {
 				const el = elapsedOf(params.id);
 				if (el) header += ` elapsed=${el}`;
@@ -6127,15 +5654,6 @@ export default function (pi: ExtensionAPI) {
 				interruption.dispose();
 			}
 		},
-		renderResult(result, { expanded }, theme) {
-			const { completions = [] } = (result.details ?? {}) as { completions?: ReturnType<typeof timedWaitCompletions> };
-			const content = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
-			const labels = completions.map(({ id, status, runtime }) => `${linkedSessionId(id)}  ${renderTimedStatus(status, runtime, theme)}`).join("\n");
-			if (!expanded && labels) return new Text(labels, 0, 0);
-			const lines = content.split("\n");
-			const preview = expanded || lines.length <= 5 ? content : `${lines.slice(0, 5).join("\n")}\n… (${lines.length - 5} more lines)`;
-			return new Text([labels, preview && theme.fg("toolOutput", preview)].filter(Boolean).join("\n"), 0, 0);
-		},
 	});
 
 	// ----- babysit_kill -------------------------------------------------------
@@ -6215,172 +5733,6 @@ export default function (pi: ExtensionAPI) {
 					backendWarning: confirmation.warning,
 				},
 			};
-		},
-	});
-
-	const pickSession = async (ctx: ExtensionContext): Promise<BsSession | undefined> => {
-		if (!(await babysitAvailable())) {
-			ctx.ui.notify(babysitPreflightError ?? INSTALL_HINT, "error");
-			return;
-		}
-		const sessions = (await listSessions()).sessions.sort((a, b) =>
-			a.state === b.state ? 0 : a.state === "running" ? -1 : 1,
-		);
-		if (sessions.length === 0) {
-			ctx.ui.notify("No babysit sessions.", "info");
-			return;
-		}
-		const labels = sessions.map((s) => {
-			const meta = readMeta(s.id);
-			const kind = kindOf(s.id);
-			const icon = s.state === "running" ? "⏳" : s.exit_code === 0 ? "✓" : "✗";
-			const ec = s.exit_code != null ? ` exit=${s.exit_code}` : "";
-			const flag = s.note ? " ⚑" : "";
-			const what = escapeCommandForDisplay(sessionPreview(meta).replace(/\s+/g, " ").trim());
-			const preview = what.length > 60 ? `${what.slice(0, 57)}…` : what;
-			return `${icon} ${s.id}${flag} [${kind}] ${s.state}${ec}${preview ? `  — ${preview}` : ""}`;
-		});
-		const choice = await ctx.ui.select("Babysit sessions:", labels);
-		if (!choice) return;
-		return sessions[labels.indexOf(choice)];
-	};
-
-	// ----- /babysit -----------------------------------------------------------
-	// Arrow up/down picker over all sessions (like /stash). Renders an INLINE
-	// snapshot (no tmux): running process → current rendered screen + recent
-	// output + a copy-paste `babysit attach` take-over hint; running subagent →
-	// read-only progress; finished → summary. Re-run to refresh.
-	pi.registerCommand("babysit", {
-		description: "Pick a session to inspect; /babysit gc [days] removes old terminal roots",
-		handler: async (args, ctx) => {
-			const command = args.trim();
-			if (command === "gc" || command.startsWith("gc ")) {
-				const daysText = command.slice(2).trim();
-				const days = daysText ? Number(daysText) : 14;
-				if (!Number.isFinite(days) || days <= 0) {
-					ctx.ui.notify("Usage: /babysit gc [positive retention days]", "error");
-					return;
-				}
-				const options = {
-					rootBase: ROOT_BASE,
-					currentRoot: ROOT,
-					babysitBin: BABYSIT_BIN,
-					olderThanMs: days * 86_400_000,
-				};
-				const preview = await runGcWorker({ ...options, dryRun: true });
-				if (preview.candidates.length === 0) {
-					ctx.ui.notify(
-						`No terminal pi-babysit roots older than ${days} days are safe to remove.`,
-						"info",
-					);
-					return;
-				}
-				const confirmed = await ctx.ui.confirm(
-					"Remove old pi-babysit roots?",
-					`${preview.candidates.length} roots · ${preview.bytes} bytes · older than ${days} days\n` +
-						"Running supervisors and the current Pi session are excluded.",
-				);
-				if (!confirmed) return;
-				const removed = await runGcWorker({ ...options, dryRun: false });
-				ctx.ui.notify(
-					`Removed ${removed.deleted.length} pi-babysit roots (${removed.bytes} bytes).`,
-					"info",
-				);
-				return;
-			}
-			if (command) {
-				ctx.ui.notify("Usage: /babysit or /babysit gc [days]", "error");
-				return;
-			}
-			const picked = await pickSession(ctx);
-			if (!picked) return;
-			const kind = kindOf(picked.id);
-			const elapsed = picked.state === "running" ? elapsedOf(picked.id) : null;
-			const elapsedSuffix = elapsed ? ` ${elapsed}` : "";
-
-			// Inline snapshot (running) or summary (finished) — no tmux window.
-			if (kind === "subagent") {
-				// Parse the RPC event stream and show the final answer, not raw JSONL.
-				await ensureTaskProgress(picked.id, picked.state);
-				const prog = taskProgressOf(picked.id).progress;
-				const stats =
-					`turns=${prog.turns} calls=${prog.modelCalls} tools=${prog.toolCallCount}` +
-					(prog.tokens != null ? ` ctx=${prog.tokens}` : "") +
-					(prog.modelCalls > 0 ? ` usage=${prog.usageTokens} $${prog.cost.toFixed(4)}` : "");
-				const body =
-					(prog.finalText.trim() ||
-						prog.errorMsg ||
-						`(no structured output; full log: ${logPath(picked.id)})`) +
-					(picked.state === "running"
-						? "\n\n_Live subagent (read-only). Re-run `/babysit` to refresh this snapshot._"
-						: "") +
-					`\n\n**Log command**\n\`\`\`sh\n${sessionCliCommand(picked.id, "log")}\n\`\`\``;
-				const title =
-					`${picked.id} ${picked.state}${elapsedSuffix}` +
-					(picked.exit_code != null ? ` (exit=${picked.exit_code})` : "") +
-					`  ${stats}`;
-				const status: DisplayStatus = prog.errorMsg
-					? "failed"
-					: prog.running || prog.waitingOnProcess
-						? "running"
-						: prog.done
-							? "idle"
-							: picked.exit_code === 0
-								? "success"
-								: "terminated";
-				if (ctx.hasUI) {
-					pi.sendMessage({
-						customType: "pi-babysit-result",
-						content: title,
-						display: true,
-						details: { title, body, status },
-					});
-				} else {
-					ctx.ui.notify(`${title}\n\n${body}`, "info");
-				}
-			} else {
-				const meta = readMeta(picked.id);
-				const running = picked.state === "running";
-				// For a LIVE process show the CURRENT rendered screen (TUIs redraw in
-				// place, so the raw stream isn't representative); for a finished one
-				// the recorded tail is enough.
-				const screenResult = running ? await bs(["screenshot", "-s", picked.id, "--trim"]) : undefined;
-				const screen = screenResult ? screenResult.code === 0 ? screenResult.stdout.trimEnd() : `Screen unavailable: ${screenResult.stderr || screenResult.stdout}` : "";
-				const tailResult = await readSessionLog(picked.id, 30);
-				const tail = tailResult.code === 0 ? tailResult.stdout.trimEnd() : `Output unavailable: ${tailResult.stderr || tailResult.stdout}`;
-				const title =
-					`${picked.id}${meta?.host ? ` @${meta.host}` : ""} ${picked.transportError ? "unknown" : picked.state}${elapsedSuffix}` +
-					(picked.exit_code != null ? ` (exit=${picked.exit_code})` : "");
-				const body =
-					(meta?.command ? `\`${meta.command}\`\n\n` : "") +
-					(screen ? `**screen**\n\`\`\`\n${screen}\n\`\`\`\n\n` : "") +
-					(tail
-						? `**recent output**\n\`\`\`\n${tail}\n\`\`\``
-						: screen
-							? ""
-							: "(no output)") +
-					(running
-						? `\n\n_Take over in your own terminal:_ \`${attachCmd(picked.id)}\` _(detach: Ctrl-\\ Ctrl-\\)._ Re-run \`/babysit\` to refresh this snapshot.`
-						: "") +
-					`\n\n**Log command**\n\`\`\`sh\n${sessionCliCommand(picked.id, "log")}\n\`\`\``;
-				const status: DisplayStatus = running
-					? "running"
-					: picked.exit_code === 0
-						? "success"
-						: picked.state === "dead" || picked.exit_code == null
-							? "terminated"
-							: "failed";
-				if (ctx.hasUI) {
-					pi.sendMessage({
-						customType: "pi-babysit-result",
-						content: title,
-						display: true,
-						details: { title, body, status },
-					});
-				} else {
-					ctx.ui.notify(`${title}\n\n${body}`, "info");
-				}
-			}
 		},
 	});
 }

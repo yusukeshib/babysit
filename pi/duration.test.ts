@@ -28,7 +28,7 @@ test("a day timeout launches and is recorded as bounded", () => {
 	expect(timeout).toBe("2d");
 	const timeoutMs = parseDurMs(timeout) ?? undefined;
 	expect(timeoutMs).toBe(172_800_000);
-	expect(terminatedOnQuit({ kind: "process", timeoutMs }, "keep")).toBe(false);
+	expect(terminatedOnQuit({ kind: "process", timeoutMs })).toBe(false);
 	expect(parseDurMs("1d")).toBe(86_400_000);
 	expect(parseDurMs("none")).toBeNull();
 	expect(parseDurMs("0")).toBeNull();
@@ -40,8 +40,8 @@ test("a zero reapAfter disables idle reaping everywhere instead of exiting at on
 		expect(subagentReuseHint(disabled ?? "none")).toBe("Session remains available until its absolute timeout.");
 	}
 	expect(reapGraceMs("2d")).toBe(172_800_000);
-	expect(terminatedOnQuit({ kind: "subagent", reapAfter: "0s" }, "keep")).toBe(true);
-	expect(terminatedOnQuit({ kind: "subagent", reapAfter: "1d" }, "keep")).toBe(false);
+	expect(terminatedOnQuit({ kind: "subagent", reapAfter: "0s" })).toBe(true);
+	expect(terminatedOnQuit({ kind: "subagent", reapAfter: "1d" })).toBe(false);
 
 	const previous = process.env.PI_BABYSIT_REAP_AFTER;
 	try {

@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import extension from "./index.ts";
 
 const tools = new Map<string, any>();
-extension({ registerTool: (t: any) => tools.set(t.name, t), on() {}, registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getThinkingLevel: () => "low", sendMessage() {} } as any);
+extension({ registerTool: (t: any) => tools.set(t.name, t), on() {}, getActiveTools: () => [], getThinkingLevel: () => "low", sendMessage() {} } as any);
 const names = ["run", "check", "send", "wait", "kill"];
 
 test("all babysit schemas require nonblank string descriptions", () => {
@@ -21,46 +21,6 @@ test("all babysit schemas require nonblank string descriptions", () => {
  }
 });
 
-const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>`, bold: (text: string) => `<bold>${text}</bold>` };
-const fixtures: Array<[string, Record<string, unknown>]> = [
- ["check", { state: "all", kind: "process", lines: 17, maxBytes: 3000 }],
- ["check", { id: "worker", tools: 4, lines: 9, maxBytes: 2400, pattern: "ready", screen: true }],
- ["send", { id: "worker", text: "first\nsecond\t\u001b[31m", mode: "steer", noNewline: true }],
- ["send", { id: "worker", keys: ["Enter", "C-c", "\u001b"], noNewline: false }],
- ["wait", { id: "worker", timeout: "2m", expect: "ready\n", maxBytes: 5000 }],
- ["wait", { ids: ["first", "second"], mode: "any", timeout: "3m", maxBytes: 7000 }],
- ["kill", { id: "worker" }],
-];
-for (const [name, payload] of fixtures) {
- test(`${name} renderer preserves all arguments and separates operation purpose: ${JSON.stringify(payload)}`, () => {
-  const tool = tools.get(`babysit_${name}`);
-  const description = "  Inspect operation\n\u001b[31m purpose  ";
-  const render = (expanded: boolean) => tool.renderCall({ ...payload, description }, theme, { expanded }).render(10000).join("\n");
-  const collapsed = render(false);
-  expect(render(true)).toBe(collapsed);
-  expect(collapsed).toContain(`<muted>`);
-  expect(collapsed).toContain(`babysit_${name}`);
-  expect(collapsed).toContain("<warning><bold>Inspect operation\\n\\x1B[31m purpose</bold></warning>");
-  expect(collapsed).toContain(`<muted>${JSON.stringify(payload)}</muted>`);
-  expect(collapsed).not.toContain('"description"');
-  expect(collapsed.match(/Inspect operation/g)?.length).toBe(1);
-  expect(collapsed).not.toContain("\u001b");
-  expect(collapsed.split("\n").length).toBe(2);
- });
-}
-test("operation renderers safely handle legacy and incomplete streamed arguments", () => {
- for (const name of names.slice(1)) {
-  const tool = tools.get(`babysit_${name}`);
-  for (const args of [undefined, {}, { id: "partial", text: "line\n\u001b" }, { description: "   ", ids: [] }, { description: null, id: "partial" }]) {
-   const rendered = tool.renderCall(args, theme).render(10000).join("\n");
-   expect(rendered).not.toContain("\u001b");
-   for (const [key, value] of Object.entries(args ?? {})) {
-    if (key !== "description") expect(rendered).toContain(JSON.stringify(value));
-   }
-  }
- }
-});
-
 function scenario(source: string, fakeCli = false) {
  const dir = mkdtempSync(path.join(os.tmpdir(), "babysit-operation-description-"));
  const root = path.join(dir, "root");
@@ -71,7 +31,7 @@ function scenario(source: string, fakeCli = false) {
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map();
-extension({registerTool:t=>tools.set(t.name,t),on(){},registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
+extension({registerTool:t=>tools.set(t.name,t),on(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage(){}});
 const ctx={hasUI:true,ui:{setStatus(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=> 'operation-description-test',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake'}};
 const call=(name,args)=>tools.get('babysit_'+name).execute('test',args,undefined,undefined,ctx);
 ${source}`);

@@ -5,9 +5,8 @@
 //! embedded at build time, so the extension is always the same version as the
 //! binary. `babysit pi install` writes them to `<root>/pi/` and registers that
 //! directory with pi (`pi install <dir>`), replacing the old npm package
-//! entry. The extension itself runs `babysit pi install --files-only` when it
-//! notices that its version differs from the binary's, and `babysit upgrade`
-//! does the same after replacing the binary.
+//! entry. `babysit upgrade` runs `babysit pi install --files-only` after
+//! replacing the binary.
 
 use crate::Babysit;
 use anyhow::{Context, Result, bail};
@@ -24,9 +23,7 @@ pub const FILES: &[(&str, &str)] = &[
         "registry-channel.ts",
         include_str!("../pi/registry-channel.ts"),
     ),
-    ("agents.ts", include_str!("../pi/agents.ts")),
     ("self-reap.ts", include_str!("../pi/self-reap.ts")),
-    ("format-stream.mjs", include_str!("../pi/format-stream.mjs")),
     ("gc.mjs", include_str!("../pi/gc.mjs")),
     ("gc.d.mts", include_str!("../pi/gc.d.mts")),
     ("README.md", include_str!("../pi/README.md")),
@@ -82,8 +79,8 @@ pub fn write_files(dir: &Path) -> Result<WriteReport> {
         if FILES.iter().any(|(known, _)| *known == name) {
             continue;
         }
-        // Another install may be writing right now (several pi sessions can
-        // self-update at once); only clean up temp files left by a crash.
+        // Another install may be writing right now; only clean up temp files
+        // left by a crash.
         if name.starts_with(TMP_PREFIX) && !is_stale(&entry) {
             continue;
         }

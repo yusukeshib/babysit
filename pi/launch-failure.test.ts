@@ -52,7 +52,7 @@ set({ run: { code: 255, stderr: 'Connection to alpha closed by remote host.', re
 const lost = await call('run', { host: 'alpha', name: 'lost', command: 'make', continueAfterStart: true });
 assert(!lost.isError, JSON.stringify(lost));
 assert(meta('lost'));
-`, {}, { env: { PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0", PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH: "1" } });
+`, {}, { env: { PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" } });
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });
