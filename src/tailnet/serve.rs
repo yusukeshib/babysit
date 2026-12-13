@@ -523,7 +523,14 @@ where
 }
 
 /// `babysit list --all-hosts`: `list` on this host and every babysit host.
-pub async fn list_all_hosts(bs: &Babysit, args: Vec<String>, json: bool) -> Result<()> {
+/// `cmd_max` shortens the merged JSON rows' `cmd` here, so that it does not
+/// depend on every host's babysit knowing `--cmd-max`.
+pub async fn list_all_hosts(
+    bs: &Babysit,
+    args: Vec<String>,
+    json: bool,
+    cmd_max: Option<usize>,
+) -> Result<()> {
     let hosts = hosts(bs).await?;
     let exe = super::stable_exe();
     let mut targets: Vec<Option<String>> = vec![None];
@@ -552,7 +559,12 @@ pub async fn list_all_hosts(bs: &Babysit, args: Vec<String>, json: bool) -> Resu
         }
     }))
     .await;
-    let listing = merge_listings(&targets, outputs, json);
+    let mut listing = merge_listings(&targets, outputs, json);
+    if let Some(max) = cmd_max {
+        for row in &mut listing.rows {
+            truncate_row_cmd(row, max);
+        }
+    }
     for error in &listing.errors {
         eprintln!("babysit: {error}");
     }
@@ -565,6 +577,19 @@ pub async fn list_all_hosts(bs: &Babysit, args: Vec<String>, json: bool) -> Resu
         bail!("some hosts could not be listed");
     }
     Ok(())
+}
+
+/// Shorten the `cmd` array of a `list --json` row as
+/// [`crate::session::truncate_cmd`] does; other fields are left alone.
+fn truncate_row_cmd(row: &mut serde_json::Value, max: usize) {
+    let Some(cmd) = row.get_mut("cmd").and_then(|cmd| cmd.as_array_mut()) else {
+        return;
+    };
+    for arg in cmd {
+        if let serde_json::Value::String(text) = arg {
+            crate::session::truncate_cmd(std::slice::from_mut(text), max);
+        }
+    }
 }
 
 /// The merged `list` of several hosts.
@@ -1039,6 +1064,27 @@ mod tests {
             |peer| peer.0 == name,
             |peer| peer.1.clone(),
         )
+    }
+
+    #[test]
+    fn truncate_row_cmd_shortens_only_long_cmd_strings() {
+        let mut row = serde_json::json!({
+            "id": "abcdefgh",
+            "cmd": ["sh", "-c", "echo one two"],
+            "host": "ts://box",
+        });
+        truncate_row_cmd(&mut row, 4);
+        assert_eq!(
+            row,
+            serde_json::json!({
+                "id": "abcdefgh",
+                "cmd": ["sh", "-c", "echo…"],
+                "host": "ts://box",
+            })
+        );
+        let mut odd = serde_json::json!({"cmd": "not an array"});
+        truncate_row_cmd(&mut odd, 1);
+        assert_eq!(odd, serde_json::json!({"cmd": "not an array"}));
     }
 
     /// `ts://` names resolve only to nodes this node may talk to: another

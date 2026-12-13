@@ -26,11 +26,13 @@ impl Babysit {
     /// Stream the sessions matching `filter`. With `recent` (an age such as
     /// `1d`), only sessions [recent](session::is_recent) within it are
     /// reported, in the snapshot and later; a session once reported stays
-    /// reported.
+    /// reported. With `cmd_max`, every reported session carries a
+    /// [shortened](session::truncate_cmd) `cmd`.
     pub async fn events(
         &self,
         filter: &NamespaceFilter,
         recent: Option<&str>,
+        cmd_max: Option<usize>,
         interval: &str,
     ) -> Result<()> {
         let period = run::parse_interval(interval)?;
@@ -39,10 +41,13 @@ impl Babysit {
         let mut output = tokio::io::stdout();
         emit(&mut output, json!({"type": "hello", "protocol": EVENTS_PROTOCOL, "version": env!("CARGO_PKG_VERSION")})).await?;
 
-        let (mut registry, sessions, _) = Registry::new(filter.clone())
+        let (mut registry, mut sessions, _) = Registry::new(filter.clone())
             .recent(recent)
             .scan(self, true)
             .await?;
+        for session in &mut sessions {
+            session.truncate_cmd(cmd_max);
+        }
         emit(
             &mut output,
             json!({"type": "snapshot", "sessions": sessions}),
@@ -76,7 +81,8 @@ impl Babysit {
             // change made before the request, marked or not.
             let (next, changed, removed) = registry.scan(self, sync.is_some()).await?;
             registry = next;
-            for session in changed {
+            for mut session in changed {
+                session.truncate_cmd(cmd_max);
                 emit(&mut output, json!({"type": "changed", "session": session})).await?;
             }
             for id in removed {

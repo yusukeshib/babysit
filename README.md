@@ -56,7 +56,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | Command | Description |
 | --- | --- |
 | `run` | Wrap a command in a PTY (`babysit -- <cmd>` shorthand; `-d` detached; `--json` prints the id) |
-| `list` (`ls`) | List sessions; `--recent 1d` keeps unfinished ones and those changed within 1d; `--all-hosts` adds every tailnet host |
+| `list` (`ls`) | List sessions; `--recent 1d` keeps unfinished ones and those changed within 1d; `--all-hosts` adds every tailnet host; `--cmd-max BYTES` shortens long `cmd` elements in `--json` (also on `events`) |
 | `status` | Session state and exit code |
 | `log` | Show output; `--tail`, `--grep`, `--follow`, `--since`/`--until` byte ranges, `--skip-json` to elide large JSONL lines, `--skip-partial` to elide the rest of the line `--since` starts in |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |

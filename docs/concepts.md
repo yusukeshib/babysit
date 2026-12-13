@@ -70,6 +70,16 @@ recorded exit) or whose last state change is within `DUR`, so a client can
 skip a long history of finished sessions. `list --json` and `events` include a `namespace` field (`null`
 when unset).
 
+`list --json --cmd-max BYTES` and `events --cmd-max BYTES` shorten the `cmd`
+field for clients that only show a command line: each element longer than
+`BYTES` is cut at a UTF-8 character boundary at or before `BYTES` and gets `…`
+appended, so the array keeps its length (the program and its first arguments
+stay intact) while a long `sh -c` script no longer dominates the output. It
+applies to every row, the `events` snapshot, and every `changed` session,
+locally and over `--host`. Without the flag `cmd` is complete. With
+`list --all-hosts` the rows are shortened locally after merging, so hosts
+running an older babysit still list.
+
 ## Titles
 
 `run --title TEXT` gives a session a human-readable title; `babysit title -s

@@ -321,6 +321,7 @@ async fn run() -> Result<()> {
             ns,
             recent,
             json,
+            cmd_max,
             all_hosts: true,
             ..
         } => {
@@ -338,11 +339,13 @@ async fn run() -> Result<()> {
                     session::parse_age(&recent)?;
                     args.extend(["--recent".to_string(), recent]);
                 }
-                babysit::tailnet::serve::list_all_hosts(&bs, args, json).await
+                // `--cmd-max` is applied to the merged rows here rather than
+                // forwarded, so that hosts running an older babysit still list.
+                babysit::tailnet::serve::list_all_hosts(&bs, args, json, cmd_max).await
             }
             #[cfg(not(feature = "tailnet"))]
             {
-                let _ = (ns, recent, json);
+                let _ = (ns, recent, json, cmd_max);
                 bail!("built without the tailnet feature");
             }
         }
@@ -350,10 +353,14 @@ async fn run() -> Result<()> {
             ns,
             recent,
             json,
+            cmd_max,
             watch,
             interval,
             all_hosts: false,
-        } => bs.list(&ns.filter()?, recent, json, watch, interval).await,
+        } => {
+            bs.list(&ns.filter()?, recent, json, cmd_max, watch, interval)
+                .await
+        }
         cli::Command::Hosts { json } => {
             #[cfg(feature = "tailnet")]
             {
@@ -368,9 +375,10 @@ async fn run() -> Result<()> {
         cli::Command::Events {
             ns,
             recent,
+            cmd_max,
             interval,
         } => {
-            bs.events(&ns.filter()?, recent.as_deref(), &interval)
+            bs.events(&ns.filter()?, recent.as_deref(), cmd_max, &interval)
                 .await?;
             // tokio's stdin reader is a blocking thread that would keep the
             // process alive until the client closes stdin; a stream that ended

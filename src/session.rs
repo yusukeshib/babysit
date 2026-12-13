@@ -224,7 +224,31 @@ impl SessionInfo {
     }
 }
 
+/// Shorten every element of `cmd` longer than `max` bytes: cut at the last
+/// UTF-8 character boundary at or before `max` and append `…`. The number of
+/// elements is kept, so a client can still tell the program and its first
+/// arguments (`list --cmd-max`, `events --cmd-max`).
+pub fn truncate_cmd(cmd: &mut [String], max: usize) {
+    for arg in cmd {
+        if arg.len() > max {
+            let mut end = max;
+            while !arg.is_char_boundary(end) {
+                end -= 1;
+            }
+            arg.truncate(end);
+            arg.push('…');
+        }
+    }
+}
+
 impl SessionInfo {
+    /// Shortens [`Self::cmd`] as [`truncate_cmd`] does, when `max` is set.
+    pub fn truncate_cmd(&mut self, max: Option<usize>) {
+        if let Some(max) = max {
+            truncate_cmd(&mut self.cmd, max);
+        }
+    }
+
     /// Records whether the owner is alive, keeping `status` consistent.
     pub(crate) fn set_alive(&mut self, alive: bool) {
         self.alive = alive;
@@ -1111,6 +1135,31 @@ mod tests {
         let note = read_note(&bs, "n").await.unwrap();
         assert!(messages.contains(&note), "torn note");
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn truncate_cmd_cuts_long_elements_at_a_char_boundary() {
+        let mut cmd = vec![
+            "bash".to_string(),
+            "-c".to_string(),
+            "echo hello world".to_string(),
+            // `é` is 2 bytes at 4..6, so a cut at 5 falls inside it.
+            "abcdéfgh".to_string(),
+            "12345".to_string(),
+            String::new(),
+        ];
+        truncate_cmd(&mut cmd, 5);
+        assert_eq!(
+            cmd,
+            ["bash", "-c", "echo …", "abcd…", "12345", ""],
+            "elements of at most 5 bytes are kept and the count is unchanged"
+        );
+        let mut cmd = vec!["あいう".to_string()];
+        truncate_cmd(&mut cmd, 0);
+        assert_eq!(cmd, ["…"]);
+        let mut cmd = vec!["あいう".to_string()];
+        truncate_cmd(&mut cmd, 7);
+        assert_eq!(cmd, ["あい…"]);
     }
 
     #[test]

@@ -176,6 +176,118 @@ fn list_recent_keeps_unfinished_and_recently_changed_sessions() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Give session `id` a command whose script is long (and not ASCII, so that a
+/// cut must find a character boundary).
+fn write_long_cmd(home: &Path, id: &str) {
+    let path = home.join(".babysit/sessions").join(id).join("meta.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["cmd"] = json!(["bash", "-c", format!("e{}", "é".repeat(1000))]);
+    fs::write(&path, meta.to_string()).unwrap();
+}
+
+/// `--cmd-max 4` of [`write_long_cmd`]'s command: `e` and the one whole `é`
+/// that fit in 4 bytes, then `…`.
+fn short_cmd() -> Value {
+    json!(["bash", "-c", "eé…"])
+}
+
+fn row<'a>(rows: &'a Value, id: &str) -> &'a Value {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn list_cmd_max_shortens_long_cmd_elements_locally_and_over_ssh() {
+    let root = temp_root("list-cmd-max");
+    let mut live = sample_home(&root);
+    write_long_cmd(&root.join("home"), "old-live");
+
+    let full = run(&root, &["list", "--json"]);
+    let rows: Value = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(
+        row(&rows, "old-live")["cmd"][2].as_str().unwrap().len(),
+        2001
+    );
+
+    for host in [None, Some("user@fake")] {
+        let mut args = Vec::new();
+        if let Some(host) = host {
+            args.extend(["--host", host]);
+        }
+        args.extend(["list", "--json", "--cmd-max", "4"]);
+        let output = run(&root, &args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(row(&rows, "old-live")["cmd"], short_cmd(), "host {host:?}");
+        // Elements within the limit (`cmd`) are unchanged.
+        assert_eq!(row(&rows, "old-dead")["cmd"], json!(["cmd", "old-…"]));
+    }
+
+    live.kill().unwrap();
+    live.wait().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn events_cmd_max_shortens_snapshots_and_changes_locally_and_over_ssh() {
+    let root = temp_root("events-cmd-max");
+    let home = root.join("home");
+    let mut live = sample_home(&root);
+    write_long_cmd(&home, "old-live");
+    for host in [None, Some("user@fake")] {
+        let mut events = command(&root);
+        if let Some(host) = host {
+            events.args(["--host", host]);
+        }
+        let mut child = events
+            .args(["events", "--cmd-max", "4", "--interval", "1h"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut next =
+            || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+        assert_eq!(next()["type"], "hello");
+        let snapshot = next();
+        assert_eq!(snapshot["type"], "snapshot");
+        let sessions = &snapshot["sessions"];
+        assert_eq!(
+            row(sessions, "old-live")["cmd"],
+            short_cmd(),
+            "host {host:?}"
+        );
+        assert_eq!(row(sessions, "old-dead")["cmd"], json!(["cmd", "old-…"]));
+
+        // A change is reported with the same shortened `cmd`.
+        fs::write(
+            home.join(".babysit/sessions/old-live/note"),
+            format!("note for {host:?}"),
+        )
+        .unwrap();
+        use std::io::Write as _;
+        writeln!(input, r#"{{"sync":1}}"#).unwrap();
+        let changed = next();
+        assert_eq!(changed["type"], "changed", "{changed}");
+        assert_eq!(changed["session"]["id"], "old-live");
+        assert_eq!(changed["session"]["cmd"], short_cmd(), "host {host:?}");
+        assert_eq!(next(), json!({"type": "synced", "sync": 1}));
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+    live.kill().unwrap();
+    live.wait().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn events_recent_filters_the_snapshot_locally_and_over_ssh() {
     let root = temp_root("events");

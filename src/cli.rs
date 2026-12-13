@@ -224,6 +224,11 @@ pub enum Command {
         recent: Option<String>,
         #[arg(long)]
         json: bool,
+        /// With --json: cut each `cmd` element longer than BYTES at a UTF-8
+        /// character boundary at or before BYTES and append `…`; the `cmd`
+        /// array keeps its length. Without this flag `cmd` is complete
+        #[arg(long, value_name = "BYTES")]
+        cmd_max: Option<usize>,
         /// Continuously refresh the list in place (like `watch`), until
         /// interrupted with Ctrl-C. Ignored with --json.
         #[arg(short = 'w', long)]
@@ -251,6 +256,11 @@ pub enum Command {
         /// removal still stream after it ages out
         #[arg(long, value_name = "DUR")]
         recent: Option<String>,
+        /// Cut each `cmd` element longer than BYTES at a UTF-8 character
+        /// boundary at or before BYTES and append `…`, in the snapshot and
+        /// every `changed` session; the `cmd` array keeps its length
+        #[arg(long, value_name = "BYTES")]
+        cmd_max: Option<usize>,
         /// Registry scan interval (e.g. 200ms, 2s)
         #[arg(long, default_value = "200ms", value_name = "DUR")]
         interval: String,
