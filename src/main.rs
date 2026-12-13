@@ -570,7 +570,10 @@ async fn run() -> Result<()> {
                         babysit::run::catch_sigpipe();
                         serve::run(&bs, hostname).await
                     }
-                    Some(cli::ServeAction::Install) => service::install(&bs),
+                    Some(cli::ServeAction::Install) => service::install(&bs, hostname),
+                    Some(action) if hostname.is_some() => {
+                        bail!("--hostname applies to `serve` and `serve install`, not {action:?}")
+                    }
                     Some(cli::ServeAction::Uninstall) => service::uninstall(),
                     Some(cli::ServeAction::Status) => service::status(&bs).await,
                 }
