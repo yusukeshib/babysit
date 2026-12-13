@@ -21,7 +21,7 @@ export class RegistryChannel<T extends { id: string }> {
 	private failure = "registry connection closed";
 
 	constructor(command: string, args: string[], env: NodeJS.ProcessEnv) {
-		// Own a process group so closing also stops the SSH transport grandchild.
+		// Own a process group so closing also stops any transport grandchild.
 		const child = this.child = spawn(command, args, { env, stdio: "pipe", detached: process.platform !== "win32" });
 		// A background observer must never keep the host process alive.
 		child.unref();

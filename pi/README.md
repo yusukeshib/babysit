@@ -130,7 +130,7 @@ that host is not asked again until Pi restarts.
 ## One model for every host
 
 Every session lives in the default babysit registry of its host (this machine
-when `host` is omitted or `"local"`, otherwise an SSH host), in the babysit
+when `host` is omitted or `"local"`, otherwise a tailnet host `ts://<name>`), in the babysit
 namespace `pi/<pi-session-id>`. Every operation is the same babysit command,
 `babysit [--host H] <command> -s ID`, so status, waits, logs, search, kill and
 failure handling behave identically on every host. A registry is shared by
@@ -164,40 +164,40 @@ Subagents use the same registries and commands, so `host` works for them too:
   `babysit log --raw --follow --since N` per running subagent. Results show
   `babysit [--host …] log -s … --raw` as the log locator.
 
-## Remote processes over SSH
+## Remote processes over the tailnet
 
-Install `babysit` 0.16.0 or newer on both machines, and configure
-non-interactive SSH access. Remote subagents also need `pi` on the host's
+Install `babysit` 0.37.0 or newer on both machines and run `babysit serve` on
+each, logged in to the same tailnet (see babysit's
+[docs/hosts.md](../docs/hosts.md)). A remote host is `ts://<name>`. Remote subagents also need `pi` on the host's
 `PATH` (with its own model credentials) and pi-babysit 0.12.0 or newer installed
 there; an older remote pi-babysit still runs the subagent, but it is not
 self-reaped (the absolute `timeout` still applies). An older remote babysit is reported as such.
-SSH aliases, keys, known hosts, and ProxyJump are handled by babysit/SSH;
 pi-babysit does not install remote software or copy credentials.
 
 ```text
-babysit_run { description: "Run tests on Linux", host: "yusuke-t4", cwd: "/home/yusuke/project", command: "bun test", foreground: true, timeout: "10m", returnLines: 30 }
-babysit_run { description: "Open a remote Python REPL", host: "user@server", command: "python3 -i", name: "remote-repl", timeout: "none", continueAfterStart: true }
+babysit_run { description: "Run tests on Linux", host: "ts://yusuke-t4", cwd: "/home/yusuke/project", command: "bun test", foreground: true, timeout: "10m", returnLines: 30 }
+babysit_run { description: "Open a remote Python REPL", host: "ts://server", command: "python3 -i", name: "remote-repl", timeout: "none", continueAfterStart: true }
 babysit_check { description: "Read the remote REPL screen", id: "remote-repl", screen: true }
 babysit_send { description: "Evaluate a value in the remote REPL", id: "remote-repl", text: "print(42)" }
 babysit_kill { description: "Close the remote REPL", id: "remote-repl" }
-babysit_run { description: "Review the Linux build", host: "yusuke-t4", cwd: "/home/yusuke/project", profile: "subagent", task: "Find why the build fails", foreground: true }
+babysit_run { description: "Review the Linux build", host: "ts://yusuke-t4", cwd: "/home/yusuke/project", profile: "subagent", task: "Find why the build fails", foreground: true }
 ```
 
 What differs between hosts are facts of the host, not code paths. `cwd`
-defaults to Pi's cwd on this machine and to the login home on an SSH host,
-**never** the local checkout. Commands run in `$SHELL` here and POSIX `sh` on an
-SSH host. Pi metadata environment values are passed as `--env` arguments
+defaults to Pi's cwd on this machine and to the login home on a remote host,
+**never** the local checkout. Commands run in `$SHELL` here and POSIX `sh` on a
+remote host. Pi metadata environment values are passed as `--env` arguments
 (visible in process listings, so never pass secrets that way); the local
-`PI_SESSION_FILE` path is not forwarded to SSH hosts. A subagent runs `pi`
+`PI_SESSION_FILE` path is not forwarded to remote hosts. A subagent runs `pi`
 from the host's `PATH` with that host's Pi configuration.
 
 Sessions outside the Pi session's namespace (including manual sessions) are
 never listed, adopted, or killed. Resume the same Pi session to reconnect.
 Remote logs stay on the host and are never deleted by pi-babysit.
 
-A registry connection failure (for example SSH) is **unknown status**, not
-process exit. Workers may survive disconnects. If the reply to a launch on an
-SSH host is lost (exit 255), the registry decides whether the worker exists; a
+A registry connection failure (for example a network outage) is **unknown status**, not
+process exit. Workers may survive disconnects. If the reply to a launch on a
+remote host is lost (exit 255), the registry decides whether the worker exists; a
 failed launch is reported with a `babysit … status` command for inspecting the
 host, and nothing is persisted. A command babysit could not start (for example
 a missing working directory) is reported as a failed launch with babysit's
@@ -339,7 +339,7 @@ on every host:
 ## Execution timeouts
 
 Commands default to an absolute **60s execution timeout**, in both foreground
-and background mode, locally and over SSH. Subagents retain their **15m**
+and background mode, locally and on remote hosts. Subagents retain their **15m**
 default. The babysit supervisor terminates the process when its deadline is
 reached; a foreground call then returns the terminal result to the agent rather
 than waiting forever. This is an execution limit, not an output-inactivity

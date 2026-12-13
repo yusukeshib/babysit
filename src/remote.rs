@@ -10,10 +10,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
@@ -36,37 +34,10 @@ pub fn print_info() -> Result<()> {
     Ok(())
 }
 
-/// Single-quote `value` for a POSIX shell. sshd runs the remote command line
-/// through the user's login shell, so the ssh transport requires a POSIX
-/// login shell (see docs/hosts.md): fish and csh/tcsh read backslashes and
-/// newlines inside single quotes differently.
-pub fn shell_quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".into();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn remote_command(args: &[String]) -> String {
-    remote_command_with_term(args, std::env::var("TERM").ok().as_deref())
-}
-
-fn remote_command_with_term(args: &[String], term: Option<&str>) -> String {
-    let command = std::iter::once("babysit")
-        .chain(args.iter().map(String::as_str))
-        .map(shell_quote)
-        .collect::<Vec<_>>()
-        .join(" ");
-    match term.filter(|value| !value.is_empty()) {
-        Some(value) => format!("TERM={} {command}", shell_quote(value)),
-        None => command,
-    }
-}
-
 /// Whether a remote babysit command gets this process's stdin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteStdin {
-    /// Relay stdin to the remote command (ssh's default).
+    /// Relay stdin to the remote command.
     Forward,
     /// Never read local stdin; the remote command sees EOF at once (`ssh -n`).
     /// Reading a terminal from a background process group stops the process
@@ -83,7 +54,7 @@ pub fn remote_stdin(args: &[String]) -> RemoteStdin {
     let argv = std::iter::once("babysit".to_string()).chain(args.iter().cloned());
     match crate::cli::Cli::try_parse_from(argv) {
         Ok(cli) => command_stdin(&cli.command),
-        // Not a command this version knows: keep ssh's default.
+        // Not a command this version knows: relay stdin, in case it reads it.
         Err(_) => RemoteStdin::Forward,
     }
 }
@@ -147,84 +118,97 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
     }
 }
 
-/// The transport command for `host`: the `__tailnet-exec` helper for
-/// `ts://<name>`, ssh otherwise. Both relay stdio and exit with the remote
-/// babysit's code, or 255 on a transport failure. A command that does not
-/// read stdin ([`remote_stdin`]) gets it from /dev/null and the transport
-/// closes the remote stdin at once; otherwise stdin is inherited.
-fn host_command(host: &str, args: &[String]) -> Result<Command> {
-    let stdin = remote_stdin(args);
-    let mut command = match host.strip_prefix("ts://") {
-        Some(name) => tailnet_command(name, args, stdin)?,
-        None => ssh_command(host, args, stdin)?,
-    };
-    match stdin {
-        RemoteStdin::Forward => command.stdin(Stdio::inherit()),
-        RemoteStdin::Closed => command.stdin(Stdio::null()),
-    };
-    Ok(command)
-}
+/// Exit code of a remote call that failed in transport (as ssh's).
+pub const TRANSPORT_FAILURE: i32 = 255;
 
-fn tailnet_command(name: &str, args: &[String], stdin: RemoteStdin) -> Result<Command> {
+/// How long [`capture`] waits for a remote call. The local serve answers a
+/// dial within 18 seconds, so a call that cannot connect reports why first.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The tailnet name of a remote `host` (`ts://<name>` -> `<name>`), the only
+/// remote form `--host` takes.
+pub fn tailnet_name(host: &str) -> Result<&str> {
+    let Some(name) = host.strip_prefix("ts://") else {
+        bail!(
+            "unknown host `{host}`: use `local` or `ts://<name>` (SSH hosts are no longer supported)"
+        );
+    };
     if name.is_empty() || name.contains('/') || name.starts_with('-') {
         bail!("tailnet host must be `ts://<name>`");
     }
+    Ok(name)
+}
+
+/// Run `babysit <args>` on `host` in this process (see
+/// [`crate::tailnet::serve::exec_remote`]): the remote exit code, or
+/// [`TRANSPORT_FAILURE`] after a transport failure, reported on `stderr`. An
+/// invalid host fails before anything is contacted.
+async fn exec<I, O, E>(
+    bs: &Babysit,
+    host: &str,
+    args: &[String],
+    stdin: Option<I>,
+    stdout: O,
+    stderr: E,
+) -> Result<i32>
+where
+    I: tokio::io::AsyncRead + Unpin + Send + 'static,
+    O: tokio::io::AsyncWrite + Unpin,
+    E: tokio::io::AsyncWrite + Unpin,
+{
+    let name = tailnet_name(host)?;
     #[cfg(feature = "tailnet")]
     {
-        let mut command = Command::new(crate::tailnet::stable_exe());
-        command.arg("__tailnet-exec").arg(name);
-        if stdin == RemoteStdin::Closed {
-            command.arg("--no-stdin");
-        }
-        command.arg("--").args(args);
-        Ok(command)
+        Ok(
+            crate::tailnet::serve::exec_remote(bs, name, args.to_vec(), stdin, stdout, stderr)
+                .await,
+        )
     }
     #[cfg(not(feature = "tailnet"))]
     {
-        let _ = (args, stdin);
+        let _ = (bs, name, args, stdin, stdout, stderr);
         bail!("`ts://` hosts need babysit built with the tailnet feature");
     }
 }
 
-fn ssh_command(host: &str, args: &[String], stdin: RemoteStdin) -> Result<Command> {
-    validate_host(host)?;
-    let ssh = std::env::var_os("BABYSIT_SSH").unwrap_or_else(|| "ssh".into());
-    let mut command = Command::new(ssh);
-    command.arg("-T");
-    if stdin == RemoteStdin::Closed {
-        command.arg("-n");
-    }
-    command
-        .arg("-o")
-        .arg("ServerAliveInterval=3")
-        .arg("-o")
-        .arg("ServerAliveCountMax=2")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("--")
-        .arg(host)
-        .arg(remote_command(args));
-    Ok(command)
+/// What a remote call printed, and how it exited.
+#[derive(Debug, Clone)]
+pub struct RemoteOutput {
+    /// The remote exit code, or [`TRANSPORT_FAILURE`].
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
-fn validate_host(host: &str) -> Result<()> {
-    if host.is_empty() || host.starts_with('-') {
-        bail!("SSH host must be non-empty and must not begin with `-`");
+impl RemoteOutput {
+    pub fn success(&self) -> bool {
+        self.code == 0
     }
-    Ok(())
 }
 
-pub async fn verify(host: &str) -> Result<RemoteInfo> {
-    let mut command = host_command(host, &["__remote-info".into()])?;
-    command.stdin(Stdio::null()).kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(20), command.output())
-        .await
-        .context("timed out checking remote babysit compatibility")?
-        .context("starting the remote transport")?;
-    if !output.status.success() {
+impl From<std::process::Output> for RemoteOutput {
+    /// A local process's output; a signal death counts as a transport
+    /// failure, as nothing tells how far the command got.
+    fn from(output: std::process::Output) -> Self {
+        Self {
+            code: output.status.code().unwrap_or(TRANSPORT_FAILURE),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }
+    }
+}
+
+pub async fn verify(bs: &Babysit, host: &str) -> Result<RemoteInfo> {
+    let output = tokio::time::timeout(
+        CAPTURE_TIMEOUT,
+        capture_output(bs, host, &["__remote-info".into()]),
+    )
+    .await
+    .context("timed out checking remote babysit compatibility")??;
+    if !output.success() {
         bail!(
             "remote compatibility check failed (exit {}): {}",
-            output.status,
+            output.code,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -240,27 +224,36 @@ pub async fn verify(host: &str) -> Result<RemoteInfo> {
     Ok(info)
 }
 
-pub async fn proxy(host: &str, args: &[String]) -> Result<i32> {
-    let status = host_command(host, args)?
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await
-        .context("starting the remote transport")?;
-    Ok(status.code().unwrap_or(255))
+/// Run `babysit <args>` on `host` with this process's stdio: stdin only for
+/// a command that reads it ([`remote_stdin`]). Returns the remote exit code,
+/// or [`TRANSPORT_FAILURE`].
+pub async fn proxy(bs: &Babysit, host: &str, args: &[String]) -> Result<i32> {
+    let stdin = match remote_stdin(args) {
+        RemoteStdin::Forward => Some(tokio::io::stdin()),
+        RemoteStdin::Closed => None,
+    };
+    exec(
+        bs,
+        host,
+        args,
+        stdin,
+        tokio::io::stdout(),
+        tokio::io::stderr(),
+    )
+    .await
 }
 
 /// The remote session's current raw-log size (`status --json` `output_bytes`),
 /// for `attach --from-now`.
-pub async fn output_end(host: &str, id: &str) -> Result<u64> {
+pub async fn output_end(bs: &Babysit, host: &str, id: &str) -> Result<u64> {
     let args = vec![
         "status".into(),
         "--session".into(),
         id.into(),
         "--json".into(),
     ];
-    let output = capture(host, &args).await?;
-    if !output.status.success() {
+    let output = capture(bs, host, &args).await?;
+    if !output.success() {
         bail!(
             "remote status failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -273,18 +266,36 @@ pub async fn output_end(host: &str, id: &str) -> Result<u64> {
         .context("remote status has no output_bytes")
 }
 
-pub async fn capture(host: &str, args: &[String]) -> Result<std::process::Output> {
-    let mut command = host_command(host, args)?;
-    command.stdin(Stdio::null()).kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(20), command.output())
+/// Run `babysit <args>` on `host` without stdin and collect its output,
+/// giving up after 20 seconds (which ends the remote command too).
+pub async fn capture(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
+    tokio::time::timeout(CAPTURE_TIMEOUT, capture_output(bs, host, args))
         .await
         .context("timed out waiting for remote babysit")?
-        .context("starting the remote transport")
+}
+
+async fn capture_output(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = exec(
+        bs,
+        host,
+        args,
+        None::<tokio::io::Empty>,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await?;
+    Ok(RemoteOutput {
+        code,
+        stdout,
+        stderr,
+    })
 }
 
 /// After an ambiguous create transport failure, query the caller-chosen ID for
 /// a bounded period. This never retries `run`, so it cannot duplicate work.
-pub async fn confirm_session(host: &str, id: &str) -> Result<bool> {
+pub async fn confirm_session(bs: &Babysit, host: &str, id: &str) -> Result<bool> {
     let args = vec![
         "status".into(),
         "--session".into(),
@@ -292,8 +303,8 @@ pub async fn confirm_session(host: &str, id: &str) -> Result<bool> {
         "--json".into(),
     ];
     for attempt in 0..10 {
-        let output = capture(host, &args).await?;
-        if output.status.success() {
+        let output = capture(bs, host, &args).await?;
+        if output.success() {
             return Ok(true);
         }
         if attempt < 9 {
@@ -520,15 +531,61 @@ where
     }
 }
 
-fn spawn_bridge(host: &str, id: &str) -> Result<Child> {
+/// Bytes buffered in each direction between an attach client and its
+/// bridge's exec client.
+const BRIDGE_PIPE: usize = 64 * 1024;
+
+/// A remote `__remote-bridge` running for an attach client: its stdin and
+/// stdout, relayed by an exec client in a task of its own (its stderr is
+/// this process's). Dropping it ends the connection, and the remote serve
+/// hangs up the bridge. Once the connection has ended, `output` reads EOF
+/// and writes to `input` fail.
+struct Bridge {
+    input: tokio::io::DuplexStream,
+    output: tokio::io::DuplexStream,
+    connection: BridgeConnection,
+}
+
+/// The task relaying a [`Bridge`]: ended when dropped or killed.
+struct BridgeConnection(tokio::task::JoinHandle<()>);
+
+impl BridgeConnection {
+    /// End the connection now.
+    fn kill(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for BridgeConnection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_bridge(bs: &Babysit, host: &str, id: &str) -> Result<Bridge> {
+    // An invalid host fails here rather than as a lost connection.
+    tailnet_name(host)?;
     let args = vec!["__remote-bridge".into(), "--session".into(), id.into()];
-    host_command(host, &args)?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .context("starting the remote attach bridge")
+    let (input, remote_stdin) = tokio::io::duplex(BRIDGE_PIPE);
+    let (remote_stdout, output) = tokio::io::duplex(BRIDGE_PIPE);
+    let (bs, host) = (bs.clone(), host.to_owned());
+    let task = tokio::spawn(async move {
+        // The pipes close when the call ends, whichever way it ends.
+        let _ = exec(
+            &bs,
+            &host,
+            &args,
+            Some(remote_stdin),
+            remote_stdout,
+            tokio::io::stderr(),
+        )
+        .await;
+    });
+    Ok(Bridge {
+        input,
+        output,
+        connection: BridgeConnection(task),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -699,10 +756,10 @@ impl Loss {
     }
 }
 
-/// Writes to a bridge that died must fail with EPIPE, so the attach
-/// reconnects (and keeps the input it could not send), instead of SIGPIPE
+/// A write to a closed stdout must fail with EPIPE instead of SIGPIPE
 /// killing the client with the terminal still in raw mode. A no-op handler
-/// rather than SIG_IGN: exec resets it, so the transport keeps the default.
+/// rather than SIG_IGN: exec resets it, so commands started from here keep
+/// the default.
 fn survive_broken_pipes() {
     extern "C" fn ignore(_: nix::libc::c_int) {}
     use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
@@ -718,7 +775,13 @@ fn survive_broken_pipes() {
 /// Attach to a remote session. `since`: start at this raw-log offset instead
 /// of replaying the backlog (later reconnects resume from the last offset
 /// either way).
-pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u64>) -> Result<i32> {
+pub async fn attach_in(
+    bs: &Babysit,
+    host: &str,
+    id: String,
+    reconnect: bool,
+    since: Option<u64>,
+) -> Result<i32> {
     struct TerminalCleanup(bool);
     impl Drop for TerminalCleanup {
         fn drop(&mut self) {
@@ -773,16 +836,12 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
     let mut unsent: VecDeque<Vec<u8>> = VecDeque::new();
 
     loop {
-        let mut child = spawn_bridge(host, &id)?;
+        let Bridge {
+            input: mut child_in,
+            output: child_out,
+            connection: mut child,
+        } = spawn_bridge(bs, host, &id)?;
         let loss = 'connection: {
-            let mut child_in = child
-                .stdin
-                .take()
-                .context("remote attach bridge stdin unavailable")?;
-            let child_out = child
-                .stdout
-                .take()
-                .context("remote attach bridge stdout unavailable")?;
             let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
             let hello = serde_json::to_vec(&Request::Attach {
                 cols,
@@ -844,7 +903,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                     // queued. Drain them too: nothing typed before readiness may
                     // leak into the resumed program, but detach must still work.
                     if interactive && discard_queued_input(&mut stdin_rx, &mut filter) {
-                        let _ = child.kill().await;
+                        child.kill();
                         attach::restore_terminal_modes();
                         cleanup.0 = false;
                         return Ok(0);
@@ -854,7 +913,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                     }
                 }
                 Ok(Ok((2, _))) => {
-                    let _ = child.kill().await;
+                    child.kill();
                     if reconnect_status.take().is_some() && visual_reconnect {
                         clear_reconnect_display();
                     }
@@ -926,16 +985,16 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                             resumable = false;
                         }
                         Ok(Some((S_ERROR, payload))) => {
-                            let _ = child.kill().await;
+                            child.kill();
                             bail!("remote attach failed: {}", String::from_utf8_lossy(&payload));
                         }
                         Ok(Some((S_EXIT, payload))) => {
-                            let _ = child.kill().await;
+                            child.kill();
                             cleanup.0 = false;
                             return Ok(attach::parse_exit(&payload));
                         }
                         Ok(Some((S_DETACHED, _))) => {
-                            let _ = child.kill().await;
+                            child.kill();
                             attach::restore_terminal_modes();
                             cleanup.0 = false;
                             return Ok(0);
@@ -961,7 +1020,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
                             ));
                         }
                         if detach {
-                            let _ = child.kill().await;
+                            child.kill();
                             attach::restore_terminal_modes();
                             cleanup.0 = false;
                             return Ok(0);
@@ -1004,7 +1063,7 @@ pub async fn attach_in(host: &str, id: String, reconnect: bool, since: Option<u6
         };
 
         // The connection is lost: resume it, or fail.
-        let _ = child.kill().await;
+        child.kill();
         if !established_once {
             return Err(loss.initial.unwrap_or(loss.fatal));
         }
@@ -1217,54 +1276,41 @@ mod tests {
     }
 
     #[test]
-    fn quotes_shell_arguments() {
-        assert_eq!(shell_quote(""), "''");
-        assert_eq!(shell_quote("hello world"), "'hello world'");
-        assert_eq!(shell_quote("a'b;$HOME"), "'a'\\''b;$HOME'");
+    fn remote_hosts_are_tailnet_hosts_only() {
+        assert_eq!(tailnet_name("ts://box").unwrap(), "box");
+        assert_eq!(tailnet_name("ts://yusuke-t4-3").unwrap(), "yusuke-t4-3");
+        for host in ["user@host", "ssh-alias", "", "-oProxyCommand=bad"] {
+            let error = tailnet_name(host).unwrap_err().to_string();
+            assert!(error.contains("ts://<name>"), "{host}: {error}");
+        }
+        for host in ["ts://", "ts://a/b", "ts://-x"] {
+            assert!(tailnet_name(host).is_err(), "{host}");
+        }
     }
 
-    #[test]
-    fn forwards_terminal_type_to_remote_commands() {
-        let args = vec!["run".into(), "echo $TERM".into()];
-        assert_eq!(
-            remote_command_with_term(&args, Some("xterm-256color")),
-            "TERM='xterm-256color' 'babysit' 'run' 'echo $TERM'"
-        );
-        assert_eq!(
-            remote_command_with_term(&args, Some("x'; touch /tmp/nope; echo '")),
-            "TERM='x'\\''; touch /tmp/nope; echo '\\''' 'babysit' 'run' 'echo $TERM'"
-        );
-        assert_eq!(
-            remote_command_with_term(&args, None),
-            "'babysit' 'run' 'echo $TERM'"
-        );
-        assert_eq!(
-            remote_command_with_term(&args, Some("")),
-            "'babysit' 'run' 'echo $TERM'"
-        );
-    }
-
-    #[test]
-    fn ssh_commands_bound_silent_connections_and_connection_attempts() {
-        let command = ssh_command("devbox", &["status".into()], RemoteStdin::Forward).unwrap();
-        let args = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            &args[..7],
-            [
-                "-T",
-                "-o",
-                "ServerAliveInterval=3",
-                "-o",
-                "ServerAliveCountMax=2",
-                "-o",
-                "ConnectTimeout=5",
-            ]
-        );
+    /// Once a bridge's connection has ended (here: no local serve to dial),
+    /// its output ends and input is refused rather than silently taken, so
+    /// an attach keeps piped input it could not send for the next connection.
+    #[tokio::test]
+    async fn a_bridge_whose_connection_ended_refuses_input() {
+        use tokio::io::AsyncReadExt;
+        let dir = replay_dir();
+        let bs = Babysit::new(&dir).with_sockets_dir(dir.join("sockets"));
+        let Bridge {
+            mut input,
+            mut output,
+            mut connection,
+        } = spawn_bridge(&bs, "ts://box", "s1").unwrap();
+        let mut read = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), output.read_to_end(&mut read))
+            .await
+            .expect("the bridge output did not end")
+            .unwrap();
+        assert!(read.is_empty());
+        (&mut connection.0).await.unwrap();
+        assert!(input.write_all(b"input\n").await.is_err());
+        assert!(spawn_bridge(&bs, "user@host", "s1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn argv(args: &[&str]) -> Vec<String> {
@@ -1305,46 +1351,13 @@ mod tests {
             (&["wait-idle", "-s", "s1"], Closed),
             (&["kill", "-s", "s1"], Closed),
             (&["title", "-s", "s1", "--", "-t"], Closed),
-            // Unknown to this version (or not parseable): ssh's default.
+            // Unknown to this version (or not parseable): relay stdin.
             (&["future-command"], Forward),
             (&[], Forward),
         ];
         for (args, expected) in cases {
             assert_eq!(remote_stdin(&argv(args)), *expected, "{args:?}");
         }
-    }
-
-    #[test]
-    fn closed_stdin_transports_never_read_local_input() {
-        let args = |command: &Command| {
-            command
-                .as_std()
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
-        let list = host_command("devbox", &argv(&["list", "--json"])).unwrap();
-        assert_eq!(args(&list)[..2], ["-T", "-n"]);
-        let events = host_command("devbox", &argv(&["events"])).unwrap();
-        assert!(!args(&events).iter().any(|arg| arg == "-n"));
-        #[cfg(feature = "tailnet")]
-        {
-            let list = host_command("ts://box", &argv(&["list", "--json"])).unwrap();
-            assert_eq!(
-                args(&list)[..4],
-                ["__tailnet-exec", "box", "--no-stdin", "--"]
-            );
-            let events = host_command("ts://box", &argv(&["events"])).unwrap();
-            assert_eq!(args(&events)[..3], ["__tailnet-exec", "box", "--"]);
-        }
-    }
-
-    #[test]
-    fn validates_direct_ssh_destinations() {
-        assert!(validate_host("user@host").is_ok());
-        assert!(validate_host("ssh-alias").is_ok());
-        assert!(validate_host("").is_err());
-        assert!(validate_host("-oProxyCommand=bad").is_err());
     }
 
     #[test]

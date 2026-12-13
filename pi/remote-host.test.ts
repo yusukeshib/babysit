@@ -112,7 +112,7 @@ const legacy=meta(id); delete legacy.description; fs.writeFileSync(process.env.P
 const bad=await call('run',{host:'--help',command:'true'}); assert(bad.isError); const sub=await call('run',{host:'alpha',profile:'subagent',task:'x',description:'Start a remote subagent'}); assert(sub.isError&&!JSON.stringify(sub).includes('not supported'),JSON.stringify(sub));
 const gc=gcBabysitRoots({rootBase:${JSON.stringify(dir)},currentRoot:'none',olderThanMs:0,dryRun:false,now:Date.now()+100000}); assert(fs.existsSync(process.env.PI_BABYSIT_DIR)); assert(gc.skippedLive.includes('root'));
 const terminalRoot=${JSON.stringify(dir)}+'/terminal'; fs.mkdirSync(terminalRoot+'/meta',{recursive:true}); fs.writeFileSync(terminalRoot+'/meta/x.json',JSON.stringify({kind:'process',host:'alpha',remoteId:'owned',remoteTerminalState:'exited'})); assert(gcBabysitRoots({rootBase:${JSON.stringify(dir)},currentRoot:'none',olderThanMs:0,dryRun:false,now:Date.now()+100000}).deleted.includes('terminal'));
-assert.throws(()=>validateProcessHost('host name')); validateProcessHost('user@host');
+assert.throws(()=>validateProcessHost('host name')); validateProcessHost('user@host'); validateProcessHost('ts://yusuke-t4'); assert.throws(()=>validateProcessHost('ts://a b'));
 assert(!read().calls.some(c=>c.args.includes('-s')&&c.args[c.args.indexOf('-s')+1]==='manual'));
 // Reconnect through session_start with persisted metadata, then prove an SSH
 // outage cannot notify and a recovered terminal observation can notify once.

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
     arg_required_else_help = true,
 )]
 pub struct Cli {
-    /// Run on another host: an SSH destination (user@host or SSH config alias),
-    /// or `ts://<name>` for a tailnet host running `babysit serve` (default: local)
+    /// Run on another host: `ts://<name>` for a tailnet host running
+    /// `babysit serve` (default: local)
     #[arg(long, global = true, default_value = "local", value_name = "HOST")]
     pub host: String,
 
@@ -123,7 +123,8 @@ pub enum Command {
         #[command(flatten)]
         sel: SessionSel,
     },
-    /// Internal: ssh stand-in for `--host ts://<name>`
+    /// Internal: run a command on `ts://<name>` with this process's stdio
+    /// (kept for babysit processes started before 0.37.0)
     #[command(name = "__tailnet-exec", hide = true)]
     TailnetExec {
         name: String,

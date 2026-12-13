@@ -315,50 +315,6 @@ fn hyphen_leading_values_reach_the_worker() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The remote `run` forwarding passes hyphen-leading values as values too.
-#[test]
-fn remote_run_forwards_hyphen_leading_values() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = temp_root("remote-hyphen");
-    // A stand-in for ssh that runs the remote command line locally.
-    let ssh = root.join("fake-ssh");
-    std::fs::write(
-        &ssh,
-        "#!/bin/sh\n[ \"$1\" = \"-T\" ] && shift\n[ \"$1\" = \"-n\" ] && shift\nwhile [ \"$1\" = \"-o\" ]; do shift 2; done\n[ \"$1\" = \"--\" ] && shift\nshift\nexec sh -c \"$1\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut paths = vec![Path::new(bin()).parent().unwrap().to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let started = Command::new(bin())
-        .env("PATH", std::env::join_paths(paths).unwrap())
-        .env("HOME", &root)
-        .env("BABYSIT_SSH", &ssh)
-        .env("BABYSIT_SESSION_ID", "-d")
-        .env_remove("BABYSIT_NAMESPACE")
-        .args([
-            "--host",
-            "user@fake",
-            "run",
-            "-d",
-            "--json",
-            "--id=-d",
-            "--namespace=--no-tty",
-            "--view-cmd=-d",
-            "--",
-            "true",
-        ])
-        .output()
-        .unwrap();
-    assert!(started.status.success(), "{}", stderr(&started));
-    let meta = read_json(&session_dir(&root, "-d").join("meta.json"));
-    assert_eq!(meta["namespace"], "--no-tty");
-    assert_eq!(meta["parent"], "-d");
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 /// SIGTERM to the worker terminates the command and records a terminal state.
 #[test]
 fn signals_to_the_worker_finalize_the_session() {

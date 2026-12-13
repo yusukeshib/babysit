@@ -54,6 +54,13 @@ impl Babysit {
         }
     }
 
+    /// Keep sockets (the sessions' and `serve.sock`) under `dir` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_sockets_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.sockets = dir.into();
+        self
+    }
+
     /// Pin the executable that babysit re-execs as the detached worker
     /// supervisor (it is invoked as `<exe> run --detached-id <id> --root <dir>
     /// -- <cmd…>`). Use this when the embedder re-execs ITSELF and wants a stable
