@@ -161,6 +161,7 @@ _babysit() {
                     _arguments \
                         "$__bs_host_spec" \
                         '--json[Output as JSON]' \
+                        '--cmd-max=[Shorten each cmd element longer than this many bytes]:bytes:' \
                         '(-w --watch)'{-w,--watch}'[Refresh the list in place]' \
                         '--interval=[Refresh interval for --watch]:duration:' \
                         '--all-hosts[Also list every tailnet host]' \
@@ -177,6 +178,7 @@ _babysit() {
                         '--namespace=[Only sessions in this namespace]:namespace:' \
                         '--namespace-prefix=[Only namespaces with this prefix]:prefix:' \
                         '--recent=[Only unfinished sessions or ones changed this recently]:duration:' \
+                        '--cmd-max=[Shorten each cmd element longer than this many bytes]:bytes:' \
                         '--interval=[Registry scan interval]:duration:'
                     ;;
                 status|st|info)

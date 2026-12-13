@@ -62,7 +62,7 @@ _babysit() {
 		COMPREPLY=($(compgen -W "plain ansi json" -- "$cur"))
 		return
 		;;
-	--id | --namespace | --namespace-prefix | --title | --timeout | --idle-timeout | --size | --view-cmd | --env | --interval | --recent | --tail | --grep | --since | --until | --skip-json | --settle | --older-than | --hostname)
+	--id | --namespace | --namespace-prefix | --title | --timeout | --idle-timeout | --size | --view-cmd | --env | --interval | --recent | --cmd-max | --tail | --grep | --since | --until | --skip-json | --settle | --older-than | --hostname)
 		return
 		;;
 	esac
@@ -79,13 +79,13 @@ _babysit() {
 		esac
 		;;
 	list | ls)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json -w --watch --interval --all-hosts --recent --namespace --namespace-prefix" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --cmd-max -w --watch --interval --all-hosts --recent --namespace --namespace-prefix" -- "$cur"))
 		;;
 	hosts)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json" -- "$cur"))
 		;;
 	events)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --recent --interval" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--namespace --namespace-prefix --recent --cmd-max --interval" -- "$cur"))
 		;;
 	status | st | info)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --json" -- "$cur"))

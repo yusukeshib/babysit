@@ -20,12 +20,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 impl Babysit {
     /// List sessions matching `filter`. With `recent` (an age such as `1d`),
-    /// only sessions [recent](session::is_recent) within it.
+    /// only sessions [recent](session::is_recent) within it. With `cmd_max`,
+    /// JSON rows carry a [shortened](session::truncate_cmd) `cmd`.
     pub async fn list(
         &self,
         filter: &NamespaceFilter,
         recent: Option<String>,
         json: bool,
+        cmd_max: Option<usize>,
         watch: bool,
         interval: String,
     ) -> Result<()> {
@@ -47,12 +49,16 @@ impl Babysit {
                              note,
                              title,
                          }| {
+                            let mut cmd = m.cmd.clone();
+                            if let Some(max) = cmd_max {
+                                session::truncate_cmd(&mut cmd, max);
+                            }
                             serde_json::json!({
                                 "id": m.id,
                                 "namespace": m.namespace,
                                 "parent": m.parent,
                                 "cwd": m.cwd,
-                                "cmd": m.cmd,
+                                "cmd": cmd,
                                 "state": s.state,
                                 "alive": is_owner_alive(m, s),
                                 "status": session::status_str(s.state, is_owner_alive(m, s)),
