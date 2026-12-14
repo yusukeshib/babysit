@@ -92,6 +92,28 @@ const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
 const STARTUP_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// `BABYSIT_SERVE_TRACE=<filter>` (an `EnvFilter`, e.g.
+/// `ts_runtime=debug,warn`) writes the tailnet runtime's tracing to stderr,
+/// which the service sends to serve.log. Off by default.
+fn init_tracing() {
+    let Some(filter) = std::env::var("BABYSIT_SERVE_TRACE")
+        .ok()
+        .filter(|filter| !filter.is_empty())
+    else {
+        return;
+    };
+    match tracing_subscriber::EnvFilter::try_new(&filter) {
+        Ok(filter) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .try_init();
+        }
+        Err(error) => log(format!("ignoring BABYSIT_SERVE_TRACE: {error}")),
+    }
+}
+
 /// Run the gateway in the foreground until SIGINT/SIGTERM.
 pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     let node = match hostname {
@@ -115,6 +137,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         .with_context(|| format!("loading tailnet keys from {}", key_file.display()))?;
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("securing {}", key_file.display()))?;
+    init_tracing();
     let mut config = tailscale::Config::from(key_state);
     config.requested_hostname = Some(node.clone());
     config.client_name = Some(format!("babysit/{}", env!("CARGO_PKG_VERSION")));
