@@ -104,6 +104,14 @@ dials the peer, so it must run on the client too.
   5 minutes. (Before 0.39.4, serve restarted every node within seconds of
   such a drop, and a restarted node could not get back on the tailnet until
   control answered again.)
+- **UDP sockets that refuse sends (macOS):** a network content filter
+  (endpoint security or VPN split tunneling) can make the node's UDP socket
+  refuse every send for minutes without ever signalling it is writable
+  again. The node drops refused datagrams instead of waiting, logs
+  `udp socket refuses sends`, and after 5 seconds replaces the socket
+  (`rebound it`). (Before 0.39.6, the node's direct UDP path stopped for
+  good, usually right after a peer on the same LAN restarted: this Mac could
+  no longer reach LAN peers until its serve restarted.)
 - **Compression:** command output is sent zstd-compressed (flushed per
   chunk, so streamed output such as `attach` and `log --follow` arrives
   without delay) when both ends run 0.24 or later; older peers on either

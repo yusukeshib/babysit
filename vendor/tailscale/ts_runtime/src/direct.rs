@@ -25,6 +25,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use bytes::BytesMut;
@@ -32,7 +33,7 @@ use futures::Stream;
 use futures_util::StreamExt;
 use itertools::Itertools;
 use kameo::{
-    actor::ActorRef,
+    actor::{ActorRef, WeakActorRef},
     message::{Context, Message, StreamMessage},
 };
 use tokio::net::UdpSocket;
@@ -58,6 +59,11 @@ pub struct DirectActor {
     sock4: Arc<UdpSocket>,
     sock6: Option<Arc<UdpSocket>>,
 
+    send4: SendState,
+    send6: SendState,
+
+    slf: WeakActorRef<Self>,
+
     tx: Tx<FromUnderlay>,
 
     peers: Arc<PeerDb>,
@@ -69,6 +75,34 @@ pub struct DirectActor {
     reachable: ts_bart::Table<()>,
 
     env: Env,
+}
+
+/// How long a socket may refuse every send (`EAGAIN`) before it is replaced by a new one.
+///
+/// A macOS content filter (network extension) holds a UDP socket's sent data against its
+/// send buffer; while it holds data `sendto` returns `EAGAIN`, and when it later frees the data
+/// it does not signal the socket writable (golang/go#73919). On a busy socket the filter may
+/// keep refusing for minutes. A fresh socket starts with an empty buffer.
+const REBIND_AFTER: Duration = Duration::from_secs(5);
+
+/// Per-socket send bookkeeping: when the socket began refusing sends and how many packets were
+/// dropped since.
+#[derive(Default)]
+struct SendState {
+    refusing_since: Option<Instant>,
+    dropped: u64,
+    /// Aborts the receive stream of the current socket (to retire it on rebind).
+    rx_task: Option<tokio::task::AbortHandle>,
+}
+
+/// Send one datagram without waiting for socket readiness.
+///
+/// Tokio's `send_to` waits for a writable event after `EAGAIN`; on macOS that event may never
+/// come (see [`REBIND_AFTER`]), which blocked this actor forever and with it every direct path,
+/// disco pong and STUN probe. This calls `sendto` on the non-blocking socket directly, so a
+/// refused datagram is dropped (UDP may drop) and the actor moves on.
+fn send_now(sock: &UdpSocket, buf: &[u8], ep: SocketAddr) -> io::Result<usize> {
+    socket2::SockRef::from(sock).send_to(buf, &ep.into())
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +135,98 @@ impl DirectActor {
             self.sock6.as_deref()
         }
     }
+
+    /// Send `buf` to `ep` without blocking. A datagram the socket refuses is dropped and
+    /// reported as sent; a socket that refuses everything for [`REBIND_AFTER`] is replaced.
+    async fn send(&mut self, buf: &[u8], ep: SocketAddr) -> io::Result<()> {
+        let ipv4 = ep.is_ipv4();
+        let Some(sock) = self.sock(ipv4) else {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        };
+
+        let result = send_now(sock, buf, ep);
+        let state = if ipv4 { &mut self.send4 } else { &mut self.send6 };
+
+        match result {
+            Ok(_) => {
+                if state.refusing_since.take().is_some() {
+                    tracing::warn!(
+                        ipv4,
+                        dropped = state.dropped,
+                        "udp socket accepts sends again"
+                    );
+                    state.dropped = 0;
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                state.dropped += 1;
+                let since = *state.refusing_since.get_or_insert_with(|| {
+                    tracing::warn!(ipv4, %ep, "udp socket refuses sends (EAGAIN); dropping datagrams");
+                    Instant::now()
+                });
+                if since.elapsed() >= REBIND_AFTER {
+                    self.rebind(ipv4).await;
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replace the IPv4 or IPv6 socket with a new one on a new port and republish endpoints.
+    async fn rebind(&mut self, ipv4: bool) {
+        let Some(slf) = self.slf.upgrade() else {
+            return;
+        };
+        let bind_addr = if ipv4 { "0.0.0.0:0" } else { "[::]:0" };
+        let sock = match UdpSocket::bind(bind_addr).await {
+            Ok(sock) => Arc::new(sock),
+            Err(e) => {
+                tracing::warn!(ipv4, error = %e, "rebinding a refusing udp socket failed");
+                return;
+            }
+        };
+        let Ok(port) = sock.local_addr().map(|addr| addr.port()) else {
+            return;
+        };
+
+        let rx_task = slf
+            .attach_stream(udp_rx(sock.clone()).boxed(), (), ())
+            .abort_handle();
+        let state = if ipv4 { &mut self.send4 } else { &mut self.send6 };
+        tracing::warn!(
+            ipv4,
+            dropped = state.dropped,
+            new_port = port,
+            "udp socket refused sends for {}s; rebound it",
+            REBIND_AFTER.as_secs()
+        );
+        if let Some(old) = state.rx_task.replace(rx_task) {
+            old.abort();
+        }
+        state.refusing_since = None;
+        state.dropped = 0;
+
+        let addrs = if ipv4 {
+            self.sock4 = sock;
+            &mut self.addrs_v4
+        } else {
+            self.sock6 = Some(sock);
+            &mut self.addrs_v6
+        };
+        for addr in addrs.iter_mut() {
+            addr.endpoint.set_port(port);
+        }
+        // The STUN mapping belonged to the old port; the stunner reports the new one.
+        if self.stun_addr.is_some_and(|addr| addr.is_ipv4() == ipv4) {
+            self.stun_addr = None;
+        }
+
+        if let Err(e) = self.publish_endpoints().await {
+            tracing::warn!(error = %e, "publishing endpoints after a rebind");
+        }
+    }
 }
 
 impl kameo::Actor for DirectActor {
@@ -116,12 +242,22 @@ impl kameo::Actor for DirectActor {
         let sock4 = Arc::new(sock4);
         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
 
-        slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
+        let send4 = SendState {
+            rx_task: Some(
+                slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ())
+                    .abort_handle(),
+            ),
+            ..Default::default()
+        };
+        let mut send6 = SendState::default();
 
         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
         if let Some(sock6) = sock6.as_ref() {
             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
-            slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
+            send6.rx_task = Some(
+                slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ())
+                    .abort_handle(),
+            );
         } else {
             tracing::debug!("could not bind ipv6 direct");
         }
@@ -139,6 +275,9 @@ impl kameo::Actor for DirectActor {
             transport_id: id,
             sock4,
             sock6,
+            send4,
+            send6,
+            slf: slf.downgrade(),
             env,
             peers: Default::default(),
             stun_addr: None,
@@ -153,16 +292,8 @@ impl kameo::Actor for DirectActor {
 #[kameo::messages]
 impl DirectActor {
     #[message]
-    pub async fn send_stun(&self, buf: BytesMut, ep: SocketAddr) -> io::Result<()> {
-        let sock = match (ep.is_ipv4(), self.sock6.as_deref()) {
-            (true, _) => self.sock4.as_ref(),
-            (false, Some(x)) => x,
-            (false, None) => {
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
-        };
-
-        sock.send_to(&buf, ep).await.map(|_| ())
+    pub async fn send_stun(&mut self, buf: BytesMut, ep: SocketAddr) -> io::Result<()> {
+        self.send(&buf, ep).await
     }
 }
 
@@ -228,13 +359,13 @@ impl Message<SendDisco> for DirectActor {
             return;
         };
 
-        let Some(sock) = self.sock(ep.is_ipv4()) else {
+        if self.sock(ep.is_ipv4()).is_none() {
             tracing::trace!(?ep, "can't send disco, no ipv6");
             return;
-        };
+        }
 
-        if let Err(e) = sock.send_to(&buf, ep).await {
-            tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
+        if let Err(e) = self.send(&buf, ep).await {
+            tracing::warn!(?ep, error = %e, "sending disco msg");
         } else {
             tracing::trace!(?ep, "sent disco msg");
         }
@@ -368,15 +499,15 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
             return;
         };
 
-        let Some(sock) = self.sock(addr.is_ipv4()) else {
+        if self.sock(addr.is_ipv4()).is_none() {
             tracing::debug!("trying to send ipv6 traffic without ipv6 connectivity");
             return;
-        };
+        }
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
         for pkt in pkts {
-            if let Err(e) = sock.send_to(&pkt, addr).await {
+            if let Err(e) = self.send(&pkt, addr).await {
                 tracing::error!(error = %e, "sending packet");
             }
         }
