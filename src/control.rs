@@ -281,27 +281,38 @@ fn spawn_capture_watcher(handle: Handle) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Create `path` as a private directory (0700, owned by the effective user,
+/// not a symlink), or verify and re-secure an existing one.
+///
+/// Missing ancestors are created too, each with mode 0700, so a directory
+/// under a state root that does not exist yet (a fresh host's `~/.babysit`)
+/// can be created. Ancestors that already exist are left untouched; only
+/// `path` itself is checked and secured.
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+    {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("creating control socket directory {}", path.display()));
+                .with_context(|| format!("creating private directory {}", path.display()));
         }
     }
     let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting control socket directory {}", path.display()))?;
+        .with_context(|| format!("inspecting private directory {}", path.display()))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         anyhow::bail!(
-            "control socket directory is not a real directory: {}",
+            "private directory is not a real directory: {}",
             path.display()
         );
     }
     let expected_uid = nix::unistd::Uid::effective().as_raw();
     if metadata.uid() != expected_uid {
         anyhow::bail!(
-            "control socket directory {} is owned by uid {}, expected {}",
+            "private directory {} is owned by uid {}, expected {}",
             path.display(),
             metadata.uid(),
             expected_uid
@@ -310,7 +321,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     let mut permissions = metadata.permissions();
     permissions.set_mode(0o700);
     std::fs::set_permissions(path, permissions)
-        .with_context(|| format!("securing control socket directory {}", path.display()))?;
+        .with_context(|| format!("securing private directory {}", path.display()))?;
     Ok(())
 }
 
@@ -1349,6 +1360,49 @@ mod tests {
         );
         drop(listener);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn private_dir_is_created_under_a_missing_root() {
+        let base = std::env::temp_dir().join(format!("babysit-fresh-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join(".babysit");
+        let dir = root.join("tailnet");
+        ensure_private_dir(&dir).unwrap();
+        for created in [&base, &root, &dir] {
+            let metadata = std::fs::symlink_metadata(created).unwrap();
+            assert!(metadata.is_dir(), "{} is a directory", created.display());
+            assert_eq!(
+                metadata.permissions().mode() & 0o077,
+                0,
+                "{} is private",
+                created.display()
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Idempotent on an existing directory.
+        ensure_private_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn private_dir_rejects_symlinks_and_files() {
+        let base = std::env::temp_dir().join(format!("babysit-private-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        let link = ensure_private_dir(&base.join("link")).unwrap_err();
+        assert!(
+            link.to_string().contains("not a real directory"),
+            "{link:#}"
+        );
+        let file = ensure_private_dir(&base.join("file")).unwrap_err();
+        assert!(file.to_string().contains("private directory"), "{file:#}");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
