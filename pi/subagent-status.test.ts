@@ -20,13 +20,14 @@ test("status responses never become task progress, answers or errors", () => {
 	expect(progress.logText).toBe("");
 });
 
-test("pi-babysit's own get_state wait skips a status answer", () => {
+test("pi-babysit's own get_state wait skips a status answer and other clients' answers", () => {
 	const status = `${statusResponse("get_state", { data: { isStreaming: true } })}\n`;
-	const own = `${JSON.stringify({ type: "response", command: "get_state", success: true, data: { isStreaming: false } })}\n`;
-	const onlyStatus = parseRpcResponseBytes(Buffer.from(status), 10, "get_state");
-	expect(onlyStatus).toEqual({ ok: false, error: "no get_state response found in log", ignoredThrough: 10 + status.length });
-	const both = parseRpcResponseBytes(Buffer.from(status + own), 10, "get_state");
-	expect(both).toEqual({ ok: true, data: { isStreaming: false }, offset: 10 + status.length + own.length });
+	const app = `${JSON.stringify({ id: "app-1", type: "response", command: "get_state", success: true, data: { isStreaming: true } })}\n`;
+	const own = `${JSON.stringify({ id: "rpc-1", type: "response", command: "get_state", success: true, data: { isStreaming: false } })}\n`;
+	const others = parseRpcResponseBytes(Buffer.from(status + app), 10, "get_state", "rpc-1");
+	expect(others).toEqual({ ok: false, error: "no get_state response found in log" });
+	const all = parseRpcResponseBytes(Buffer.from(status + app + own), 10, "get_state", "rpc-1");
+	expect(all).toEqual({ ok: true, data: { isStreaming: false }, offset: 10 + status.length + app.length + own.length });
 });
 
 test("a burst of triggers folds into one more request pair", async () => {
@@ -70,7 +71,7 @@ rl.on('line', (line) => {
   if (command.type === 'get_state') return respond(command.id, 'get_state', { model: { id: 'fake-model' }, isStreaming: false, thinkingLevel: 'low' });
   if (command.type === 'get_session_stats') return respond(command.id, 'get_session_stats', { tokens: { total: 3 }, cost: 0.001 });
   if (command.type !== 'prompt') return;
-  respond(undefined, 'prompt');
+  respond(command.id, 'prompt');
   setTimeout(() => {
     emit({ type: 'agent_start' });
     emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'the answer' }], usage: { input: 1, output: 2, totalTokens: 3, cost: { total: 0.001 } } } });
@@ -101,7 +102,7 @@ assert(!checked.isError, JSON.stringify(checked.content));
 assert(!/get_session_stats|pi-babysit-status|fake-model/.test(checked.content[0].text), checked.content[0].text);
 await new Promise((resolve) => setTimeout(resolve, 2000));
 const lines = () => readFileSync(${JSON.stringify(received)}, 'utf8').trim().split('\\n').map((line) => JSON.parse(line));
-const seq = lines().map((e) => e.emitted ? 'emit:' + e.emitted : e.received + (e.id ? '#' + e.id : ''));
+const seq = lines().map((e) => e.emitted ? 'emit:' + e.emitted : e.received + (e.id === 'pi-babysit-status' ? '#' + e.id : ''));
 const pair = ['get_session_stats#pi-babysit-status', 'get_state#pi-babysit-status'];
 const pairsBetween = (from, to) => { const part = seq.slice(from, to < 0 ? seq.length : to); let n = 0; for (let i = 0; i + 1 < part.length; i++) if (part[i] === pair[0] && part[i + 1] === pair[1]) n++; return n; };
 const prompt = seq.indexOf('prompt'), message = seq.indexOf('emit:message_end'), settled = seq.indexOf('emit:agent_settled');

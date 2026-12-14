@@ -23,9 +23,9 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let command;
   try { command = JSON.parse(line); } catch { emit({ type: 'error', message: 'unparsable input of ' + line.length + ' bytes' }); return; }
-  if (command.type === 'get_state') { emit({ type: 'response', command: 'get_state', success: true, data: { model: { id: 'fake-model' }, isStreaming: false } }); return; }
+  if (command.type === 'get_state') { emit({ id: command.id, type: 'response', command: 'get_state', success: true, data: { model: { id: 'fake-model' }, isStreaming: false } }); return; }
   if (command.type !== 'prompt') return;
-  emit({ type: 'response', command: 'prompt', success: true });
+  emit({ id: command.id, type: 'response', command: 'prompt', success: true });
   setTimeout(() => {
     emit({ type: 'agent_start' });
     emit({ type: 'turn_start' });
