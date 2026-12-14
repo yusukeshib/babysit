@@ -9,7 +9,13 @@ import { spawnSync } from "node:child_process";
 /**
  * A fake `babysit` with a JSON state file (FAKE_STATE):
  * - `sessions[host][babysitId]`: registry records, streamed by `events`.
- * - `calls`: every invocation's argv (after `--host H` was removed) and host.
+ * - `calls`: every invocation's argv (after `--host H` was removed), host, and
+ *   the BABYSIT_SESSION_ID / BABYSIT_NAMESPACE it inherited (`env`).
+ * - `run -d` records `parent` (the inherited BABYSIT_SESSION_ID, as babysit
+ *   does) and `cmd` (the wrapped command) in the new record.
+ * - `status -s ID --json` reports the record with `output_bytes` (log size).
+ * - `list --all-hosts --json` prints every host's records with a `host` field;
+ *   `listErrors` (host labels) are reported on stderr with exit 1, like babysit.
  * - `logs[babysitId]`: log text (default "output of <id>").
  * - `run`: `{ code, stderr, record? }` makes `run -d` fail; `record` is
  *   registered first (babysit keeps a record of a command that could not
@@ -37,7 +43,7 @@ const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
 let args = process.argv.slice(2);
 let host = 'local';
 if (args[0] === '--host') { host = args[1]; args = args.slice(2); }
-update((s) => { s.calls.push({ host, args }); });
+update((s) => { s.calls.push({ host, args, env: { BABYSIT_SESSION_ID: process.env.BABYSIT_SESSION_ID ?? null, BABYSIT_NAMESPACE: process.env.BABYSIT_NAMESPACE ?? null } }); });
 const command = args[0];
 const sep = args.indexOf('--');
 const before = sep < 0 ? args : args.slice(0, sep);
@@ -89,12 +95,23 @@ if (command === 'run') {
 	const rid = flagValue('--id');
 	const failure = read().run;
 	update((s) => {
-		const record = failure ? failure.record : { state: 'running', alive: true };
+		const record = failure ? failure.record : { state: 'running', alive: true, parent: process.env.BABYSIT_SESSION_ID ?? null, cmd: positionals };
 		if (record) (s.sessions[host] ??= {})[rid] = { id: rid, ...record };
 	});
 	if (failure) exit(failure.code, failure.stderr);
 	console.log(JSON.stringify({ id: rid }));
 	process.exit(0);
+}
+if (command === 'list' && args.includes('--all-hosts')) {
+	const state = read();
+	const rows = [];
+	for (const [label, records] of Object.entries(state.sessions)) {
+		if ((state.listErrors ?? []).includes(label)) continue;
+		for (const record of Object.values(records)) rows.push({ ...record, host: label });
+	}
+	console.log(JSON.stringify(rows));
+	for (const label of state.listErrors ?? []) console.error('babysit: ' + label + ': unreachable');
+	process.exit((state.listErrors ?? []).length ? 1 : 0);
 }
 const session = id === undefined ? undefined : sessions()[id];
 if (command === 'title') process.exit(0);
@@ -164,6 +181,7 @@ if (command === 'send' || command === 'key') {
 	process.exit(0);
 }
 if (command === 'screenshot') { console.log('screen'); process.exit(0); }
+if (command === 'status') { console.log(JSON.stringify({ status: { ...session, output_bytes: Buffer.byteLength(read().logs?.[id] ?? '') } })); process.exit(0); }
 exit(1, 'unexpected ' + args.join(' '));
 `;
 
@@ -218,7 +236,7 @@ process.exit(0);
 		};
 		// The parent pi's own scope must not leak into the extension under test
 		// (a scenario may still set it through `options.env`).
-		for (const name of ["BABYSIT_NAMESPACE", "BABYSIT_SESSION_ID", "PI_BABYSIT_SUBAGENT"]) delete env[name];
+		for (const name of ["BABYSIT_NAMESPACE", "BABYSIT_SESSION_ID", "PI_BABYSIT_SUBAGENT", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH"]) delete env[name];
 		Object.assign(env, options.env);
 		const result = spawnSync(process.execPath, [script], {
 			cwd: path.join(import.meta.dir, ".."),
@@ -229,5 +247,30 @@ process.exit(0);
 		return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Kill every live session of the real babysit (PI_BABYSIT_CLI) whose command
+ * is `program` (a test's unique fake binary), so a scenario stopped before its
+ * own cleanup leaves nothing running. Matching the unique program path never
+ * reaches another session.
+ */
+export function killSessionsRunning(program: string): void {
+	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	delete env.BABYSIT_DIR;
+	delete env.BABYSIT_NAMESPACE;
+	const listed = spawnSync(binary, ["list", "--json"], { env, encoding: "utf8", timeout: 10_000 });
+	let rows: Array<{ id?: unknown; cmd?: unknown; alive?: unknown }> = [];
+	try {
+		rows = JSON.parse(listed.stdout);
+	} catch {
+		return;
+	}
+	for (const row of rows) {
+		if (row.alive && typeof row.id === "string" && Array.isArray(row.cmd) && row.cmd[0] === program) {
+			spawnSync(binary, ["kill", "-s", row.id, "--json"], { env, encoding: "utf8", timeout: 5_000 });
+		}
 	}
 }

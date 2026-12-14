@@ -11,11 +11,9 @@ export interface BabysitGcOptions {
 	olderThanMs: number;
 	dryRun?: boolean;
 	now?: number;
-/** babysit CLI used to check and prune each root's namespace. */
-babysitBin?: string;
+	/** babysit CLI used to check which local sessions of each root are still live. */
+	babysitBin?: string;
 }
-
-export declare function namespaceForRoot(root: string): string;
 
 export declare const GC_LOCK_FILE: string;
 export declare const GC_STAMP_FILE: string;

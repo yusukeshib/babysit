@@ -79,7 +79,7 @@ try {
  // One self-host lookup (unavailable here, so links stay local and it is not retried per tick),
  // one resident registry stream and one log read for the completion; nothing per tick.
  assert.equal(spawned.filter(c => c === 'tailnet status --json').length, 1, spawned.join(', '));
- assert.deepEqual(spawned.filter(c => c !== 'tailnet status --json'), ['--version', 'events --namespace pi/rpc-test', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
+ assert.deepEqual(spawned.filter(c => c !== 'tailnet status --json'), ['--version', 'events', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
  await hooks.get('session_shutdown')({reason:'reload'}, ctx);
  shutDown = true;
  assert.deepEqual(uiRequests, [], 'shutdown must not publish a status line');

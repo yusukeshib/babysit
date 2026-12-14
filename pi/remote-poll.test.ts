@@ -55,7 +55,7 @@ await new Promise(r => setTimeout(r, ${waitMs}));
 const statusText = status ?? '';
 await hooks.get('session_shutdown')({ reason: 'reload' });
 const lines = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n');
-const connects = host => lines.filter(l => l === host + ' events --namespace pi/fake').length;
+const connects = host => lines.filter(l => l === host + ' events').length;
 const readMeta = id => JSON.parse(fs.readFileSync(${JSON.stringify(meta)} + '/' + id + '.json', 'utf8'));
 ${assertions}
 console.log('remote poll scenario passed');
@@ -112,13 +112,13 @@ assert(!statusText.includes('finished-offline'), statusText);
 
 // A reachable host that does not list a tracked worker (its record was removed
 // on the host) resolves it as dead once, with no registration grace: launches
-// are tracked only after babysit registered them. Metadata without a babysit
-// namespace (written before namespaces) is ignored: not listed, not notified,
-// and its host is never contacted.
-test("poller resolves missing remote workers and ignores metadata without a namespace", () => {
+// are tracked only after babysit registered them. Metadata with neither an
+// owner nor a babysit namespace (written before namespaces) is ignored: not
+// listed, not notified, and its host is never contacted.
+test("poller resolves missing remote workers and ignores metadata without an owner or namespace", () => {
 	runPollScenario(
 		{
-			missing: { kind: "process", host: "gamma", namespace: "pi/fake", babysitId: "missing-abc123", notified: false, startedAt: Date.now() },
+			missing: { kind: "process", owner: "self", host: "gamma", babysitId: "missing-abc123", notified: false, startedAt: Date.now() },
 			legacy: { kind: "process", host: "delta", remoteId: "pi-old", notified: false, startedAt: Date.now() },
 			"root-local": { kind: "process", registryDir: "/old/root", notified: false, startedAt: Date.now() },
 		},

@@ -16,28 +16,18 @@ import { fileURLToPath } from "node:url";
 /** @typedef {{ rootBase: string; currentRoot: string; olderThanMs: number; dryRun?: boolean; now?: number; babysitBin?: string }} BabysitGcOptions */
 
 /**
- * babysit namespace of the pi session whose metadata lives in `root`. index.ts
- * has its own copy (it must not import new gc.mjs exports; see
- * GC_MODULE_IMPORTS there), kept equal by a test. Pi session ids are UUIDs; other root names ($PI_BABYSIT_DIR) are
- * mapped onto babysit's namespace alphabet and length limit.
- * @param {string} root
- */
-export function namespaceForRoot(root) {
-	return `pi/${path.basename(root).replace(/[^A-Za-z0-9_.:-]/g, "-")}`.slice(0, 128);
-}
-
-/**
- * Namespaces with a live babysit session in this machine's default registry,
- * or null when babysit cannot be queried (then nothing namespaced is safe).
+ * Ids of the live babysit sessions in this machine's default registry (every
+ * namespace), or null when babysit cannot be queried (then no root with an
+ * unresolved local session is safe).
  * @param {string} babysitBin
  * @returns {Set<string> | null}
  */
-function liveNamespaces(babysitBin) {
+function liveSessionIds(babysitBin) {
 	const env = { ...process.env };
 	delete env.BABYSIT_DIR;
 	delete env.BABYSIT_NAMESPACE;
 	try {
-		const out = execFileSync(babysitBin, ["list", "--json", "--namespace-prefix", "pi/"], {
+		const out = execFileSync(babysitBin, ["list", "--json"], {
 			env,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
@@ -46,32 +36,11 @@ function liveNamespaces(babysitBin) {
 		});
 		const live = new Set();
 		for (const session of JSON.parse(out)) {
-			if (session.alive && typeof session.namespace === "string") live.add(session.namespace);
+			if (session.alive && typeof session.id === "string") live.add(session.id);
 		}
 		return live;
 	} catch {
 		return null;
-	}
-}
-
-/**
- * Delete the finished babysit sessions of a collected root's namespace.
- * Best-effort: a leftover session is harmless and `babysit prune` removes it.
- * @param {string} babysitBin
- * @param {string} namespace
- */
-function pruneNamespace(babysitBin, namespace) {
-	const env = { ...process.env };
-	delete env.BABYSIT_DIR;
-	delete env.BABYSIT_NAMESPACE;
-	try {
-		execFileSync(babysitBin, ["prune", "--namespace", namespace, "--json"], {
-			env,
-			stdio: "ignore",
-			timeout: 30_000,
-		});
-	} catch {
-		/* best-effort */
 	}
 }
 
@@ -137,11 +106,9 @@ function scanTreeStats(root, rootMtimeMs) {
 
 /**
  * @param {string} root
- * @param {Set<string> | null | undefined} live namespaces with live sessions; null = unknown
+ * @param {Set<string> | null | undefined} live ids of live local babysit sessions; null = unknown
  */
 function gcRootIsSafe(root, live) {
-	// Sessions of this root's namespace live in the default babysit registry.
-	if (live === null || live?.has(namespaceForRoot(root))) return false;
 	let rootEntries;
 	try {
 		rootEntries = fs.readdirSync(root, { withFileTypes: true });
@@ -159,15 +126,22 @@ function gcRootIsSafe(root, live) {
 		}
 	}
 
-	// Remote PIDs are meaningless locally. Retain unresolved remote references;
-	// terminal observations (exited/killed, or dead when the host's registry no
-	// longer lists the worker) are persisted by listSessions. Never prune remote data.
+	// A root's own sessions (owner "self", or metadata from before owners) keep
+	// it while they may still run: a local one while babysit lists it as live, a
+	// remote one until a terminal state (exited/killed, or dead when the host's
+	// registry no longer lists it) was persisted by listSessions. References
+	// (owner "user" or "foreign") never keep a root: their sessions do not
+	// belong to this pi session and outlive its metadata.
 	try {
 		for (const file of fs.readdirSync(path.join(root, "meta"))) {
 			if (!file.endsWith(".json")) continue;
 			const meta = JSON.parse(fs.readFileSync(path.join(root, "meta", file), "utf8"));
+			if (meta.owner === "user" || meta.owner === "foreign") continue;
 			const remoteState = meta.remoteTerminalState;
-			if (meta.host && (!remoteState || (!isConfirmedTerminalState(remoteState) && remoteState !== "dead"))) return false;
+			if (remoteState && (isConfirmedTerminalState(remoteState) || remoteState === "dead")) continue;
+			if (meta.host) return false;
+			const babysitId = typeof meta.babysitId === "string" ? meta.babysitId : file.slice(0, -".json".length);
+			if (live === null || live?.has(babysitId)) return false;
 		}
 	} catch (error) {
 		if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") return false;
@@ -229,9 +203,9 @@ export function gcBabysitRoots(options) {
 	} catch {
 		return result;
 	}
-	// Queried once: a namespace only gains sessions while its pi session runs,
-	// and a running pi session holds a lease that is rechecked under the lock.
-	const live = options.babysitBin ? liveNamespaces(options.babysitBin) : undefined;
+	// Queried once: a root only gains sessions while its pi session runs, and a
+	// running pi session holds a lease that is rechecked under the lock.
+	const live = options.babysitBin ? liveSessionIds(options.babysitBin) : undefined;
 
 	for (const entry of roots) {
 		if (!entry.isDirectory() || entry.name.startsWith(".pi-babysit-gc-")) continue;
@@ -268,7 +242,7 @@ export function gcBabysitRoots(options) {
 			lockFd = undefined;
 			fs.renameSync(root, tombstone);
 			fs.rmSync(tombstone, { recursive: true, force: true });
-			if (options.babysitBin) pruneNamespace(options.babysitBin, namespaceForRoot(root));
+			// Finished babysit sessions stay in the registry for `babysit prune`.
 			result.deleted.push(entry.name);
 			result.bytes += refreshedStats.bytes;
 		} catch {

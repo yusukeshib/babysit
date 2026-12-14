@@ -20,12 +20,31 @@ when `~/.babysit/pi` exists; pi sessions started afterwards load the new
 files. A failed refresh is reported as a warning and does not fail the
 upgrade.
 
-Quitting pi: a real pi quit terminates only the workers in that pi session's
-namespace that would never end on their own: processes started with `timeout: "none"`, subagents with neither a
-timeout nor idle reaping, and workers without pi-babysit metadata. Subagents
-finish their task and self-reap after their idle grace (or stop at their
-timeout), and processes with a finite timeout keep running until they exit.
-`/reload` and session switches terminate nothing. See
+Sessions and ownership: pi-babysit uses no babysit namespaces. Ownership is
+babysit's `parent` link: a pi agent session (`pi --mode rpc` run directly)
+without a parent is a top-level agent the user owns, which babysit-app lets
+the user control; a session with a parent belongs to that parent. With
+`babysit_run { profile: "subagent" }` an agent starts either as a subagent of
+this pi (`owner: "self"`, the default) or as a top-level agent for the user
+(`owner: "user"`), on any tailnet host. `babysit_check`, `babysit_send`,
+`babysit_wait` and `babysit_kill` address any session on any host by `host`
+and babysit id (another pi's agents included), and
+`babysit_check { scope: "agents" }` lists the agent sessions on every host.
+Messages to an agent that is not this pi's own subagent start with a sender
+line naming the sending agent. Commands may never start an interactive (TUI)
+pi. A pi that does not run under babysit has no `BABYSIT_SESSION_ID`, so its
+subagents have no parent and babysit-app shows them as top-level agents. See
+[pi/README.md](pi/README.md#ownership-parent-owner-and-host).
+
+Quitting pi: a real pi quit terminates only that pi session's own workers
+that would never end on their own: processes started with `timeout: "none"`,
+subagents with neither a timeout nor idle reaping, and untracked sessions
+whose babysit parent chain leads to one of its processes (work its commands
+started with `babysit run`). Subagents finish their task and self-reap after
+their idle grace (or stop at their timeout), processes with a finite timeout
+keep running until they exit, and `owner: "user"` agents and other sessions
+addressed by host and id are never terminated except by an explicit
+`babysit_kill`. `/reload` and session switches terminate nothing. See
 [pi/README.md](pi/README.md#process-ownership-interruption-shutdown-and-reload).
 
 Migrating from npm: pi-babysit is no longer published to npm. Run
