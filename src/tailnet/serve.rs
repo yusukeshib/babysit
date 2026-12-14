@@ -383,6 +383,9 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
                 .unwrap_or_default();
             match verdict.and_then(|(_, result)| result) {
                 Ok(()) => {
+                    // A peer reached this node: it carries traffic, so
+                    // timeouts so far are not its fault.
+                    shared.connect_timeouts.connected();
                     if let Err(error) = exec::serve(stream, &shared.exe, Keepalive::default()).await
                     {
                         log(format!("exec from {peer_name} ({remote}): {error:#}"));
@@ -921,8 +924,9 @@ fn select_peer<'a, T>(
 
 /// A connection to a peer timed out. A node whose runtime is partly dead
 /// (see `health`) still answers the health probe but times out every
-/// connection, so repeated timeouts rebuild it. Timeouts with another
-/// explanation are not counted (see `ConnectTimeouts` for the guards).
+/// connection, so timeouts to several peers that persist rebuild it.
+/// Timeouts with another explanation are not counted (see `ConnectTimeouts`
+/// for the guards).
 async fn connect_timed_out(shared: &Shared, device: &Device, node: &NodeInfo, peer: &str) {
     if online(node) == Some(false) {
         return; // The peer is gone; timing out is expected.
@@ -930,7 +934,7 @@ async fn connect_timed_out(shared: &Shared, device: &Device, node: &NodeInfo, pe
     if probe(device).await.is_err() {
         return; // The health check restarts this node anyway.
     }
-    if shared.connect_timeouts.timed_out(Instant::now()) {
+    if shared.connect_timeouts.timed_out(peer, Instant::now()) {
         let reason = format!("connections to peers keep timing out (last: {peer})");
         if shared.degraded.report(reason.clone()) {
             log(format!("{reason}; restarting the node"));

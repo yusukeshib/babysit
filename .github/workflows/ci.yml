@@ -15,7 +15,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Vendored tailscale-rs matches the pinned release plus patches
+      - name: Vendored tailscale-rs and kameo match the pinned releases plus patches
         run: |
           scripts/vendor-tailscale.sh
           git status --porcelain -- vendor

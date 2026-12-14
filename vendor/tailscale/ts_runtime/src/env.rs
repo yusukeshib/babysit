@@ -177,7 +177,15 @@ impl Env {
 
             match result {
                 Ok(x) => return Ok(x),
-                Err(e) => match e.unwrap_err() {
+                // The registry could not be asked at all (it stopped, or its
+                // mailbox is full): an error for the caller, not a panic.
+                Err(e @ (SendError::ActorNotRunning(_)
+                | SendError::ActorStopped
+                | SendError::MailboxFull(_)
+                | SendError::Timeout(_))) => {
+                    return Err(e).with_actor_info(&self.registry);
+                }
+                Err(SendError::HandlerError(e)) => match e {
                     SendError::ActorNotRunning(m) if wait => {
                         msg = m;
                     }

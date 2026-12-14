@@ -86,11 +86,15 @@ dials the peer, so it must run on the client too.
   itself again as a fresh process (same pid), so nothing from the dead node
   is left running. The same restart follows a panic inside serve (in
   practice, in the tailnet runtime, which does not recover from one: the
-  node keeps answering but connections to peers time out) and two
-  connection timeouts in a row to peers that control reports online while
-  the node itself is healthy. A panic restarts serve once it has been up
-  for 30 seconds; connection timeouts restart it at most once every two
-  minutes, so a peer that never answers cannot cause a restart loop.
+  node keeps answering but connections to peers time out), and connection
+  timeouts to peers that control reports online while the node itself is
+  healthy, once they have reached at least two different peers and lasted
+  a minute with no connection to or from a peer working in between. A
+  panic restarts serve once it has been up for 30 seconds; connection
+  timeouts restart it at most once every two minutes. One peer that never
+  answers, or peers that restart (and so time out for a few seconds), do
+  not restart serve: rebuilding the node would cut every other connection
+  and make the peers that dial it time out in turn.
 - **Compression:** command output is sent zstd-compressed (flushed per
   chunk, so streamed output such as `attach` and `log --follow` arrives
   without delay) when both ends run 0.24 or later; older peers on either

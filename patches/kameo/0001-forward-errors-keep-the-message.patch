@@ -1,0 +1,144 @@
+kameo: a forward that finds the mailbox full or closed returns the error
+
+AskRequest::forward, try_forward and blocking_forward convert the mailbox
+send error with the generic From impls, which downcast the signal's message
+to the error's message type. For a forward that type is
+`(M, ReplySender)`, but the signal boxes `M`, so the downcast returned None
+and the conversion panicked (`error.rs:305: called Option::unwrap() on a
+None value`). Context::forward/try_forward therefore panicked the
+forwarding actor whenever the target's mailbox was full or the target had
+stopped. tailscale-rs forwards through its Registry actor, so a
+DirectActor with a full mailbox, or one that had stopped, took down the
+registry and with it the runtime.
+
+Rebuild `(M, ReplySender)` from the signal instead, so the caller gets
+MailboxFull / ActorNotRunning / Timeout with its message back.
+
+diff --git a/kameo/src/mailbox.rs b/kameo/src/mailbox.rs
+--- a/kameo/src/mailbox.rs
++++ b/kameo/src/mailbox.rs
+@@ -20,7 +20,7 @@
+     error::{ActorStopReason, SendError},
+     links::{BoxMailboxReceiver, Link},
+     message::BoxMessage,
+-    reply::BoxReplySender,
++    reply::{BoxReplySender, ReplySender},
+ };
+ 
+ /// Creates a bounded mailbox for communicating between actors with backpressure.
+@@ -929,6 +929,25 @@
+         match self {
+             Signal::Message { message, .. } => message.as_any().downcast().ok().map(|v| *v),
+             _ => None,
++        }
++    }
++
++    /// The message `M` and the reply sender of a signal a forward built, for
++    /// the forward's error when the signal could not be sent.
++    pub(crate) fn into_forwarded<M, R>(self) -> (M, ReplySender<R>)
++    where
++        M: 'static,
++    {
++        match self {
++            Signal::Message {
++                message,
++                reply: Some(reply),
++                ..
++            } => match message.as_any().downcast::<M>() {
++                Ok(message) => (*message, ReplySender::new(reply)),
++                Err(_) => unreachable!("a forward sends the message it was given"),
++            },
++            _ => unreachable!("a forward sends a message with a reply sender"),
+         }
+     }
+ }
+diff --git a/kameo/src/request/ask.rs b/kameo/src/request/ask.rs
+--- a/kameo/src/request/ask.rs
++++ b/kameo/src/request/ask.rs
+@@ -20,6 +20,53 @@
+ 
+ use super::{WithRequestTimeout, WithoutRequestTimeout};
+ 
++// A forward's error hands back the message together with the reply sender,
++// `(M, ReplySender)`. The `From` conversions of the mailbox's send errors
++// downcast the signal's message to the error's message type, which for a
++// forward is that tuple, not the `M` that was boxed: the downcast failed and
++// the conversion panicked whenever a forward found the mailbox full or closed.
++// These rebuild the tuple from the signal instead.
++
++type ForwardError<M, R, E> = SendError<(M, ReplySender<R>), E>;
++
++fn forward_send_error<A, M, R, E>(
++    err: tokio::sync::mpsc::error::SendError<Signal<A>>,
++) -> ForwardError<M, R, E>
++where
++    A: Actor,
++    M: 'static,
++{
++    SendError::ActorNotRunning(err.0.into_forwarded())
++}
++
++fn forward_try_send_error<A, M, R, E>(
++    err: tokio::sync::mpsc::error::TrySendError<Signal<A>>,
++) -> ForwardError<M, R, E>
++where
++    A: Actor,
++    M: 'static,
++{
++    use tokio::sync::mpsc::error::TrySendError;
++    match err {
++        TrySendError::Full(signal) => SendError::MailboxFull(signal.into_forwarded()),
++        TrySendError::Closed(signal) => SendError::ActorNotRunning(signal.into_forwarded()),
++    }
++}
++
++fn forward_send_timeout_error<A, M, R, E>(
++    err: tokio::sync::mpsc::error::SendTimeoutError<Signal<A>>,
++) -> ForwardError<M, R, E>
++where
++    A: Actor,
++    M: 'static,
++{
++    use tokio::sync::mpsc::error::SendTimeoutError;
++    match err {
++        SendTimeoutError::Timeout(signal) => SendError::Timeout(Some(signal.into_forwarded())),
++        SendTimeoutError::Closed(signal) => SendError::ActorNotRunning(signal.into_forwarded()),
++    }
++}
++
+ /// A request to send a message to an actor, waiting for a reply.
+ #[allow(missing_debug_implementations)]
+ #[must_use = "request won't be sent without awaiting, or calling a send method"]
+@@ -267,10 +314,12 @@
+         let tx = self.actor_ref.mailbox_sender();
+         match self.mailbox_timeout.into() {
+             Some(timeout) => {
+-                tx.send_timeout(signal, timeout).await?;
++                tx.send_timeout(signal, timeout)
++                    .await
++                    .map_err(forward_send_timeout_error)?;
+             }
+             None => {
+-                tx.send(signal).await?;
++                tx.send(signal).await.map_err(forward_send_error)?;
+             }
+         }
+ 
+@@ -304,7 +353,7 @@
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.try_send(signal)?;
++        tx.try_send(signal).map_err(forward_try_send_error)?;
+ 
+         Ok(())
+     }
+@@ -477,7 +526,7 @@
+         };
+ 
+         let tx = self.actor_ref.mailbox_sender();
+-        tx.blocking_send(signal)?;
++        tx.blocking_send(signal).map_err(forward_send_error)?;
+ 
+         Ok(())
+     }

@@ -1,0 +1,29 @@
+ts_runtime: Env::ask returns an error when the registry is unreachable
+
+Env::ask unwrapped the handler error of the registry's reply, assuming the
+registry itself always answers. When the registry actor had stopped (or its
+mailbox was full), the outer SendError carried no handler error and
+`unwrap_err` panicked (`kameo error.rs:186: called SendError::unwrap_err()
+on a non error`), in every actor that asked from then on: thousands of
+panics per dead registry. Return the error to the caller instead.
+
+diff --git a/ts_runtime/src/env.rs b/ts_runtime/src/env.rs
+--- a/ts_runtime/src/env.rs
++++ b/ts_runtime/src/env.rs
+@@ -177,7 +177,15 @@
+ 
+             match result {
+                 Ok(x) => return Ok(x),
+-                Err(e) => match e.unwrap_err() {
++                // The registry could not be asked at all (it stopped, or its
++                // mailbox is full): an error for the caller, not a panic.
++                Err(e @ (SendError::ActorNotRunning(_)
++                | SendError::ActorStopped
++                | SendError::MailboxFull(_)
++                | SendError::Timeout(_))) => {
++                    return Err(e).with_actor_info(&self.registry);
++                }
++                Err(SendError::HandlerError(e)) => match e {
+                     SendError::ActorNotRunning(m) if wait => {
+                         msg = m;
+                     }
