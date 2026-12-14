@@ -1,5 +1,10 @@
 //! `babysit cat`: a file's bytes on stdout, so a client can download a file
 //! from a host it reaches only through babysit (`--host`).
+//!
+//! Clients pass paths that agents wrote, such as a pi `read` call's path.
+//! pi's `read` finds a file whose name differs slightly from what the model
+//! typed (`resolveReadPath` in pi 1.9.0), so a path that pi read must not
+//! fail here: a path that names no file is retried with the same variants.
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +40,17 @@ pub async fn cat(bs: &Babysit, session: Option<String>, path: &str) -> Result<()
         None => std::env::current_dir().context("reading the current directory")?,
     };
     let file = resolve(path, &base, home.as_deref())?;
+    // A path that names no file: the first of pi's variants that does, else
+    // the path given (so the error names it).
+    let file = if file.exists() {
+        file
+    } else {
+        pi_variants(path)
+            .iter()
+            .filter_map(|v| resolve(v, &base, home.as_deref()).ok())
+            .find(|f| f.exists())
+            .unwrap_or(file)
+    };
     let mut f = tokio::fs::File::open(&file)
         .await
         .with_context(|| format!("opening {}", file.display()))?;
@@ -69,6 +85,39 @@ fn resolve(path: &str, base: &Path, home: Option<&Path>) -> Result<PathBuf> {
     Ok(base.join(path))
 }
 
+/// Unicode spaces that pi reads as a plain space in a path
+/// (`UNICODE_SPACES`).
+fn is_unicode_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// The paths pi's `read` tries for `path` after `path` itself, in pi's
+/// order (`resolveToCwd` and `resolveReadPath`): `path` with Unicode spaces
+/// read as plain spaces and a leading `@` dropped, then that path with
+/// - a narrow no-break space before `AM.` / `PM.` (macOS screenshot names),
+/// - Unicode NFD (macOS file names),
+/// - `’` for `'` (macOS screenshot names in some languages),
+/// - NFD and `’` together.
+fn pi_variants(path: &str) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization as _;
+    let spaces: String = path
+        .chars()
+        .map(|c| if is_unicode_space(c) { ' ' } else { c })
+        .collect();
+    let normalized = spaces.strip_prefix('@').unwrap_or(&spaces).to_owned();
+    let screenshot = regex::Regex::new("(?i) (AM|PM)\\.")
+        .expect("a valid pattern")
+        .replace_all(&normalized, "\u{202F}$1.")
+        .into_owned();
+    let nfd: String = normalized.nfd().collect();
+    let curly = normalized.replace('\'', "\u{2019}");
+    let nfd_curly = nfd.replace('\'', "\u{2019}");
+    vec![normalized, screenshot, nfd, curly, nfd_curly]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +143,23 @@ mod tests {
         );
         assert!(resolve("", base, home).is_err());
         assert!(resolve("~/x", base, None).is_err());
+    }
+
+    #[test]
+    fn pi_variants_follow_pi_read() {
+        // A macOS screenshot: a narrow no-break space before PM.
+        let v = pi_variants("/Users/u/Desktop/Screenshot 2026-12-13 at 7.36.35 PM.png");
+        assert_eq!(
+            v[1],
+            "/Users/u/Desktop/Screenshot 2026-12-13 at 7.36.35\u{202F}PM.png"
+        );
+        // Unicode spaces read as plain ones, and a leading `@` goes.
+        assert_eq!(pi_variants("@a\u{00A0}b\u{3000}c")[0], "a b c");
+        // NFD, the curly apostrophe, and both.
+        let v = pi_variants("Capture d'\u{00E9}cran.png");
+        assert_eq!(v[2], "Capture d'e\u{0301}cran.png");
+        assert_eq!(v[3], "Capture d\u{2019}\u{00E9}cran.png");
+        assert_eq!(v[4], "Capture d\u{2019}e\u{0301}cran.png");
     }
 
     #[test]

@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "babysit"
-version = "0.37.1"
+version = "0.37.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -164,6 +164,7 @@ dependencies = [
  "strip-ansi-escapes",
  "tailscale",
  "tokio",
+ "unicode-normalization",
  "vt100",
  "zstd",
 ]
