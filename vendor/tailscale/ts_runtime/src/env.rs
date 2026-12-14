@@ -31,7 +31,16 @@ pub struct Env {
 impl Env {
     pub fn new(keys: ts_keys::NodeState) -> Self {
         Self {
-            bus: RetainedBus::spawn_default(),
+            // Unbounded: the bus delivers by awaiting each subscriber's
+            // mailbox, and subscribers publish from their handlers. With a
+            // bounded bus, a subscriber whose mailbox is full (DirectActor
+            // under traffic) and that publishes (its endpoints after every
+            // STUN result) waits on the bus while the bus waits on it, and
+            // the whole runtime stops.
+            bus: RetainedBus::spawn_with_mailbox(
+                RetainedBus::default(),
+                kameo::mailbox::unbounded(),
+            ),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),

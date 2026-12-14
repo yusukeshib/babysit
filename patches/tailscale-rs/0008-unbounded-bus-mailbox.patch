@@ -1,0 +1,34 @@
+ts_runtime: an unbounded mailbox for the bus, so publishing cannot deadlock
+
+RetainedBus delivers each message by awaiting `tell` on every subscriber,
+and subscribers publish from inside their handlers. Both mailboxes were
+bounded (64): when DirectActor's mailbox filled up under traffic, the bus
+blocked delivering to it, and DirectActor blocked publishing its endpoints
+(after every STUN result) to the full bus. Nothing moved again; the
+control runner's next publish blocked too, so self-node lookups hung until
+the embedding app restarted the node (every few minutes on a busy Mac).
+
+With an unbounded bus mailbox a publish never waits, so the subscriber
+drains its mailbox and the bus continues.
+
+diff --git a/ts_runtime/src/env.rs b/ts_runtime/src/env.rs
+--- a/ts_runtime/src/env.rs
++++ b/ts_runtime/src/env.rs
+@@ -31,7 +31,16 @@
+ impl Env {
+     pub fn new(keys: ts_keys::NodeState) -> Self {
+         Self {
+-            bus: RetainedBus::spawn_default(),
++            // Unbounded: the bus delivers by awaiting each subscriber's
++            // mailbox, and subscribers publish from their handlers. With a
++            // bounded bus, a subscriber whose mailbox is full (DirectActor
++            // under traffic) and that publishes (its endpoints after every
++            // STUN result) waits on the bus while the bus waits on it, and
++            // the whole runtime stops.
++            bus: RetainedBus::spawn_with_mailbox(
++                RetainedBus::default(),
++                kameo::mailbox::unbounded(),
++            ),
+             scheduler: Scheduler::spawn_default(),
+             registry: Registry::spawn_default(),
+             keys: Arc::new(keys),
