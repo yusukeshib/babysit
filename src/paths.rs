@@ -199,6 +199,12 @@ impl Babysit {
     pub fn title_path(&self, id: &str) -> PathBuf {
         self.session_dir(id).join("title")
     }
+
+    /// `<root>/host-label` — this host's human-readable label, set by
+    /// `babysit host-label` (see [`crate::host_label`]).
+    pub fn host_label_path(&self) -> PathBuf {
+        self.root.join("host-label")
+    }
 }
 
 /// Unix socket paths are limited to 104 bytes including the NUL on macOS (108

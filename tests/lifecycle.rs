@@ -546,3 +546,36 @@ async fn embedder_reaps_finished_workers() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// `babysit host-label` sets, shows and clears this host's label, and
+/// `__remote-info` (what `babysit hosts` probes) reports it.
+#[test]
+fn host_label_is_set_shown_reported_and_cleared() {
+    let root = temp_root("host-label");
+    let info = |root: &Path| json(&cli(root, &["__remote-info"]));
+    assert_eq!(info(&root).get("label"), None, "absent without one");
+    assert_eq!(
+        json(&cli(&root, &["host-label", "--json"]))["label"],
+        Value::Null
+    );
+    let set = cli(&root, &["host-label", "  Work\n Mac "]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    assert_eq!(String::from_utf8_lossy(&set.stdout).trim(), "Work Mac");
+    assert_eq!(
+        String::from_utf8_lossy(&cli(&root, &["host-label"]).stdout).trim(),
+        "Work Mac"
+    );
+    assert_eq!(info(&root)["label"], "Work Mac");
+    let empty = cli(&root, &["host-label", " "]);
+    assert!(!empty.status.success());
+    assert!(
+        stderr(&empty).contains("must not be empty"),
+        "{}",
+        stderr(&empty)
+    );
+    let cleared = cli(&root, &["host-label", "--clear", "--json"]);
+    assert!(cleared.status.success(), "{}", stderr(&cleared));
+    assert_eq!(json(&cleared)["label"], Value::Null);
+    assert_eq!(info(&root).get("label"), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
