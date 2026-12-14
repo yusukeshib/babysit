@@ -56,8 +56,8 @@ import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools = new Map(); const hooks = new Map(); const messages = [];
 extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
-let status;
-const ctx={hasUI:true,mode:'tui',ui:{notify(){},setStatus(_key,text){status=text;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
+let widget;
+const ctx={hasUI:true,mode:'tui',ui:{notify(){},setStatus(){throw new Error("the session list is a widget")},setWidget(_key,factory){widget=factory?.({requestRender(){}},{fg:(_,s)=>s});},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
 const call=async(name,args)=>{try {return await tools.get('babysit_'+name).execute('call',{description:'Verify remote '+name,...args},undefined,undefined,ctx);} catch(e){return {isError:true,content:[{text:e.message}],details:{}};}};
 const callLog=()=>fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(l=>JSON.parse(l));
 const metaPath=id=>${JSON.stringify(meta)}+'/'+id+'.json';
@@ -144,7 +144,7 @@ console.error('error: session not found'); process.exit(1);
 		},
 		`
 await new Promise(r => setTimeout(r, 4_000));
-const statusText = status ?? '';
+const statusText = widget?.render(200).join("\\n") ?? "";
 assert.equal(readMeta('timed-out').remoteTerminalState, 'dead');
 assert(readMeta('timed-out').remoteTerminalNote.includes('timeout has elapsed'), readMeta('timed-out').remoteTerminalNote);
 assert.equal(readMeta('still-bounded').remoteTerminalState, undefined);

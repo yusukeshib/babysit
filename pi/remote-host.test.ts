@@ -52,8 +52,8 @@ import {spyOn} from 'bun:test';
 import extension, {gcBabysitRoots,validateProcessHost} from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map(); const hooks=new Map(); const messages=[];
 extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage:m=>messages.push(m)});
-let status; let inputHooks=0;
-const ctx={hasUI:true,mode:'tui',ui:{setStatus(_key,text){status=text;},onTerminalInput(){inputHooks++;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true, sessionManager:{getSessionId:()=> 'fake',getSessionFile:()=> '/local/pi-session.jsonl'},model:{provider:'test',id:'test'}};
+let widget; const shown=()=>widget?.render(200).join("\\n"); let inputHooks=0;
+const ctx={hasUI:true,mode:'tui',ui:{setStatus(){assert.fail("the session list is a widget")},setWidget(_key,factory){widget=factory?.({requestRender(){}},{fg:(_,s)=>s});},onTerminalInput(){inputHooks++;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true, sessionManager:{getSessionId:()=> 'fake',getSessionFile:()=> '/local/pi-session.jsonl'},model:{provider:'test',id:'test'}};
 const call=async(name,args,signal)=>{args={description:'Verify remote '+name+' behavior',...args}; try {return await tools.get('babysit_'+name).execute('call',args,signal,undefined,ctx);} catch(e){return {isError:true,content:[{text:e.message}],details:{}};}};
 const read=()=>JSON.parse(fs.readFileSync(process.env.FAKE_STATE,'utf8'));
 const set=(values)=>fs.writeFileSync(process.env.FAKE_STATE,JSON.stringify({...read(),...values}));
@@ -104,8 +104,8 @@ const ghostKill=await call('kill',{id:'ghost'}); assert(!ghostKill.isError,JSON.
 const logReads=()=>read().calls.filter(c=>c.args.includes('log')).length;
 const beforeStatus=logReads();
 const passive=await call('run',{host:'alpha',name:'passive-list',description:'Check passive remote list',command:'sleep 10',continueAfterStart:true}); assert(!passive.isError,JSON.stringify(passive));
-assert.equal(logReads(),beforeStatus); assert.equal(inputHooks,0); assert(status?.includes('Check passive remote'),status);
-assert(!(await call('kill',{id:'passive-list'})).isError); assert.equal(logReads(),beforeStatus); assert(!(status??'').includes('Check passive remote'),status);
+assert.equal(logReads(),beforeStatus); assert.equal(inputHooks,0); assert(shown()?.includes('Check passive remote'),shown());
+assert(!(await call('kill',{id:'passive-list'})).isError); assert.equal(logReads(),beforeStatus); assert(!(shown()??"").includes('Check passive remote'),shown());
 // A restarted remote session clears its previously persisted terminal state.
 const finalRemoteId=meta('passive-list').babysitId; const restarted=read(); Object.assign(restarted.sessions.alpha[finalRemoteId],{state:'running',alive:true,exit_code:null}); fs.writeFileSync(process.env.FAKE_STATE,JSON.stringify(restarted)); assert(!(await call('check',{id:'passive-list'})).isError); assert.equal(meta('passive-list').remoteTerminalState,undefined); assert(!(await call('kill',{id:'passive-list'})).isError);
 // Legacy metadata without a description remains readable.
