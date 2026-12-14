@@ -112,11 +112,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a registration request that does not long-poll for an interactive login.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bound on a request to control made while handling a message (a map update, the map stream
-/// request, a ping answer). The runner answers nothing else while it waits, including
-/// self-node lookups, so a stalled control connection must not hold it forever.
-const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Delay before the first retry of a failed connection to control.
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -397,39 +392,22 @@ impl ControlRunner {
         f(request).await
     }
 
-    /// Send this node's current fields to control. A failed or timed-out request means the
-    /// control connection is broken: the runner stops, and its supervisor starts it again,
-    /// which reconnects (as when the map stream ends).
-    async fn update_map_request(&self, ctx: &mut Context<Self, ()>) {
+    async fn update_map_request(&self) {
         let RegState::Registered(conn) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
         };
 
-        let result = tokio::time::timeout(
-            CONTROL_REQUEST_TIMEOUT,
-            self.with_map_request(false, async |req| {
-                send_map_request(
-                    req,
-                    &self.params.config.server_url.join("machine/map").unwrap(),
-                    conn,
-                )
-                .await
-            }),
-        )
-        .await;
-
-        match result {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "updating the map request failed; reconnecting to control");
-                ctx.stop();
-            }
-            Err(_) => {
-                tracing::warn!("updating the map request timed out; reconnecting to control");
-                ctx.stop();
-            }
-        }
+        self.with_map_request(false, async |req| {
+            send_map_request(
+                req,
+                &self.params.config.server_url.join("machine/map").unwrap(),
+                conn,
+            )
+            .await
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -484,28 +462,14 @@ impl Message<RegisterResult> for ControlRunner {
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
-        let reader = match tokio::time::timeout(
-            CONTROL_REQUEST_TIMEOUT,
-            self.with_map_request(true, async |req| {
+        let reader = self
+            .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
                 send_map_request(req, &map_url, &conn).await
-            }),
-        )
-        .await
-        {
-            Ok(Ok(reader)) => reader,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "requesting the map stream failed; reconnecting to control");
-                ctx.stop();
-                return;
-            }
-            Err(_) => {
-                tracing::warn!("requesting the map stream timed out; reconnecting to control");
-                ctx.stop();
-                return;
-            }
-        };
+            })
+            .await
+            .unwrap();
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -542,15 +506,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         };
 
-        if let RegState::Registered(conn) = &self.state
-            && tokio::time::timeout(
-                CONTROL_REQUEST_TIMEOUT,
-                handle_ping(&msg, &self.params.config.server_url, conn),
-            )
-            .await
-            .is_err()
-        {
-            tracing::warn!("answering a control ping timed out");
+        if let RegState::Registered(conn) = &self.state {
+            let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
         }
 
         if let Some(dial_plan) = &msg.dial_plan
@@ -599,26 +556,26 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
 impl Message<direct::NewEndpoints> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: direct::NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: direct::NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
         if self.endpoints == msg.0.as_ref() {
             return;
         }
 
         self.endpoints = msg.0.to_vec();
-        self.update_map_request(ctx).await;
+        self.update_map_request().await;
     }
 }
 
 impl Message<DerpLatencyMeasurement> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: DerpLatencyMeasurement, ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: DerpLatencyMeasurement, _ctx: &mut Context<Self, Self::Reply>) {
         if self.derp_latency_measurement.as_ref() == Some(&msg) {
             return;
         }
 
         self.derp_latency_measurement = Some(msg);
-        self.update_map_request(ctx).await;
+        self.update_map_request().await;
     }
 }
 

@@ -103,8 +103,7 @@ dials the peer, so it must run on the client too.
   `control answers again`, and restarts only if control stays silent for
   5 minutes. (Before 0.39.4, serve restarted every node within seconds of
   such a drop, and a restarted node could not get back on the tailnet until
-  control answered again.) Requests the tailnet runtime makes to control
-  are bounded to 30 seconds; one that fails reconnects to control.
+  control answered again.)
 - **Compression:** command output is sent zstd-compressed (flushed per
   chunk, so streamed output such as `attach` and `log --follow` arrives
   without delay) when both ends run 0.24 or later; older peers on either
