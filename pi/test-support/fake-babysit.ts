@@ -28,6 +28,8 @@ import { spawnSync } from "node:child_process";
  * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
  * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
  *   (default `{ state: 'killed', alive: false }`).
+ * Every call ends once its parent process is gone (FAKE_NO_PARENT_GUARD=1
+ * turns that off, to test the extension's own cleanup).
  * Positional values that start with `-` and are not after `--` are rejected
  * as clap does (`-h` prints help and exits 0), so tests notice a missing `--`.
  */
@@ -36,7 +38,14 @@ import fs from 'node:fs';
 const file = process.env.FAKE_STATE;
 const lock = file + '.lock';
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
-const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch { Atomics.wait(sleeper, 0, 0, 5); } } };
+// Only a held lock is waited for: once the test removed its state directory,
+// mkdir fails with ENOENT forever and the call must end, not spin.
+const acquire = () => { for (;;) { try { fs.mkdirSync(lock); return; } catch (error) { if (error?.code !== 'EEXIST') process.exit(1); Atomics.wait(sleeper, 0, 0, 5); } } };
+// The extension starts this in its own process group, so nothing signals it
+// when the test process ends: end with the parent (log --follow, events and
+// hangs would otherwise run forever).
+const parent = process.ppid;
+if (!process.env.FAKE_NO_PARENT_GUARD) setInterval(() => { if (process.ppid !== parent) process.exit(0); }, 500).unref();
 const release = () => fs.rmdirSync(lock);
 const update = (fn) => { acquire(); try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); const r = fn(s); fs.writeFileSync(file + '.tmp', JSON.stringify(s)); fs.renameSync(file + '.tmp', file); return r; } finally { release(); } };
 const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));

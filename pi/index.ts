@@ -215,6 +215,51 @@ export function normalizeSession(s: BsSession): BsSession {
 // babysit CLI helpers
 // ---------------------------------------------------------------------------
 
+// CLI children run in their own process group (`detached`), so they get no
+// signal when this process ends: a command still running then (a resident
+// `log --follow`, a call that hangs) would be left behind forever. Every one
+// is recorded until it closes and its group is terminated when this process
+// exits or pi quits. The set lives on globalThis so an extension reload
+// shares it and registers the exit hook only once.
+const CLI_CHILDREN_KEY = Symbol.for("pi-babysit.cliChildren");
+const cliChildren: Set<ChildProcess> = ((globalThis as Record<symbol, unknown>)[CLI_CHILDREN_KEY] as
+	| Set<ChildProcess>
+	| undefined) ?? (() => {
+	const children = new Set<ChildProcess>();
+	(globalThis as Record<symbol, unknown>)[CLI_CHILDREN_KEY] = children;
+	process.on("exit", () => {
+		for (const child of children) terminateCliChild(child);
+	});
+	return children;
+})();
+
+function trackCliChild(child: ChildProcess): ChildProcess {
+	cliChildren.add(child);
+	const forget = () => cliChildren.delete(child);
+	child.once("close", forget);
+	child.once("error", forget);
+	return child;
+}
+
+/** SIGTERM the child's process group (the child alone if that fails). */
+function terminateCliChild(child: ChildProcess): void {
+	try {
+		if (child.pid) process.kill(-child.pid, "SIGTERM");
+		else child.kill("SIGTERM");
+	} catch {
+		try {
+			child.kill("SIGTERM");
+		} catch {
+			// Already gone.
+		}
+	}
+}
+
+/** Terminate every CLI child still running (pi quits). */
+function terminateCliChildren(): void {
+	for (const child of cliChildren) terminateCliChild(child);
+}
+
 // Async, NON-BLOCKING spawn. Using spawnSync here would block Node's event
 // loop (and thus freeze the whole TUI) for the entire duration of the child —
 // which for `babysit wait` can be minutes or forever. A streamed async spawn
@@ -262,11 +307,11 @@ function bs(
 		// Own a process group: a process the CLI starts (an older babysit's
 		// transport helper) shares our pipes, so signalling only the CLI would
 		// leave it alive and `close` (and therefore cancellation) blocked on it.
-		const child = spawn(BABYSIT_BIN, args, {
+		const child = trackCliChild(spawn(BABYSIT_BIN, args, {
 			cwd: opts.cwd,
 			env,
 			detached: true,
-		});
+		}));
 		let stdout = "";
 		let stderr = "";
 		let settled = false;
@@ -276,14 +321,7 @@ function bs(
 			opts.signal?.removeEventListener("abort", onAbort);
 			resolve(result);
 		};
-		const onAbort = () => {
-			try {
-				if (child.pid) process.kill(-child.pid, "SIGTERM");
-				else child.kill("SIGTERM");
-			} catch {
-				child.kill("SIGTERM");
-			}
-		};
+		const onAbort = () => terminateCliChild(child);
 		opts.signal?.addEventListener("abort", onAbort, { once: true });
 		const stdoutBound = !opts.unboundedStdout && (args.includes("log") || args.includes("screenshot"))
 			? (opts.maxStdoutBytes ?? 32_000)
@@ -2611,11 +2649,7 @@ function stopProgressFollower(cached: TaskProgressCache): void {
 	const follower = cached.follower;
 	if (!follower) return;
 	cached.follower = undefined;
-	try {
-		if (follower.child.pid) process.kill(-follower.child.pid, "SIGTERM");
-	} catch {
-		follower.child.kill("SIGTERM");
-	}
+	terminateCliChild(follower.child);
 }
 
 function dropTaskProgress(id: string): void {
@@ -2645,11 +2679,11 @@ function startProgressFollower(id: string, cached: TaskProgressCache): void {
 	const meta = readMeta(id);
 	const bsId = meta ? babysitIdOf(id, meta) : id;
 	const args = [...sessionRegistryArgs(meta), "log", "-s", bsId, "--raw", "--follow", "--since", String(cached.offset)];
-	const child = spawn(BABYSIT_BIN, args, {
+	const child = trackCliChild(spawn(BABYSIT_BIN, args, {
 		env: setBabysitScope({ ...process.env }),
 		detached: true,
 		stdio: ["ignore", "pipe", "ignore"],
-	});
+	}));
 	const closed = new Promise<void>((resolve) => {
 		child.on("error", () => resolve());
 		child.on("close", () => resolve());
@@ -5304,6 +5338,8 @@ export default function (pi: ExtensionAPI) {
 		// never end on their own.
 		if (shouldTerminateSessionsOnShutdown(event?.reason)) {
 			await terminateSessionsOnQuit();
+			// CLI calls still in flight (none of them outlives a quitting pi).
+			terminateCliChildren();
 		}
 		clearTaskProgress();
 		closeRegistryChannels();
