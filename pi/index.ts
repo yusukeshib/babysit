@@ -41,7 +41,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { getCapabilities, hyperlink, sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	getCapabilities,
+	hyperlink,
+	truncateToWidth,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { RegistryChannel } from "./registry-channel";
@@ -3234,45 +3242,138 @@ async function spawnSubagent(
 }
 
 // ---------------------------------------------------------------------------
-// status line (passive one-line list of active sessions)
+// session widget (running sessions above the editor, as babysit-app lists them)
 // ---------------------------------------------------------------------------
 
-/** Key of the extension status pi shows in its footer (TUI only). */
-export const SESSION_STATUS_KEY = "pi-babysit";
-/** Maximum terminal columns of one session title in the status line. */
-export const SESSION_STATUS_TITLE_WIDTH = 24;
+/** Key of the session widget pi shows above the editor (TUI only). */
+export const SESSION_WIDGET_KEY = "pi-babysit";
+/** Session rows shown while the widget is open; the rest are counted on one more row. */
+export const SESSION_WIDGET_MAX_ROWS = 8;
 
-/** Running sessions (including reusable idle agents), newest first. */
+/** Running sessions (including reusable idle agents), oldest first. */
 export function activeSessions(sessions: BsSession[], startedAt: (id: string) => number): BsSession[] {
 	const active = sessions.filter((session) => session.state === "running");
 	const started = new Map(active.map((session) => [session.id, startedAt(session.id)]));
-	active.sort((a, b) => (started.get(b.id) ?? 0) - (started.get(a.id) ?? 0) || b.id.localeCompare(a.id));
+	active.sort((a, b) => (started.get(a.id) ?? 0) - (started.get(b.id) ?? 0) || a.id.localeCompare(b.id));
 	return active;
 }
 
-export interface SessionStatusItem {
+export interface SessionWidgetItem {
+	kind: "process" | "subagent";
+	/** The tool-facing session id (no `-xxxxxx` suffix), the only linked part of a row. */
+	id: string;
 	title: string;
 	/** babysit:// URL of the session; omitted when links are not wanted. */
 	link?: string;
+	/** The host, when it is not this machine. */
+	host?: string;
+	/** Start time (epoch ms on this machine), when known. */
+	startedAt?: number;
+}
+
+/** The widget's colors, a subset of pi's theme. */
+export interface SessionWidgetTheme {
+	fg(color: "accent" | "muted" | "dim", text: string): string;
+}
+
+/** `2 agents, 1 process running`: running sessions counted by kind, agents first. */
+export function sessionWidgetSummary(items: readonly Pick<SessionWidgetItem, "kind">[]): string {
+	const count = (kind: SessionWidgetItem["kind"]) => items.filter((item) => item.kind === kind).length;
+	const parts = [
+		[count("subagent"), "agent"],
+		[count("process"), "process"],
+	] as const;
+	return `${parts
+		.filter(([n]) => n > 0)
+		.map(([n, noun]) => `${n} ${noun}${n === 1 ? "" : noun === "process" ? "es" : "s"}`)
+		.join(", ")} running`;
 }
 
 /**
- * The status text for the active sessions: `build · review`, the session
- * names alone with no icons or kind marks. Each title is one line truncated to
- * SESSION_STATUS_TITLE_WIDTH columns; with a link, the title is an OSC 8
- * hyperlink. Undefined when nothing is active, which clears the status.
+ * How long a session has run, to the minute (`<1m`, `12m`, `1h 05m`), so
+ * the widget changes about once a minute rather than on every poll tick.
  */
-export function sessionStatusText(items: SessionStatusItem[]): string | undefined {
-	if (items.length === 0) return undefined;
-	const rendered = items.map((item) => {
+export function sessionWidgetElapsed(ms: number): string {
+	const minutes = Math.floor(Math.max(0, ms) / 60_000);
+	if (minutes < 1) return "<1m";
+	if (minutes < 60) return `${minutes}m`;
+	return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/**
+ * The widget's lines: a header counting the sessions by kind (`▾`/`▸` shows
+ * whether it is open), then, while open, one row per session: kind mark and
+ * title on the left; id (an OSC 8 link when it has one), host and elapsed
+ * time on the right. Only the id is a link. Titles are truncated to fit the
+ * width; past SESSION_WIDGET_MAX_ROWS rows the rest are counted on one row.
+ */
+export function sessionWidgetLines(
+	items: readonly SessionWidgetItem[],
+	width: number,
+	theme: SessionWidgetTheme,
+	open: boolean,
+	now: number,
+): string[] {
+	if (items.length === 0 || width <= 0) return [];
+	const lines = [truncateToWidth(theme.fg("muted", `${open ? "▾" : "▸"} ${sessionWidgetSummary(items)}`), width, "…")];
+	if (!open) return lines;
+	const shown = items.length > SESSION_WIDGET_MAX_ROWS ? items.slice(0, SESSION_WIDGET_MAX_ROWS - 1) : items;
+	for (const item of shown) {
+		const id = escapeCommandForDisplay(item.id);
+		const host = item.host ? escapeCommandForDisplay(item.host.replace(/^ts:\/\//, "")) : undefined;
+		const elapsed = item.startedAt === undefined ? undefined : sessionWidgetElapsed(now - item.startedAt);
+		const right = [
+			theme.fg("accent", item.link ? hyperlink(id, item.link) : id),
+			...(host ? [theme.fg("muted", host)] : []),
+			...(elapsed ? [theme.fg("dim", elapsed)] : []),
+		].join("  ");
+		const rightWidth = visibleWidth(right);
+		const mark = item.kind === "subagent" ? "@" : "$";
 		const title = escapeCommandForDisplay(item.title.replace(/\s+/g, " ").trim()) || "?";
-		// Plain-text truncation: truncateToWidth would add SGR resets to every item.
-		const shown = visibleWidth(title) <= SESSION_STATUS_TITLE_WIDTH
-			? title
-			: `${sliceByColumn(title, 0, SESSION_STATUS_TITLE_WIDTH - 1, true)}…`;
-		return item.link ? hyperlink(shown, item.link) : shown;
-	});
-	return rendered.join(" · ");
+		const leftWidth = width - rightWidth - 2;
+		if (leftWidth < 6) {
+			// Too narrow for both sides: the title alone.
+			lines.push(truncateToWidth(`  ${theme.fg("muted", mark)} ${title}`, width, "…"));
+			continue;
+		}
+		const left = truncateToWidth(`  ${theme.fg("muted", mark)} ${title}`, leftWidth, "…");
+		lines.push(`${left}${" ".repeat(width - visibleWidth(left) - rightWidth)}${right}`);
+	}
+	if (shown.length < items.length) lines.push(theme.fg("dim", truncateToWidth(`  … ${items.length - shown.length} more`, width, "…")));
+	return lines;
+}
+
+/**
+ * The session widget component. The header row toggles it open and closed
+ * with a left click. `update` replaces the rows; the caller asks for the render.
+ */
+export function createSessionWidget(
+	theme: SessionWidgetTheme,
+	state: { open: boolean },
+	requestRender: () => void,
+	now: () => number = Date.now,
+): Component & { update(items: SessionWidgetItem[]): void } {
+	let items: SessionWidgetItem[] = [];
+	return {
+		update(next) {
+			items = next;
+		},
+		render(width) {
+			return sessionWidgetLines(items, width, theme, state.open, now());
+		},
+		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			if (event.y !== 0 || event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+			if (event.type === "press") {
+				state.open = !state.open;
+				requestRender();
+				return { handled: true, render: true };
+			}
+			// Pi synthesizes a click after press/release; do not toggle twice.
+			if (event.type === "click" || event.type === "release") return { handled: true, render: false };
+			return undefined;
+		},
+		invalidate() {},
+	};
 }
 
 /** The babysit CLI command that runs `command` against a session on its host. */
@@ -3359,7 +3460,7 @@ export const TOOL_RESULT_LIST_LINKS_MAX = 20;
 
 /**
  * The link for tracked session `id`, or undefined when no session is known.
- * `host` is a registry-reported host, preferred like the status line does.
+ * `host` is a registry-reported host, preferred like the session widget does.
  */
 export function sessionToolLink(id: string, host?: string): ToolResultLink | undefined {
 	const meta = readMeta(id);
@@ -3405,6 +3506,128 @@ export function withSessionLinks<R extends { details?: unknown }>(result: R, cal
 	if (links.length === 0) return result;
 	const details = result.details && typeof result.details === "object" ? result.details : {};
 	return { ...result, details: { ...details, links } };
+}
+
+// ---------------------------------------------------------------------------
+// tool rows (one-line headers, as babysit-app shows tool calls)
+// ---------------------------------------------------------------------------
+
+/** The colors of a tool row, a subset of pi's theme. */
+export interface ToolRowTheme {
+	fg(color: "toolTitle" | "accent" | "muted" | "dim" | "error", text: string): string;
+}
+
+/** How long a tool call took: `408 ms`, `2.4s`, `1m 05s`. */
+export function toolCallDuration(ms: number): string {
+	if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+	if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+	const seconds = Math.floor(ms / 1000);
+	return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+/**
+ * A tool call's header line: tool name and summary on the left; on the right
+ * the sessions it concerns (accent ids, ` · `-separated, each an OSC 8 link
+ * when it has a URL) and its status. Only the ids are links. The summary is
+ * cut before the right side is.
+ */
+export function toolHeaderLine(
+	name: string,
+	summary: string,
+	links: readonly { text: string; url?: string }[],
+	status: { text: string; color: "muted" | "dim" | "error" } | undefined,
+	width: number,
+	theme: ToolRowTheme,
+): string {
+	if (width <= 0) return "";
+	const sessions = links
+		.map((link) => {
+			const id = escapeCommandForDisplay(link.text);
+			return theme.fg("accent", link.url ? hyperlink(id, link.url) : id);
+		})
+		.join(theme.fg("dim", " · "));
+	const right = [sessions, status ? theme.fg(status.color, status.text) : ""].filter(Boolean).join("  ");
+	const rightWidth = visibleWidth(right);
+	const text = escapeCommandForDisplay(summary.replace(/\s+/g, " ").trim());
+	const left = `${theme.fg("toolTitle", name)}${text ? ` ${text}` : ""}`;
+	const leftWidth = width - rightWidth - 2;
+	if (!right) return truncateToWidth(left, width, "…");
+	if (leftWidth < Math.min(visibleWidth(name), 12)) return truncateToWidth(`${left}  ${right}`, width, "…");
+	const shown = truncateToWidth(left, leftWidth, "…");
+	return `${shown}${" ".repeat(width - visibleWidth(shown) - rightWidth)}${right}`;
+}
+
+/** The `details.links` a (partial) tool result carries. */
+function resultLinks(details: unknown): ToolResultLink[] {
+	const links = (details as { links?: unknown } | undefined)?.links;
+	return Array.isArray(links)
+		? links.filter((link): link is ToolResultLink => typeof link?.text === "string" && typeof link?.url === "string")
+		: [];
+}
+
+interface ToolRowState {
+	links?: ToolResultLink[];
+}
+
+/** Lines a collapsed failed call shows below its header. */
+const TOOL_ERROR_PREVIEW_LINES = 3;
+
+/**
+ * renderCall and renderResult for a babysit tool: a one-line header (see
+ * toolHeaderLine) with the call's description as its summary. The sessions
+ * come from the result's `details.links`, which renderResult records for the
+ * header. Collapsed, a call shows only its header (a failed one also the
+ * first lines of its result); expanded, the whole result.
+ */
+export function babysitToolRenderers(name: string) {
+	const line = (render: (width: number) => string): Component => ({
+		render: (width) => [render(width)],
+		invalidate() {},
+	});
+	const text = (body: string): Component => ({
+		render: (width) => body.split("\n").map((row) => truncateToWidth(row, width, "…")),
+		invalidate() {},
+	});
+	return {
+		renderCall(
+			args: { description?: unknown },
+			theme: ToolRowTheme,
+			context: { state: ToolRowState; executionStarted: boolean; isPartial: boolean; isError: boolean; durationMs?: number },
+		): Component {
+			const summary = typeof args?.description === "string" ? args.description : "";
+			const status = context.durationMs !== undefined
+				? { text: toolCallDuration(context.durationMs), color: context.isError ? "error" as const : "dim" as const }
+				: context.executionStarted && context.isPartial
+					? { text: "running…", color: "muted" as const }
+					: undefined;
+			return line((width) => toolHeaderLine(name, summary, context.state.links ?? [], status, width, theme));
+		},
+		renderResult(
+			result: { content?: unknown; details?: unknown },
+			options: { expanded: boolean; isPartial: boolean },
+			theme: ToolRowTheme,
+			context: { state: ToolRowState; isError: boolean; invalidate(): void },
+		): Component {
+			const links = resultLinks(result.details);
+			const known = context.state.links ?? [];
+			if (links.length !== known.length || links.some((link, i) => link.text !== known[i]?.text || link.url !== known[i]?.url)) {
+				context.state.links = links;
+				// The header renders from the state: redraw it with the new links.
+				context.invalidate();
+			}
+			const body = (Array.isArray(result.content) ? result.content : [])
+				.flatMap((part: { type?: unknown; text?: unknown }) => part?.type === "text" && typeof part.text === "string" ? [part.text] : [])
+				.join("\n")
+				.replace(/\s+$/, "");
+			if (!body || options.isPartial) return { render: () => [], invalidate() {} };
+			if (options.expanded) return text(body);
+			if (!context.isError) return { render: () => [], invalidate() {} };
+			const rows = body.split("\n");
+			const preview = rows.slice(0, TOOL_ERROR_PREVIEW_LINES).map((row) => theme.fg("error", row));
+			if (rows.length > TOOL_ERROR_PREVIEW_LINES) preview.push(theme.fg("dim", `… ${rows.length - TOOL_ERROR_PREVIEW_LINES} more lines`));
+			return text(preview.join("\n"));
+		},
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -4511,6 +4734,7 @@ export default function (pi: ExtensionAPI) {
 	): void => {
 		const execute = tool.execute;
 		pi.registerTool({
+			...babysitToolRenderers(tool.name),
 			...tool,
 			description: tool.description + " Always provide a short human-readable `description` explaining the purpose of this operation.",
 			promptGuidelines: [
@@ -4848,35 +5072,72 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	// The status text last published. A change is published at once; it is
-	// cleared when no session is active. The status line is TUI-only: in RPC mode Pi
-	// would forward every setStatus to the client as an extension UI request,
-	// so nothing is published there.
-	let sessionStatus: string | undefined;
+	// The session widget. It is TUI-only: in RPC mode Pi would forward every
+	// setWidget to the client as an extension UI request, and clients such as
+	// babysit-app list the running children themselves. The key of what was
+	// last shown (rows and elapsed minutes) keeps unchanged ticks from rendering;
+	// the widget is removed when no session is active.
+	let sessionWidget: ReturnType<typeof createSessionWidget> | undefined;
+	let sessionWidgetRender: (() => void) | undefined;
+	let sessionWidgetKey: string | undefined;
+	const sessionWidgetState = { open: true };
+	const clearSessionWidget = (ctx: ExtensionContext | undefined) => {
+		if (sessionWidgetKey === undefined) return;
+		sessionWidget = undefined;
+		sessionWidgetRender = undefined;
+		sessionWidgetKey = undefined;
+		try {
+			if (ctx?.hasUI) ctx.ui.setWidget(SESSION_WIDGET_KEY, undefined);
+		} catch {
+			// A context already replaced by the next session has nothing to clear.
+		}
+	};
 	const refreshStatus = async (ctx: ExtensionContext, snapshot?: BsSession[]) => {
 		if (ctx.mode !== "tui") return;
-		// The status line shows running sessions: the poller's view (pushed
+		// The widget shows running sessions: the poller's view (pushed
 		// snapshots, unsettled sessions, backoff for failing hosts) is enough,
 		// and a full fresh listing would contact every registry ever used.
 		const all = snapshot ?? (await listSessions({ poll: true })).sessions;
 		const links = getCapabilities().hyperlinks;
-		// The status line names this pi's own work, not the references it addresses.
+		// The widget names this pi's own work, not the references it addresses.
 		const own = all.filter((session) => isOwnSession(readMeta(session.id)));
-		const items = activeSessions(own, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionStatusItem => {
+		const items = activeSessions(own, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionWidgetItem => {
 			const meta = readMeta(session.id);
-			// The name nursery shows: the babysit title (set from the recorded
-			// description), else the babysit session id.
-			const title = meta?.description?.trim() || (meta ? babysitIdOf(session.id, meta) : session.id);
+			const host = session.host ?? meta?.host ?? LOCAL_HOST;
 			return {
-				title,
+				kind: meta?.kind ?? "process",
+				id: session.id,
+				// The recorded description, else the command or task.
+				title: sessionPreview(meta) || session.id,
 				// The link opens on the machine running pi, in whatever app handles babysit:// URLs.
-				link: links && meta ? sessionLink(session.host ?? meta.host ?? LOCAL_HOST, babysitIdOf(session.id, meta)) : undefined,
+				link: links && meta ? sessionLink(host, babysitIdOf(session.id, meta)) : undefined,
+				host: host === LOCAL_HOST ? undefined : host,
+				startedAt: meta?.startedAt,
 			};
 		});
-		const text = sessionStatusText(items);
-		if (text === sessionStatus) return;
-		sessionStatus = text;
-		ctx.ui.setStatus(SESSION_STATUS_KEY, text);
+		if (items.length === 0) {
+			clearSessionWidget(ctx);
+			return;
+		}
+		const now = Date.now();
+		const key = JSON.stringify(items.map((item) => [
+			item,
+			item.startedAt === undefined ? undefined : sessionWidgetElapsed(now - item.startedAt),
+		]));
+		if (key === sessionWidgetKey) return;
+		sessionWidgetKey = key;
+		if (sessionWidget) {
+			sessionWidget.update(items);
+			sessionWidgetRender?.();
+			return;
+		}
+		ctx.ui.setWidget(SESSION_WIDGET_KEY, (tui, theme) => {
+			const widget = createSessionWidget(theme, sessionWidgetState, () => tui.requestRender());
+			widget.update(items);
+			sessionWidget = widget;
+			sessionWidgetRender = () => tui.requestRender();
+			return widget;
+		}, { placement: "aboveEditor" });
 	};
 
 	type DisplayStatus = "started" | "running" | "idle" | "success" | "failed" | "terminated";
@@ -5032,15 +5293,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (event, ctx?: ExtensionContext) => {
 		// The next extension instance (reload, session switch) starts with no
-		// status; do not leave this one's sessions in the footer.
-		if (sessionStatus !== undefined) {
-			sessionStatus = undefined;
-			try {
-				if (ctx?.hasUI) ctx.ui.setStatus(SESSION_STATUS_KEY, undefined);
-			} catch {
-				// A context already replaced by the next session has nothing to clear.
-			}
-		}
+		// widget; do not leave this one's sessions above the editor.
+		clearSessionWidget(ctx);
 		if (pollTimer) clearInterval(pollTimer);
 		pollTimer = undefined;
 		pollCtx = undefined;

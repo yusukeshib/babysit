@@ -59,7 +59,7 @@ import { spawnSync } from 'node:child_process';
 const { default: extension } = await import(${JSON.stringify(path.join(import.meta.dir, "index.ts"))});
 const tools = new Map(), hooks = new Map();
 extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {} });
-const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, ui: { setStatus() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'subagent-outside', getSessionFile: () => undefined } };
+const ctx = { hasUI: true, mode: 'tui', cwd: ${JSON.stringify(dir)}, ui: { setStatus() {}, setWidget() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'subagent-outside', getSessionFile: () => undefined } };
 await hooks.get('session_start')?.({}, ctx);
 const call = (name, params) => tools.get(name).execute('t', { description: 'Exercise outside input', ...params }, undefined, undefined, ctx);
 const started = await call('babysit_run', { profile: 'subagent', name: 'worker', task: 'first', foreground: true, timeout: '60s', reapAfter: 'none' });

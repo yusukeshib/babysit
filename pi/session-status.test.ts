@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-test("TUI status line names the active sessions, links them when supported, and clears on shutdown", () => {
+test("TUI session widget lists the active sessions, links their ids when supported, and clears on shutdown", () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi status ' test-"));
 	const root = path.join(dir, "session root");
 	const cli = path.join(dir, "babysit ' cli");
@@ -54,36 +54,49 @@ let hyperlinks=false;
 const capabilities=tui.getCapabilities();
 mock.module(tuiPath,()=>({...tui,getCapabilities:()=>({...capabilities,hyperlinks})}));
 const {default:extension}=await import(${JSON.stringify(path.join(import.meta.dir, "index.ts"))});
-const hooks=new Map(), messages=[], statuses=[];
+const hooks=new Map(), messages=[], widgets=[];
+let renders=0;
 extension({registerTool(){},on:(n,h)=>hooks.set(n,h),getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=> 'low',sendMessage:m=>messages.push(m)});
-const ctx={hasUI:true,mode:'tui',cwd:${JSON.stringify(import.meta.dir)},isIdle:()=>true,ui:{setStatus:(...args)=>statuses.push(args),setWidget:()=>assert.fail('the session list is a status, not a widget'),notify(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},sessionManager:{getSessionId:()=> 'status-test',getSessionFile:()=>undefined}};
+const theme={fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s};
+let component;
+const ctx={hasUI:true,mode:'tui',cwd:${JSON.stringify(import.meta.dir)},isIdle:()=>true,ui:{setWidget:(key,factory,options)=>{widgets.push([key,typeof factory,options]); component=factory?factory({requestRender:()=>renders++},theme):undefined;},setStatus:()=>assert.fail('the session list is a widget, not a status'),notify(){},theme},sessionManager:{getSessionId:()=> 'status-test',getSessionFile:()=>undefined}};
 const read=()=>JSON.parse(fs.readFileSync(process.env.FAKE_LOG_STATE,'utf8'));
-const until=async(predicate,what)=>{for(let i=0;i<100&&!predicate();i++) await new Promise(r=>setTimeout(r,50)); assert(predicate(),what+': '+JSON.stringify({statuses,calls:read().calls.map(c=>c.args.join(' '))}));};
+const until=async(predicate,what)=>{for(let i=0;i<100&&!predicate();i++) await new Promise(r=>setTimeout(r,50)); assert(predicate(),what+': '+JSON.stringify({widgets,calls:read().calls.map(c=>c.args.join(' '))}));};
+const rows=()=>component.render(70).map(line=>line.trimEnd());
 await hooks.get('session_start')({},ctx);
-// Newest first (none has a start time here, so by id); names only, no icons or kind marks.
-await until(()=>statuses.length>0,'the poller must publish the status');
-assert.deepEqual(statuses,[['pi-babysit','Remote build · Build locally · local-agent']]);
-// Process logs are never read for the status.
-assert(!read().calls.some(c=>c.args.includes('log')&&!c.args.includes('--raw')),'status must not read process logs');
-// Ticks with the same sessions publish nothing more.
+await until(()=>widgets.length>0,'the poller must publish the widget');
+assert.deepEqual(widgets,[['pi-babysit','function',{placement:'aboveEditor'}]]);
+// Oldest first (none has a start time here, so by id); without a description
+// the title is the task; another host is named.
+const pad=(left,right)=>left.padEnd(70-right.length)+right;
+assert.deepEqual(rows(),[
+ '▾ 1 agent, 2 processes running',
+ pad('  @ Legacy agent task','local-agent'),
+ pad('  $ Build locally',"process'quoted"),
+ pad('  $ Remote build','remote-process  user@server'),
+]);
+// Process logs are never read for the widget.
+assert(!read().calls.some(c=>c.args.includes('log')&&!c.args.includes('--raw')),'widget must not read process logs');
+// Ticks with the same sessions render nothing more.
 await new Promise(r=>setTimeout(r,1000));
-assert.equal(statuses.length,1);
-// With hyperlink support each item links to its session on its host.
+assert.equal(widgets.length,1);
+assert.equal(renders,0);
+// With hyperlink support only each id links to its session on its host; the
+// same component is updated in place.
 hyperlinks=true;
-await until(()=>statuses.length>1,'enabling links must republish');
+await until(()=>renders>0,'enabling links must rerender');
+assert.equal(widgets.length,1);
 const link=(host,id,text)=>'\\x1b]8;;babysit://open?host='+host+'&session='+id+'\\x1b\\\\'+text+'\\x1b]8;;\\x1b\\\\';
-assert.deepEqual(statuses[1],['pi-babysit',[
- link('user%40server',"remote-it's",'Remote build'),
- link('local',"process'quoted",'Build locally'),
- // Without a description the name is the babysit session id.
- link('local','local-agent','local-agent'),
-].join(' · ')]);
+const linked=rows();
+assert(linked[1].startsWith('  @ Legacy agent task ')&&linked[1].endsWith(link('local','local-agent','local-agent')),linked[1]);
+assert(linked[2].endsWith(link('local',"process'quoted","process'quoted")),linked[2]);
+assert(linked[3].endsWith(link('user%40server',"remote-it's",'remote-process')+'  user@server'),linked[3]);
 await new Promise(r=>setTimeout(r,500));
-assert.equal(statuses.length,2);
-// Reload and session switches start the next instance without a status.
+assert.equal(renders,1);
+// Reload and session switches start the next instance without a widget.
 await hooks.get('session_shutdown')({reason:'reload'},ctx);
-assert.deepEqual(statuses.at(-1),['pi-babysit',undefined]);
-assert.equal(statuses.length,3);
+assert.deepEqual(widgets.at(-1),['pi-babysit','undefined',undefined]);
+assert.equal(widgets.length,2);
 `);
 	try {
 		const result = spawnSync(process.execPath, [script], {

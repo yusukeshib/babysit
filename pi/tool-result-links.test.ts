@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import * as babysit from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map();
 babysit.default({registerTool:t=>tools.set(t.name,t),on(){},getActiveTools:()=>[],getThinkingLevel:()=>'low',sendMessage(){}});
-const uiCtx={hasUI:true,mode:'rpc',ui:{setStatus(){},notify(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=>'links',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake'}};
+const uiCtx={hasUI:true,mode:'rpc',ui:{setStatus() {}, setWidget() {},notify(){},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:${JSON.stringify(import.meta.dir)},sessionManager:{getSessionId:()=>'links',getSessionFile:()=>undefined},model:{provider:'fake',id:'fake'}};
 const call=async(name,args,ctx=uiCtx)=>{const updates=[]; const result=await tools.get('babysit_'+name).execute('t',args,undefined,u=>updates.push(u),ctx); return {result,updates};};
 const url=(host,session)=>'babysit://open?host='+encodeURIComponent(host)+'&session='+encodeURIComponent(session);
 const noUrlInContent=(r)=>{const text=JSON.stringify(r.content); assert(!text.includes('babysit://')&&!text.includes('"links"'),text);};

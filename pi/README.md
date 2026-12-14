@@ -30,10 +30,10 @@ If `babysit` is missing or older than 0.16.0, every tool fails with upgrade
 instructions.
 
 pi-babysit is built for agents: pi runs as `pi --mode rpc` (for example under
-babysit-app), and the only human-facing surfaces are the status line,
-notifications and the session links in tool results. It registers no slash
-commands and no custom renderers; pi renders its tool calls and messages with
-the default renderers.
+babysit-app), and the only human-facing surfaces are the session widget,
+the one-line tool rows, notifications and the session links in tool results.
+It registers no slash commands; pi renders its messages with the default
+renderers.
 
 ## The model
 
@@ -194,7 +194,7 @@ id works as well as `"self"`.
 babysit_kill { description: "End this session as the user asked", id: "self" }
 ```
 
-Session lists, the status line, and completion notifications show the
+Session lists, the session widget, tool rows, and completion notifications show the
 session's original description. Older saved sessions without a description
 fall back to their command or task. Callers must supply a description for
 every call; blank or missing values are rejected before execution.
@@ -307,7 +307,7 @@ or killed.
 When a registry answers but does not list a tracked worker (for example a
 record removed on the host), the session is resolved as `dead` with a "not in
 the babysit registry" note: it sends one completion notification, leaves the
-status line, and becomes collectable. A persisted terminal state (`exited`/`killed`,
+session widget, and becomes collectable. A persisted terminal state (`exited`/`killed`,
 with its exit code, or `dead`) is final, so a finished session never reappears
 as running/unknown while its registry is unreachable. `babysit_kill` on a `dead`
 session succeeds without a live worker to signal and suppresses its notification.
@@ -324,29 +324,49 @@ tracked sessions. When a host's connection keeps failing, the poller re-dials it
 at most once every 2.5s, with backoff (free for two consecutive failures, then
 5s doubling up to 60s), and sleeps while such sessions are the only pending
 work. Explicit `babysit_check`/`wait`/`kill` calls for a session always query
-its registry; session lists, the status line and quit cleanup report persisted
+its registry; session lists, the session widget and quit cleanup report persisted
 terminal states without contacting hosts that have nothing else running.
 
-## Status line
+## Session widget
 
-One extension status line (key `pi-babysit`; Pi shows it in the TUI footer) lists
-the running sessions of this Pi session side by side, newest first, including
-reusable idle agents:
+A widget above the editor (key `pi-babysit`) lists the running sessions this
+Pi session started, oldest first, including reusable idle agents, as
+babysit-app lists a session's running children:
 
 ```text
-Run regression tests · Review the authentication…
+▾ 2 agents, 1 process running
+  @ Snow cracks PR 1: compile, measure V1                   dfg1b  46m
+  @ R4 honey thread beading: cause investigation            honey  46m
+  $ Run regression tests                      cargo-test  yusuke-t4  3m
 ```
 
-The line has no icons or kind marks. Each item is the session's name as nursery shows it: its babysit
-title (the recorded description), or the babysit session id when there is none, on one line, truncated to 24
-columns with `…`; there is no elapsed time, so the text changes only when a session
-starts or ends, and Pi truncates the whole line to the terminal width.
-Each name links to `babysit://open?host=<host>&session=<id>` (the session's
-host and babysit id, both percent-encoded): clicking it opens the session in
-an app that handles the `babysit` URL scheme (for example nursery), on the
-machine running Pi. The links are emitted only when the terminal supports
-hyperlinks. The status is cleared when no session is running, and on
-reload or session switch.
+The header counts the sessions by kind; a left click on it closes or opens
+the list (open by default, kept until Pi restarts). Each row has the kind
+mark (`@` agent, `$` process) and title (the recorded description, else the
+command or task) on the left, truncated to fit with `…`; on the right the
+session id the tools use, the host when it is not this machine, and how long
+the session has run, to the minute (`<1m`, `12m`, `1h 05m`). Past 8 rows the
+rest are counted on one `… N more` row. The widget changes only when a
+session starts or ends or an elapsed minute passes; there is no timer of its
+own.
+
+Only the id is a link, to `babysit://open?host=<host>&session=<id>` (the
+session's host and babysit id, both percent-encoded): clicking it opens the
+session in an app that handles the `babysit` URL scheme (for example
+babysit-app), on the machine running Pi. The links are emitted only when the
+terminal supports hyperlinks. The widget is removed when no session is
+running, and on reload or session switch.
+
+## Tool rows
+
+Each babysit tool call renders as one header line: the tool name and the
+call's `description` on the left; on the right the sessions the call
+concerns (their ids from `details.links`, below, ` · `-separated and linked
+like the widget's) and its status, `running…` while it runs, then how long it
+took (`408 ms`, `2.4s`, `1m 05s`). The description is cut before the ids
+are. Collapsed, a call shows only this line (a failed call also the first
+three lines of its result); expanded with Pi's tool expand key, the whole
+result.
 
 ## Logs without context flooding
 
@@ -377,10 +397,11 @@ targeted pattern over a broad tail, and do not read a potentially large log file
 in full. Subagent crashes return structured errors plus the full log path, never
 a raw RPC JSON tail.
 
-The status line is TUI-only: it is published only when Pi's extension context
-reports `ctx.mode === "tui"`. In RPC mode (`pi --mode rpc`, for example under
-nursery) no `setStatus` extension UI request is sent; RPC clients get session
-links from tool results (`details.links`, below). Background completion
+The session widget is TUI-only: it is published only when Pi's extension
+context reports `ctx.mode === "tui"`. In RPC mode (`pi --mode rpc`, for
+example under babysit-app) no `setWidget` extension UI request is sent; RPC
+clients list running children themselves and get session links from tool
+results (`details.links`, below). Background completion
 notifications and actionable warnings/errors remain enabled in RPC mode.
 
 Every result of `babysit_run`, `babysit_check`, `babysit_wait`, `babysit_send`,
@@ -389,7 +410,7 @@ of `{ "text": "<session id>", "url": "babysit://open?host=…&session=…" }`, o
 entry per session the call concerns. That is the started session for
 `babysit_run`, the sessions named by `id` / `ids` for the other tools, and the
 listed sessions (at most 20) for `babysit_check` without an id. `text` is the
-session id the tools use; `url` is the same link the status line uses, with the
+session id the tools use; `url` is the same link the session widget uses, with the
 session's host. A call that names known sessions publishes them at once as a
 partial update with empty content, and a started session is announced the same
 way, so a client can link a long wait or a foreground run while it is still running.

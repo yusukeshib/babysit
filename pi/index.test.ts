@@ -80,9 +80,15 @@ import extension, {
 	validateKillResponse,
 	sessionPreview,
 	activeSessions,
-	SESSION_STATUS_TITLE_WIDTH,
 	sessionLink,
-	sessionStatusText,
+	sessionWidgetElapsed,
+	sessionWidgetLines,
+	sessionWidgetSummary,
+	SESSION_WIDGET_MAX_ROWS,
+	createSessionWidget,
+	toolCallDuration,
+	toolHeaderLine,
+	babysitToolRenderers,
 } from "./index.ts";
 
 const tools = new Map<string, any>();
@@ -122,7 +128,7 @@ const interactiveCtx = {
 	...ctx,
 	hasUI: true,
 	ui: {
-		setStatus() {},
+		setStatus() {}, setWidget() {},
 		theme: {
 			fg: (_color: string, text: string) => text,
 			bg: (_color: string, text: string) => text,
@@ -224,42 +230,119 @@ test("session previews prefer trimmed descriptions with legacy payload fallbacks
 	expect(sessionPreview(undefined)).toBe("");
 });
 
-test("status line lists active session names side by side without icons", () => {
-	expect(sessionStatusText([
-		{ title: "Run tests" },
-		{ title: "Review auth" },
-	])).toBe("Run tests · Review auth");
-	// Nothing active clears the status.
-	expect(sessionStatusText([])).toBeUndefined();
-	// Titles are one line, with control characters made visible.
-	expect(sessionStatusText([{ title: "  a\n\tb\x1b[31m  " }])).toBe("a b\\x1B[31m");
-	expect(sessionStatusText([{ title: " " }])).toBe("?");
+const plainTheme = { fg: (_color: string, text: string) => text };
+const stripSgr = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+
+test("session widget header counts running sessions by kind", () => {
+expect(sessionWidgetSummary([{ kind: "subagent" }, { kind: "subagent" }, { kind: "process" }])).toBe("2 agents, 1 process running");
+expect(sessionWidgetSummary([{ kind: "process" }, { kind: "process" }])).toBe("2 processes running");
+expect(sessionWidgetSummary([{ kind: "subagent" }])).toBe("1 agent running");
 });
 
-test("status line truncates each title to a fixed width", () => {
-	const long = "Review the authentication changes thoroughly";
-	const text = sessionStatusText([{ title: long }, { title: "日本語".repeat(20) }])!;
-	const [first, second] = text.split(" · ");
-	expect(first).toBe(`${long.slice(0, SESSION_STATUS_TITLE_WIDTH - 1)}…`);
-	expect(visibleWidth(first)).toBe(SESSION_STATUS_TITLE_WIDTH);
-	expect(visibleWidth(second)).toBeLessThanOrEqual(SESSION_STATUS_TITLE_WIDTH);
-	// A double-width character that would cross the limit is dropped.
-	expect(second).toBe(`${"日本語".repeat(3)}日本…`);
-	// No terminal sequences beyond the optional link.
-	expect(text).not.toContain("\x1b");
-	// A title that fits is not padded or marked.
-	expect(sessionStatusText([{ title: "x".repeat(SESSION_STATUS_TITLE_WIDTH) }]))
-		.toBe("x".repeat(SESSION_STATUS_TITLE_WIDTH));
+test("session widget elapsed time changes once a minute", () => {
+expect(sessionWidgetElapsed(-5)).toBe("<1m");
+expect(sessionWidgetElapsed(59_999)).toBe("<1m");
+expect(sessionWidgetElapsed(60_000)).toBe("1m");
+expect(sessionWidgetElapsed(46 * 60_000 + 46_000)).toBe("46m");
+expect(sessionWidgetElapsed(65 * 60_000)).toBe("1h 05m");
 });
 
-test("status items link to their session by percent-encoded babysit:// URL", () => {
-	expect(sessionLink("ts://yusuke-t4", "build-3f9a1c")).toBe("babysit://open?host=ts%3A%2F%2Fyusuke-t4&session=build-3f9a1c");
-	expect(sessionLink("user@server", "a b&c")).toBe("babysit://open?host=user%40server&session=a%20b%26c");
-	expect(sessionLink(LOCAL_HOST, "job")).toBe("babysit://open?host=local&session=job");
-	const link = sessionLink("ts://yusuke-t4", "review-1");
-	const text = sessionStatusText([{ title: "Review", link }, { title: "Build" }]);
-	expect(text).toBe(`\x1b]8;;${link}\x1b\\Review\x1b]8;;\x1b\\ · Build`);
-	expect(visibleWidth(text!)).toBe("Review · Build".length);
+test("session widget rows put title left and id, host and elapsed time right", () => {
+const now = 10 * 60_000;
+const lines = sessionWidgetLines([
+{ kind: "subagent", id: "dfg1b", title: "Snow cracks PR 1", startedAt: now - 46 * 60_000 },
+{ kind: "process", id: "build", title: "  cargo\n build\x1b[31m ", host: "ts://yusuke-t4", startedAt: now },
+{ kind: "process", id: "legacy", title: "" },
+], 60, plainTheme, true, now);
+expect(lines).toEqual([
+"▾ 1 agent, 2 processes running",
+"  @ Snow cracks PR 1".padEnd(60 - "dfg1b  46m".length) + "dfg1b  46m",
+"  $ cargo build\\x1B[31m".padEnd(60 - "build  yusuke-t4  <1m".length) + "build  yusuke-t4  <1m",
+"  $ ?".padEnd(60 - "legacy".length) + "legacy",
+]);
+for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
+// Closed, only the header.
+expect(sessionWidgetLines([{ kind: "process", id: "a", title: "A" }], 40, plainTheme, false, 0)).toEqual(["▸ 1 process running"]);
+expect(sessionWidgetLines([], 40, plainTheme, true, 0)).toEqual([]);
+});
+
+test("session widget truncates titles before ids and counts rows past the limit", () => {
+const narrow = sessionWidgetLines([{ kind: "subagent", id: "review", title: "日本語".repeat(20) }], 30, plainTheme, true, 0)[1];
+expect(visibleWidth(narrow)).toBe(30);
+expect(stripSgr(narrow)).toMatch(/^  @ 日本語.*… +review$/);
+const many = Array.from({ length: SESSION_WIDGET_MAX_ROWS + 3 }, (_, i) => ({ kind: "process" as const, id: `p${i}`, title: `job ${i}` }));
+const lines = sessionWidgetLines(many, 40, plainTheme, true, 0);
+expect(lines.length).toBe(1 + SESSION_WIDGET_MAX_ROWS);
+expect(lines.at(-1)).toBe(`  … ${many.length - (SESSION_WIDGET_MAX_ROWS - 1)} more`);
+});
+
+test("only the session id of a widget row is a link", () => {
+expect(sessionLink("ts://yusuke-t4", "build-3f9a1c")).toBe("babysit://open?host=ts%3A%2F%2Fyusuke-t4&session=build-3f9a1c");
+expect(sessionLink("user@server", "a b&c")).toBe("babysit://open?host=user%40server&session=a%20b%26c");
+expect(sessionLink(LOCAL_HOST, "job")).toBe("babysit://open?host=local&session=job");
+const link = sessionLink("ts://yusuke-t4", "review-1a2b3c");
+const [, row] = sessionWidgetLines([{ kind: "subagent", id: "review", title: "Review", link }], 30, plainTheme, true, 0);
+expect(row).toBe(`  @ Review${" ".repeat(30 - 10 - 6)}\x1b]8;;${link}\x1b\\review\x1b]8;;\x1b\\`);
+expect(visibleWidth(row)).toBe(30);
+});
+
+test("a left press on the widget header toggles it once", () => {
+const state = { open: true };
+let renders = 0;
+const widget = createSessionWidget(plainTheme, state, () => renders++, () => 0);
+widget.update([{ kind: "process", id: "a", title: "A" }]);
+const event = (type: string, y = 0) => ({ type, button: "left", x: 0, y, screenX: 0, screenY: 0, width: 40, height: 2, shift: false, alt: false, ctrl: false }) as any;
+expect(widget.render(40).length).toBe(2);
+expect(widget.handleMouse!(event("press"))).toEqual({ handled: true, render: true });
+expect(widget.handleMouse!(event("release"))).toEqual({ handled: true, render: false });
+expect(widget.handleMouse!(event("click"))).toEqual({ handled: true, render: false });
+expect(state.open).toBe(false);
+expect(renders).toBe(1);
+expect(widget.render(40)).toEqual(["▸ 1 process running"]);
+// Rows are plain text: a press there does nothing.
+state.open = true;
+expect(widget.handleMouse!(event("press", 1))).toBeUndefined();
+expect(state.open).toBe(true);
+});
+
+test("tool call durations", () => {
+expect(toolCallDuration(408)).toBe("408 ms");
+expect(toolCallDuration(2_400)).toBe("2.4s");
+expect(toolCallDuration(65_000)).toBe("1m 05s");
+});
+
+test("tool header puts name and summary left, linked ids and status right", () => {
+const link = "babysit://open?host=local&session=dfg1b-123456";
+const line = toolHeaderLine("babysit_send", "Assign PR 2", [{ text: "dfg1b", url: link }, { text: "pours" }], { text: "408 ms", color: "dim" }, 50, plainTheme);
+expect(line).toBe(`babysit_send Assign PR 2${" ".repeat(50 - 24 - 21)}\x1b]8;;${link}\x1b\\dfg1b\x1b]8;;\x1b\\ · pours  408 ms`);
+expect(visibleWidth(line)).toBe(50);
+// The summary is cut before the ids and status are.
+const cut = toolHeaderLine("babysit_wait", "Wait for the next worker to finish", [{ text: "dfg1b" }], { text: "running…", color: "muted" }, 40, plainTheme);
+expect(stripSgr(cut).endsWith("…  dfg1b  running…")).toBe(true);
+expect(visibleWidth(cut)).toBe(40);
+expect(toolHeaderLine("babysit_check", "List", [], undefined, 40, plainTheme)).toBe("babysit_check List");
+});
+
+test("tool rows show links from results and only errors collapsed", () => {
+const { renderCall, renderResult } = babysitToolRenderers("babysit_run");
+const state: any = {};
+let invalidated = 0;
+const context = { state, isError: false, invalidate: () => invalidated++ };
+const result = { content: [{ type: "text", text: "Process started (id: build)." }], details: { links: [{ text: "build", url: "babysit://x" }] } };
+expect(renderResult(result, { expanded: false, isPartial: false }, plainTheme, context).render(80)).toEqual([]);
+expect(invalidated).toBe(1);
+// The same links do not invalidate again.
+renderResult(result, { expanded: false, isPartial: false }, plainTheme, context);
+expect(invalidated).toBe(1);
+expect(renderResult(result, { expanded: true, isPartial: false }, plainTheme, context).render(80)).toEqual(["Process started (id: build)."]);
+const header = renderCall({ description: "Build" }, plainTheme, { state, executionStarted: true, isPartial: false, isError: false, durationMs: 1200 }).render(40)[0];
+expect(header.startsWith("babysit_run Build")).toBe(true);
+expect(header.endsWith("build\x1b]8;;\x1b\\  1.2s")).toBe(true);
+expect(renderCall({ description: "Build" }, plainTheme, { state: {}, executionStarted: true, isPartial: true, isError: false }).render(30)[0])
+.toBe(`babysit_run Build${" ".repeat(30 - 17 - 8)}running…`);
+const failed = { content: [{ type: "text", text: "a\nb\nc\nd\ne" }] };
+expect(renderResult(failed, { expanded: false, isPartial: false }, plainTheme, { state: {}, isError: true, invalidate() {} }).render(80))
+.toEqual(["a", "b", "c", "… 2 more lines"]);
 });
 
 test("subagent reuse hint reflects caller-specified idle grace", () => {
@@ -269,7 +352,7 @@ test("subagent reuse hint reflects caller-specified idle grace", () => {
 	}
 });
 
-test("status line orders only active sessions newest first, including idle workers", () => {
+test("the widget orders only active sessions oldest first, including idle workers", () => {
 	const sessions = [
 		{ id: "success", state: "exited", exit_code: 0 },
 		{ id: "running", state: "running" },
@@ -278,7 +361,7 @@ test("status line orders only active sessions newest first, including idle worke
 		{ id: "failed", state: "exited", exit_code: 1 },
 		{ id: "killed", state: "killed" },
 	];
-	expect(activeSessions(sessions, (id) => id === "idle" ? 20 : 10).map((session) => session.id)).toEqual(["idle", "running"]);
+	expect(activeSessions(sessions, (id) => id === "idle" ? 20 : 10).map((session) => session.id)).toEqual(["running", "idle"]);
 	expect(sessions[0].id).toBe("success");
 });
 
