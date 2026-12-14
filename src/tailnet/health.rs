@@ -7,7 +7,8 @@
 //! peers time out until serve is restarted. Two signals catch this:
 //!
 //! - any panic in the serve process ([`install_panic_hook`]), and
-//! - repeated connection timeouts to peers ([`ConnectTimeouts`]).
+//! - connections to several peers that keep timing out
+//!   ([`ConnectTimeouts`]).
 //!
 //! Both report to [`Degraded`]; serve then stops the node and starts itself
 //! again as a fresh process, the same restart as for a node that stops
@@ -198,26 +199,48 @@ pub(super) async fn watch_startup(
     }
 }
 
-/// Connection timeouts in a row before the node is rebuilt.
-const TIMEOUTS_BEFORE_REBUILD: u32 = 2;
+/// How many different peers must have timed out, with no connection in
+/// between, before the node is rebuilt.
+const PEERS_BEFORE_REBUILD: usize = 2;
 
-/// Consecutive connection timeouts to peers, across all peers. Any
-/// successful connection resets the count.
+/// How long connections must have kept timing out, with no connection in
+/// between, before the node is rebuilt. A peer that restarts (serve
+/// re-executes itself in a few seconds) is reachable again well within it.
+const TIMING_OUT_BEFORE_REBUILD: Duration = Duration::from_secs(60);
+
+/// Connection timeouts to peers since the last connection that worked.
 ///
-/// A peer that is really unreachable must not make serve restart again and
-/// again, so a timeout only counts towards a rebuild when
+/// The node is rebuilt only when it, not a peer, is the likely cause: a node
+/// whose runtime is partly dead times out every connection, to every peer,
+/// for as long as it runs, and nobody can connect to it either. A peer that
+/// is restarting or unreachable times out too, while control still reports
+/// it online, and rebuilding this node for it would only cut every other
+/// connection (and make the peers that dial this node time out in turn, and
+/// rebuild themselves). So a timeout counts towards a rebuild only when
 ///
 /// - the caller found nothing else to blame: control does not report the
 ///   peer offline, and the node itself answers the health probe (a node that
-///   does not is restarted by the health check anyway), and
+///   does not is restarted by the health check anyway),
+///
+/// and the node is rebuilt once, with no connection working in between
+/// (an outgoing one, or an incoming one from a peer: either shows that the
+/// node carries traffic),
+///
+/// - timeouts reached at least [`PEERS_BEFORE_REBUILD`] different peers,
+/// - the first of them is at least [`TIMING_OUT_BEFORE_REBUILD`] old, and
 /// - this process has been up for `window`: every rebuild starts serve as a
 ///   fresh process with a fresh count, so this allows at most one rebuild
-///   per `window`, even for a peer that control still shows online but that
-///   never answers.
+///   per `window`.
 pub(super) struct ConnectTimeouts {
     started: Instant,
     window: Duration,
-    consecutive: Mutex<u32>,
+    failing: Mutex<Option<Failing>>,
+}
+
+/// Timeouts since the last working connection.
+struct Failing {
+    since: Instant,
+    peers: std::collections::HashSet<String>,
 }
 
 impl ConnectTimeouts {
@@ -225,20 +248,26 @@ impl ConnectTimeouts {
         Self {
             started,
             window,
-            consecutive: Mutex::new(0),
+            failing: Mutex::new(None),
         }
     }
 
+    /// A connection to or from a peer worked.
     pub(super) fn connected(&self) {
-        *self.consecutive.lock().unwrap() = 0;
+        *self.failing.lock().unwrap() = None;
     }
 
-    /// Count a timeout that the caller could not blame on anything else.
-    /// Returns whether the node should be rebuilt now.
-    pub(super) fn timed_out(&self, now: Instant) -> bool {
-        let mut consecutive = self.consecutive.lock().unwrap();
-        *consecutive = consecutive.saturating_add(1);
-        *consecutive >= TIMEOUTS_BEFORE_REBUILD
+    /// Count a timeout connecting to `peer` that the caller could not blame
+    /// on anything else. Returns whether the node should be rebuilt now.
+    pub(super) fn timed_out(&self, peer: &str, now: Instant) -> bool {
+        let mut failing = self.failing.lock().unwrap();
+        let failing = failing.get_or_insert_with(|| Failing {
+            since: now,
+            peers: Default::default(),
+        });
+        failing.peers.insert(peer.to_owned());
+        failing.peers.len() >= PEERS_BEFORE_REBUILD
+            && now.saturating_duration_since(failing.since) >= TIMING_OUT_BEFORE_REBUILD
             && now.saturating_duration_since(self.started) >= self.window
     }
 }
@@ -428,27 +457,54 @@ mod tests {
         assert!(fired >= 715 * SECOND && fired <= 725 * SECOND, "{fired:?}");
     }
 
+    /// Timeouts to several peers that last a minute, with nothing working
+    /// in between, rebuild the node.
     #[test]
-    fn two_timeouts_in_a_row_rebuild_after_the_window() {
+    fn timeouts_to_two_peers_for_a_minute_rebuild() {
         let started = Instant::now();
         let timeouts = ConnectTimeouts::new(started, 120 * SECOND);
-        let later = started + 600 * SECOND;
-        assert!(!timeouts.timed_out(later));
-        assert!(timeouts.timed_out(later));
-        assert!(timeouts.timed_out(later));
+        let at = |seconds: u32| started + (600 + seconds) * SECOND;
+        assert!(!timeouts.timed_out("a", at(0)));
+        assert!(!timeouts.timed_out("b", at(15)));
+        assert!(!timeouts.timed_out("a", at(59)));
+        assert!(timeouts.timed_out("a", at(60)));
     }
 
+    /// One peer that keeps timing out (restarting, or unreachable although
+    /// control reports it online) never rebuilds this node.
     #[test]
-    fn a_connection_resets_the_count() {
+    fn one_peer_never_rebuilds() {
         let started = Instant::now();
         let timeouts = ConnectTimeouts::new(started, 120 * SECOND);
-        let later = started + 600 * SECOND;
-        assert!(!timeouts.timed_out(later));
+        for seconds in (600..1800).step_by(15) {
+            assert!(!timeouts.timed_out("a", started + seconds * SECOND));
+        }
+    }
+
+    /// Peers that restart together (as after a network blip) are back well
+    /// within the minute; their timeouts alone do not rebuild this node.
+    #[test]
+    fn several_peers_briefly_do_not_rebuild() {
+        let started = Instant::now();
+        let timeouts = ConnectTimeouts::new(started, 120 * SECOND);
+        let at = |seconds: u32| started + (600 + seconds) * SECOND;
+        for (peer, seconds) in [("a", 0), ("b", 1), ("c", 2), ("a", 16), ("b", 17)] {
+            assert!(!timeouts.timed_out(peer, at(seconds)));
+        }
+    }
+
+    /// Any connection that works, outgoing or incoming, starts over.
+    #[test]
+    fn a_connection_resets() {
+        let started = Instant::now();
+        let timeouts = ConnectTimeouts::new(started, 120 * SECOND);
+        let at = |seconds: u32| started + (600 + seconds) * SECOND;
+        assert!(!timeouts.timed_out("a", at(0)));
+        assert!(!timeouts.timed_out("b", at(30)));
         timeouts.connected();
-        assert!(!timeouts.timed_out(later));
-        timeouts.connected();
-        assert!(!timeouts.timed_out(later));
-        assert!(timeouts.timed_out(later));
+        assert!(!timeouts.timed_out("a", at(60)));
+        assert!(!timeouts.timed_out("b", at(90)));
+        assert!(timeouts.timed_out("b", at(120)));
     }
 
     /// A fresh process (every rebuild starts one) does not rebuild again
@@ -457,9 +513,9 @@ mod tests {
     fn no_rebuild_within_the_window() {
         let started = Instant::now();
         let timeouts = ConnectTimeouts::new(started, 120 * SECOND);
-        for seconds in [1, 30, 60, 119] {
-            assert!(!timeouts.timed_out(started + seconds * SECOND));
+        for (peer, seconds) in [("a", 1), ("b", 30), ("a", 61), ("b", 119)] {
+            assert!(!timeouts.timed_out(peer, started + seconds * SECOND));
         }
-        assert!(timeouts.timed_out(started + 120 * SECOND));
+        assert!(timeouts.timed_out("a", started + 120 * SECOND));
     }
 }
