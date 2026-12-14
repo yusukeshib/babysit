@@ -108,6 +108,7 @@ _babysit() {
                 'run:Wrap a shell command in a PTY'
                 'list:List all babysit sessions'
                 'hosts:List babysit hosts on the tailnet'
+                'host-label:Set, clear or show this host label'
                 'events:Stream session changes as JSON lines'
                 'status:Show status of a session'
                 'log:Show recent output from the wrapped command'
@@ -171,6 +172,13 @@ _babysit() {
                     ;;
                 hosts)
                     _arguments '--json[Output as JSON]'
+                    ;;
+                host-label)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(1)--clear[Remove the label]' \
+                        '--json[Emit a JSON result]' \
+                        '(--clear)1:label:'
                     ;;
                 events)
                     _arguments \
@@ -345,7 +353,7 @@ _babysit() {
                         local -a helpcmds
                         # shellcheck disable=SC2034  # used by _describe below
                         helpcmds=(
-                            run list hosts events status log screenshot cat put
+                            run list hosts host-label events status log screenshot cat put
                             wait restart kill send key expect wait-idle resize
                             flag unflag title attach detach prune upgrade serve
                             tailnet pi config

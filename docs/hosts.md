@@ -135,3 +135,17 @@ listens, `babysit tailnet status --json` also has `host`: this machine as other
 machines address it (`ts://<name>`, as `babysit hosts` lists it). pi-babysit
 uses it in `babysit://` links to sessions on this machine, so the links work
 wherever they are opened; without it they name `local`.
+
+### Host labels
+
+A host is addressed by its `ts://<name>` (the tailnet node name), which is an
+identifier. `babysit host-label "Work Mac"` gives this machine a label: a
+human-readable name for people and for telling an agent which machine you
+mean. The host keeps it itself (`~/.babysit/host-label`), so every client
+that asks sees the same label: `babysit hosts` shows it in a `LABEL` column
+(`--json`: `label`, null without one, when the host could not be probed or
+runs a babysit older than 0.40.0), and `babysit tailnet status --json` has
+this machine's as `label`. `babysit host-label` prints it, `--clear` removes
+it, and `--host ts://<name>` sets or shows another host's. Labels are for
+display; commands still take the host (`--host ts://<name>`). The label is
+normalized as a session title is (one line, at most 200 characters).

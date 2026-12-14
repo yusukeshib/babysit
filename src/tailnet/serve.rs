@@ -583,6 +583,10 @@ pub async fn hosts_command(bs: &Babysit, json: bool) -> Result<()> {
                 serde_json::json!({
                     "name": host.name,
                     "host": format!("{}{}", super::HOST_SCHEME, host.name),
+                    // The host's own label (`babysit host-label`): null
+                    // without one, when it could not be probed, or from a
+                    // babysit older than 0.40.0.
+                    "label": probe.as_ref().ok().and_then(|info| info.label.clone()),
                     "node": host.node,
                     "ipv4": host.ipv4,
                     "online": host.online,
@@ -601,16 +605,35 @@ pub async fn hosts_command(bs: &Babysit, json: bool) -> Result<()> {
         .max()
         .unwrap_or(4)
         .max(4);
-    println!("{:<width$}  {:<15}  STATUS", "HOST", "ADDRESS");
-    for (host, probe) in hosts.iter().zip(&probes) {
+    let labels: Vec<String> = probes
+        .iter()
+        .map(|p| {
+            p.as_ref()
+                .ok()
+                .and_then(|info| info.label.clone())
+                .unwrap_or_else(|| "-".into())
+        })
+        .collect();
+    let label_width = labels
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(5);
+    println!(
+        "{:<width$}  {:<label_width$}  {:<15}  STATUS",
+        "HOST", "LABEL", "ADDRESS"
+    );
+    for ((host, probe), label) in hosts.iter().zip(&probes).zip(&labels) {
         let status = match probe {
             Ok(info) => format!("ok (babysit {})", info.version),
             Err(_) if host.online == Some(false) => "offline".into(),
             Err(error) => format!("unreachable: {}", one_line(&format!("{error:#}"))),
         };
         println!(
-            "{:<width$}  {:<15}  {status}",
+            "{:<width$}  {:<label_width$}  {:<15}  {status}",
             format!("{}{}", super::HOST_SCHEME, host.name),
+            label,
             host.ipv4
         );
     }
@@ -1150,6 +1173,8 @@ pub async fn status_command(bs: &Babysit, json: bool) -> Result<()> {
         if let Some(host) = self_host(&status) {
             value["host"] = serde_json::Value::String(host);
         }
+        // This host's label (`babysit host-label`), null without one.
+        value["label"] = crate::host_label::read(bs).into();
         println!("{}", serde_json::to_string(&value)?);
     } else {
         print_status(&status);

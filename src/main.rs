@@ -497,6 +497,9 @@ async fn run() -> Result<()> {
             clear,
             json,
         } => bs.title(sel.session, text, clear, json).await,
+        cli::Command::HostLabel { text, clear, json } => {
+            babysit::host_label::command(&bs, text, clear, json)
+        }
         cli::Command::Wait { sel, timeout } => {
             let code = bs.wait(sel.session, timeout).await?;
             std::process::exit(code);

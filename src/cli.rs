@@ -242,8 +242,26 @@ pub enum Command {
         #[arg(long = "all-hosts", conflicts_with = "watch")]
         all_hosts: bool,
     },
-    /// List babysit hosts on the tailnet reachable with `--host ts://<name>`
+    /// List babysit hosts on the tailnet reachable with `--host ts://<name>`,
+    /// with their labels (see `host-label`)
     Hosts {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set, clear or show this host's label: a human-readable name for the
+    /// machine ("Work Mac"), shown by `hosts` beside its `ts://<name>` and
+    /// by babysit-app. With --host ts://<name>, that host's label
+    #[command(name = "host-label")]
+    HostLabel {
+        /// New label. Control characters become spaces, whitespace runs
+        /// collapse, and it is cut to 200 characters; must not be empty.
+        /// Without it (and --clear), print the label
+        #[arg(value_name = "TEXT", conflicts_with = "clear")]
+        text: Option<String>,
+        /// Remove the label
+        #[arg(long)]
+        clear: bool,
+        /// Print `{"label": …}` (null without one)
         #[arg(long)]
         json: bool,
     },

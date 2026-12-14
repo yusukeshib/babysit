@@ -21,14 +21,22 @@ pub const REMOTE_PROTOCOL: u32 = 1;
 pub struct RemoteInfo {
     pub protocol: u32,
     pub version: String,
+    /// The host's label (`babysit host-label`); absent without one, and from
+    /// a babysit older than 0.40.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 pub fn print_info() -> Result<()> {
+    let label = Babysit::from_home()
+        .ok()
+        .and_then(|bs| crate::host_label::read(&bs));
     println!(
         "{}",
         serde_json::to_string(&RemoteInfo {
             protocol: REMOTE_PROTOCOL,
             version: env!("CARGO_PKG_VERSION").into(),
+            label,
         })?
     );
     Ok(())
@@ -104,6 +112,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         | C::Flag { .. }
         | C::Unflag { .. }
         | C::Title { .. }
+        | C::HostLabel { .. }
         | C::Detach { .. }
         | C::Prune { .. }
         | C::Upgrade => Closed,
