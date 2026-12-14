@@ -60,7 +60,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `status` | Session state and exit code |
 | `log` | Show output; `--tail`, `--grep`, `--follow`, `--since`/`--until` byte ranges, `--skip-json` to elide large JSONL lines (dotted keys match nested members), `--skip-partial` to elide the rest of the line `--since` starts in, `--last-kept` for the last N bytes of kept lines before `--until` |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
-| `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory |
+| `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory; a path naming no file is retried as pi's `read` retries it (e.g. a macOS screenshot name typed with a plain space before `PM`) |
 | `put` | Write stdin to a new file for a session: `put -s ID NAME` writes `~/.babysit/uploads/ID/NAME` ("NAME 2.ext" if taken) and prints its path |
 | `send` | Send text to stdin (`-n` no newline; `--json`; `--key` sends at most once per key) |
 | `key` | Send named keys (`Enter`, `Up`, `Esc`, `C-c`, `F1`, …) |

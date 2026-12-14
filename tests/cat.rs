@@ -100,6 +100,18 @@ fn cat_prints_files_by_absolute_home_and_session_relative_paths() {
     assert!(!missing.status.success());
     assert!(missing.stdout.is_empty());
 
+    // A path as a model types a macOS screenshot's name (a plain space
+    // before PM, a narrow no-break space on disk) finds the file, as pi's
+    // `read` does; the error for a missing one names the path given.
+    std::fs::write(work.join("Shot at 7.36.35\u{202F}PM.png"), b"png").unwrap();
+    assert_eq!(
+        ok(&cli_in(&root, &work, &["cat", "Shot at 7.36.35 PM.png"])),
+        b"png"
+    );
+    let missing = cli_in(&root, &work, &["cat", "Shot at 7.36.36 PM.png"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Shot at 7.36.36 PM.png"));
+
     // An unknown session is an error for absolute paths too, as for relative
     // ones.
     for path in [abs.to_str().unwrap(), "sub/data.bin"] {

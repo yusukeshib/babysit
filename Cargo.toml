@@ -1,6 +1,6 @@
 [package]
 name = "babysit"
-version = "0.37.1"
+version = "0.37.2"
 edition = "2024"
 description = "Wrap a shell command in a PTY and expose it to external AI agents (Claude / Codex) via subcommands"
 license = "MIT"
@@ -37,6 +37,8 @@ chrono = { version = "0.4", features = ["serde"] }
 strip-ansi-escapes = "0.2"
 vt100 = "0.16"
 regex = "1"
+# `cat` finds files pi's `read` finds (pi tries the NFD form of a path).
+unicode-normalization = "0.1"
 self_update = { version = "0.42", default-features = false, features = [
   "rustls",
 ], optional = true }
