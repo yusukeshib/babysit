@@ -283,7 +283,17 @@ assert(!steered.isError, JSON.stringify(steered));
 assert.equal(steered.details.mode, 'steer');
 assert.equal(prompts().at(-1).type, 'steer');
 assert(prompts().at(-1).message.startsWith('Message from agent "Lead agent"'), prompts().at(-1).message);
-set({ streaming: false });
+// Steering opens a new answer window too: the earlier answer is not reported again.
+const steerOffset = meta('peer').promptOffset;
+assert(steerOffset > offset, 'steering moves the answer window');
+assert.notEqual(meta('peer').subagentCollectedOffset, steerOffset);
+const steerLogs = read().logs;
+steerLogs.peer += ev({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'And 3+3 is 6.' }] } }) + ev({ type: 'agent_end', messages: [] }) + ev({ type: 'agent_settled' });
+set({ logs: steerLogs, streaming: false });
+const steerAnswer = await call('wait', { id: 'peer', timeout: '5s' });
+assert(!steerAnswer.isError, JSON.stringify(steerAnswer));
+assert(text(steerAnswer).includes('And 3+3 is 6.'), text(steerAnswer));
+assert.doesNotMatch(text(steerAnswer), /It is 4|someone else/);
 
 // Own subagents get messages without a sender line.
 const mine = await call('run', { profile: 'subagent', name: 'mine', task: 'Work', timeout: '5m' });

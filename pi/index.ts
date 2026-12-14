@@ -6099,7 +6099,10 @@ export default function (pi: ExtensionAPI) {
 					details: { mode },
 				};
 			}
-			if (mode === "task") {
+			// A message to an agent this pi does not own opens an answer window
+			// whether it arrives as a prompt or as steering: the reply this pi waits
+			// for starts after it, never at an earlier settle (someone else's work).
+			if (mode === "task" || reference) {
 				// New task → new bookkeeping window, so check/wait track THIS task.
 				// Keep every session field and reset only the per-task ones, so a
 				// field added to Meta later is not silently dropped here.
@@ -6133,9 +6136,11 @@ export default function (pi: ExtensionAPI) {
 					{
 						type: "text",
 						text:
-							mode === "steer"
-								? `Steering queued for ${params.id} (delivered between turns; a babysit_wait it is blocked in returns early).`
-								: `New task started on ${params.id} — wait for it with babysit_wait.`,
+							reference
+								? `Message ${mode === "steer" ? "queued as steering (the agent is busy)" : "sent"} to ${params.id} — read its answer with babysit_wait.`
+								: mode === "steer"
+									? `Steering queued for ${params.id} (delivered between turns; a babysit_wait it is blocked in returns early).`
+									: `New task started on ${params.id} — wait for it with babysit_wait.`,
 					},
 				],
 				details: { mode, kind: "subagent" },
