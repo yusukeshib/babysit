@@ -1,40 +1,75 @@
 import { expect, test } from "bun:test";
 import { runFakeScenario } from "./test-support/fake-babysit.ts";
 
-test("kill and wait refuse ids that are not sessions of this Pi session", () => {
-	// The registry is shared with other Pi sessions and manual use: kill and wait
-	// used to run `babysit kill/wait -s <id>` for any id, killing a foreign
-	// session, or a tracked one addressed by its babysit id.
+test("tools resolve ids by host: tracked ids, babysit ids of tracked sessions, adopted references, and missing ids", () => {
 	const result = runFakeScenario(`
 const started = await call('run', { name: 'build', command: 'sleep 30', continueAfterStart: true });
 assert(!started.isError, JSON.stringify(started));
 const babysitId = meta('build').babysitId;
 assert.notEqual(babysitId, 'build');
-const commandsBefore = read().calls.filter((c) => ['kill', 'wait'].includes(c.args[0])).length;
+const commands = (name) => read().calls.filter((c) => c.args[0] === name);
 
-const foreign = await call('kill', { id: 'foreign-1' });
-assert(foreign.isError, JSON.stringify(foreign));
-assert.match(text(foreign), /No session foreign-1 in this Pi session/);
-assert.equal(read().sessions.local['foreign-1'].state, 'running');
+// A tracked Pi id without host: today's behavior.
+const checked = await call('check', { id: 'build' });
+assert(!checked.isError, JSON.stringify(checked));
 
-const byBabysitId = await call('kill', { id: babysitId });
-assert(byBabysitId.isError, JSON.stringify(byBabysitId));
-assert.match(text(byBabysitId), /babysit id of session build; the tools take the session id "build"/);
-assert.equal(read().sessions.local[babysitId].state, 'running');
-assert(!meta('build').notificationPaused);
+// The babysit id of a tracked session names that session (no second entry).
+const byBabysitId = await call('check', { id: babysitId });
+assert(!byBabysitId.isError, JSON.stringify(byBabysitId));
+assert.equal(meta(babysitId), null, 'no reference entry for a tracked session');
 
-const waited = await call('wait', { id: 'foreign-1', timeout: '1s' });
-assert(waited.isError, JSON.stringify(waited));
-assert.match(text(waited), /No session foreign-1/);
-const multi = await call('wait', { ids: ['build', 'foreign-1'], timeout: '1s' });
-assert(multi.isError, JSON.stringify(multi));
-assert.match(text(multi), /No session foreign-1/);
-assert.equal(read().calls.filter((c) => ['kill', 'wait'].includes(c.args[0])).length, commandsBefore, 'no kill or wait reached babysit');
+// Missing: the error names the host, and nothing reaches babysit.
+const killsBefore = commands('kill').length;
+const missing = await call('kill', { id: 'nope-1' });
+assert(missing.isError, JSON.stringify(missing));
+assert.match(text(missing), /No session nope-1 on this machine/);
+const missingRemote = await call('wait', { id: 'nope-2', host: 'ts://alpha', timeout: '1s' });
+assert(missingRemote.isError, JSON.stringify(missingRemote));
+assert.match(text(missingRemote), /No session nope-2 on ts:\\/\\/alpha/);
+assert.equal(commands('kill').length, killsBefore);
+const badHost = await call('check', { id: 'build', host: '--help' });
+assert(badHost.isError && /Invalid host/.test(text(badHost)), JSON.stringify(badHost));
 
-const killed = await call('kill', { id: 'build' });
+// An untracked session on another host is adopted as a foreign reference.
+const foreign = await call('check', { id: 'other-proc', host: 'ts://alpha' });
+assert(!foreign.isError, JSON.stringify(foreign));
+assert.deepEqual(
+  { kind: meta('other-proc').kind, owner: meta('other-proc').owner, host: meta('other-proc').host, babysitId: meta('other-proc').babysitId, notified: meta('other-proc').notified, description: meta('other-proc').description },
+  { kind: 'process', owner: 'foreign', host: 'ts://alpha', babysitId: 'other-proc', notified: true, description: 'Other build' },
+);
+assert(commands('log').some((c) => c.host === 'ts://alpha' && c.args.includes('other-proc')), 'the log came from the session host');
+
+// A pi RPC agent is adopted as an agent, its answer window starting now.
+const agent = await call('check', { id: 'other-agent' });
+assert(!agent.isError, JSON.stringify(agent));
+assert.equal(meta('other-agent').kind, 'subagent');
+assert.equal(meta('other-agent').owner, 'foreign');
+assert.equal(meta('other-agent').promptOffset, Buffer.byteLength(read().logs['other-agent']));
+assert.equal(meta('other-agent').subagentCollectedOffset, meta('other-agent').promptOffset);
+
+// The default listing shows references with their owner.
+const listed = await call('check', { state: 'all' });
+assert.match(text(listed), /other-proc +\\[process host=ts:\\/\\/alpha owner=foreign\\]/);
+
+// Explicit kill reaches a reference (and only then).
+const killed = await call('kill', { id: 'other-proc', host: 'ts://alpha' });
 assert(!killed.isError, JSON.stringify(killed));
+assert.equal(read().sessions['ts://alpha']['other-proc'].state, 'killed');
+const own = await call('kill', { id: 'build' });
+assert(!own.isError, JSON.stringify(own));
 assert.equal(read().sessions.local[babysitId].state, 'killed');
-`, { sessions: { local: { "foreign-1": { id: "foreign-1", state: "running", alive: true } } } });
+
+// A babysit id that equals a Pi id this session uses for another session is refused.
+set({ sessions: { ...read().sessions, 'ts://beta': { build: { id: 'build', state: 'running', alive: true, cmd: ['sleep', '1'] } } } });
+const clash = await call('check', { id: 'build', host: 'ts://beta' });
+assert(clash.isError && /already uses "build"/.test(text(clash)), JSON.stringify(clash));
+`, {
+		sessions: {
+			local: { "other-agent": { id: "other-agent", state: "running", alive: true, parent: null, cmd: ["/usr/local/bin/pi", "--mode", "rpc"], title: "Their agent" } },
+			"ts://alpha": { "other-proc": { id: "other-proc", state: "running", alive: true, parent: "x", cmd: ["sh", "-c", "make"], title: "Other build", started_at: "2026-12-14T00:00:00Z" } },
+		},
+		logs: { "other-agent": '{"type":"agent_settled"}\n' },
+	});
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });

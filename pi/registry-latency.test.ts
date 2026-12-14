@@ -58,13 +58,14 @@ assert(read().calls.some((c) => c.args[0] === 'send' && c.args.at(-1).includes('
 	expect(result.stdout).toContain("scenario passed");
 });
 
-test("quit kills untracked sessions concurrently and accepts a dead tracked worker", () => {
+test("quit kills sessions started by own commands concurrently and accepts a dead tracked worker", () => {
 	const result = runFakeScenario(`
 await startSession();
 const run = await call('run', { name: 'server', command: 'serve', timeout: 'none', continueAfterStart: true });
 assert(!run.isError, text(run));
 const state = read();
-for (const id of ['manual-1', 'manual-2', 'manual-3']) state.sessions.local[id] = { id, state: 'running', alive: true };
+// Sessions the tracked server's command started (babysit records it as their parent).
+for (const id of ['manual-1', 'manual-2', 'manual-3']) state.sessions.local[id] = { id, state: 'running', alive: true, parent: meta('server').babysitId };
 // Every kill takes 1.5s; the tracked worker turns out to have no live
 // supervisor left (dead) once killed.
 state.killDelayMs = 1500; state.killResult = { state: 'running', alive: false, exit_code: null };

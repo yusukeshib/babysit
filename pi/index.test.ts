@@ -44,7 +44,6 @@ import extension, {
 	LOCAL_HOST,
 	metadataRoot,
 	GC_MODULE_IMPORTS,
-	namespaceForRoot,
 	processRuntime,
 	parseEvents,
 	parseRpcResponseBytes,
@@ -920,6 +919,15 @@ test("new subagent tasks require a confirmed settled worker", () => {
 	expect(resolveSubagentSendMode("task", undefined, undefined)).toEqual({ error: "unknown" });
 	expect(resolveSubagentSendMode("task", false, false)).toEqual({ error: "unsettled" });
 	expect(resolveSubagentSendMode("task", false, true)).toEqual({ mode: "task" });
+	// An agent this pi does not own: idle means a prompt, streaming means steering,
+	// whatever its task state (it is not ours to protect).
+	expect(resolveSubagentSendMode("auto", false, false, true)).toEqual({ mode: "task" });
+	expect(resolveSubagentSendMode("auto", false, undefined, true)).toEqual({ mode: "task" });
+	expect(resolveSubagentSendMode("auto", true, true, true)).toEqual({ mode: "steer" });
+	expect(resolveSubagentSendMode("auto", undefined, undefined, true)).toEqual({ mode: "steer" });
+	expect(resolveSubagentSendMode("task", false, false, true)).toEqual({ mode: "task" });
+	expect(resolveSubagentSendMode("task", true, true, true)).toEqual({ error: "busy" });
+	expect(resolveSubagentSendMode("task", undefined, undefined, true)).toEqual({ error: "unknown" });
 });
 
 test("exclusive claim files elect exactly one caller across processes", async () => {
@@ -1561,42 +1569,44 @@ test("only a real Pi quit terminates babysit sessions", () => {
 	}
 });
 
-test("Pi reload preserves workers and Pi quit terminates untracked workers", async () => {
+test("Pi reload preserves workers and Pi quit terminates the sessions its commands started", async () => {
 	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
 	const sessionId = `shutdown-test-${Date.now()}-${sequence++}`;
 	const lifecycleCtx = {
-		hasUI: false,
-		cwd: process.cwd(),
+		...interactiveCtx,
 		isIdle: () => true,
-		sessionManager: { getSessionId: () => sessionId },
+		sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined },
 	};
-	const ids: string[] = [];
-	const invoke = (args: string[]) =>
-		spawnSync(binary, args, {
-			encoding: "utf8",
-			// Like a command started inside this Pi session.
-			env: babysitEnv({ BABYSIT_NAMESPACE: `pi/${sessionId}` }),
-		});
+	const env = babysitEnv();
+	const invoke = (args: string[]) => spawnSync(binary, args, { encoding: "utf8", env });
+	const q = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+	let parentId: string | undefined;
+	let ids: string[] = [];
 
 	try {
 		await hooks.get("session_start")({ reason: "startup" }, lifecycleCtx);
-		for (let index = 0; index < 2; index++) {
-			const started = invoke([
-				"run",
-				"-d",
-				"--json",
-				"--no-tty",
-				"--",
-				"sh",
-				"-c",
-				"sleep 60",
-			]);
-			expect(started.status).toBe(0);
-			ids.push(JSON.parse(started.stdout).id as string);
+		// A bounded tracked process whose command starts two detached sessions:
+		// babysit records the process session as their parent.
+		const nested = `${q(binary)} run -d --json --no-tty -- sleep 60`;
+		const started = await tools.get("babysit_run").execute(
+			"quit-parent",
+			{ description: "Start nested work", name: `quit-parent-${sequence++}`, command: `${nested} && ${nested} && sleep 60`, pty: false, timeout: "10m", continueAfterStart: true },
+			undefined,
+			undefined,
+			lifecycleCtx,
+		);
+		expect(started.isError, JSON.stringify(started)).toBeFalsy();
+		parentId = babysitIdOf(started.details.logPath);
+		for (let attempt = 0; attempt < 100 && ids.length < 2; attempt++) {
+			const listing = spawnSync(binary, ["list", "--json", "--recent", "1h"], { encoding: "utf8", env, maxBuffer: 256 * 1024 * 1024 });
+			const listed = JSON.parse(listing.stdout) as Array<{ id: string; parent?: string | null; state: string }>;
+			ids = listed.filter((session) => session.parent === parentId && session.state === "running").map((session) => session.id);
+			if (ids.length < 2) await new Promise((resolve) => setTimeout(resolve, 100));
 		}
+		expect(ids.length).toBe(2);
 
 		await hooks.get("session_shutdown")({ reason: "reload" });
-		for (const id of ids) {
+		for (const id of [...ids, parentId]) {
 			const status = invoke(["status", "-s", id, "--json"]);
 			expect(status.status).toBe(0);
 			expect(JSON.parse(status.stdout).status.state).toBe("running");
@@ -1611,10 +1621,11 @@ test("Pi reload preserves workers and Pi quit terminates untracked workers", asy
 			expect(["killed", "exited"]).toContain(persisted.state);
 			expect(persisted.child_pid).toBeNull();
 		}
+		// The bounded process itself ends on its own and is left running.
+		expect(JSON.parse(invoke(["status", "-s", parentId, "--json"]).stdout).status.state).toBe("running");
 	} finally {
-		for (const id of ids) invoke(["kill", "-s", id, "--json"]);
+		for (const id of [...ids, ...(parentId ? [parentId] : [])]) invoke(["kill", "-s", id, "--json"]);
 		rmSync(metadataRoot(), { recursive: true, force: true });
-		invoke(["prune", "--namespace", `pi/${sessionId}`]);
 	}
 });
 
@@ -2025,7 +2036,7 @@ test("babysit_check searches a session log with bounded latest matches", async (
 		pattern: "ERROR",
 	});
 	expect(missing.isError).toBe(true);
-	expect(missing.content[0]?.text).toContain("No such session");
+	expect(missing.content[0]?.text).toContain("No session definitely-not-a-session on this machine");
 
 	unlinkSync(path.join(babysitSessionDir(babysitIdOf(result.details.logPath)), "output.log"));
 	const missingLog = await tools.get("babysit_check").execute("test", { description: "Verify check behavior",
@@ -2374,41 +2385,51 @@ test("babysit_wait returns early for queued steering, not follow-ups, and leaves
 	}
 }, 60_000);
 
-test("GC keeps roots whose babysit namespace is live and prunes it after collection", () => {
+test("GC keeps roots with a live own session (current or old namespaced metadata) and ignores references", () => {
 	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
-	const rootBase = mkdtempSync(path.join(os.tmpdir(), "babysit-gc-ns-"));
-	const name = `gc-ns-${Date.now()}-${sequence++}`;
-	const namespace = `pi/${name}`;
+	const rootBase = mkdtempSync(path.join(os.tmpdir(), "babysit-gc-live-"));
+	const name = `gc-live-${Date.now()}-${sequence++}`;
 	const env = babysitEnv();
 	const gc = () => gcBabysitRoots({ rootBase, currentRoot: "none", olderThanMs: 0, dryRun: false, now: Date.now() + 1e9, babysitBin: binary });
+	const job = `${name}-job`;
+	const writeRoot = (root: string, meta: Record<string, unknown>) => {
+		mkdirSync(path.join(rootBase, root, "meta"), { recursive: true });
+		writeFileSync(path.join(rootBase, root, "meta", "job.json"), JSON.stringify(meta));
+	};
 	try {
-		mkdirSync(path.join(rootBase, name, "meta"), { recursive: true });
-		writeFileSync(path.join(rootBase, name, "meta", "job.json"), JSON.stringify({ kind: "process", namespace, babysitId: `${name}-job` }));
-		const started = spawnSync(binary, ["run", "-d", "--json", "--no-tty", "--id", `${name}-job`, "--namespace", namespace, "--", "sleep", "60"], { encoding: "utf8", env });
+		// The same live session: tracked by this pi (current metadata), by an older
+		// version (namespaced metadata), and as a reference that must not keep its root.
+		writeRoot(`${name}-own`, { kind: "process", owner: "self", babysitId: job });
+		writeRoot(`${name}-old`, { kind: "process", namespace: `pi/${name}-old`, babysitId: job });
+		writeRoot(`${name}-ref`, { kind: "subagent", owner: "foreign", babysitId: job });
+		writeRoot(`${name}-user`, { kind: "subagent", owner: "user", babysitId: job });
+		const started = spawnSync(binary, ["run", "-d", "--json", "--no-tty", "--id", job, "--", "sleep", "60"], { encoding: "utf8", env });
 		expect(started.status, started.stderr).toBe(0);
 
 		const live = gc();
-		expect(live.skippedLive).toContain(name);
-		expect(readdirSync(rootBase)).toContain(name);
+		expect(live.skippedLive.sort()).toEqual([`${name}-old`, `${name}-own`]);
+		expect(live.deleted.sort()).toEqual([`${name}-ref`, `${name}-user`]);
 
-		expect(spawnSync(binary, ["kill", "--namespace", namespace], { encoding: "utf8", env }).status).toBe(0);
+		expect(spawnSync(binary, ["kill", "-s", job, "--json"], { encoding: "utf8", env }).status).toBe(0);
 		const collected = gc();
-		expect(collected.deleted).toEqual([name]);
-		const listed = spawnSync(binary, ["list", "--json", "--namespace", namespace], { encoding: "utf8", env });
-		expect(JSON.parse(listed.stdout)).toEqual([]);
+		expect(collected.deleted.sort()).toEqual([`${name}-old`, `${name}-own`]);
+		expect(readdirSync(rootBase)).toEqual([]);
 	} finally {
-		spawnSync(binary, ["kill", "--namespace", namespace], { env });
-		spawnSync(binary, ["prune", "--namespace", namespace], { env });
+		spawnSync(binary, ["kill", "-s", job, "--json"], { env });
 		rmSync(rootBase, { recursive: true, force: true });
 	}
 });
 
-test("GC treats an unreadable babysit registry as live", () => {
+test("GC treats an unreadable babysit registry as live for roots with unresolved local sessions", () => {
 	const rootBase = mkdtempSync(path.join(os.tmpdir(), "babysit-gc-broken-"));
 	try {
 		mkdirSync(path.join(rootBase, "old", "meta"), { recursive: true });
+		writeFileSync(path.join(rootBase, "old", "meta", "job.json"), JSON.stringify({ kind: "process", owner: "self", babysitId: "job-1" }));
+		mkdirSync(path.join(rootBase, "done", "meta"), { recursive: true });
+		writeFileSync(path.join(rootBase, "done", "meta", "job.json"), JSON.stringify({ kind: "process", owner: "self", babysitId: "job-2", remoteTerminalState: "exited" }));
 		const result = gcBabysitRoots({ rootBase, currentRoot: "none", olderThanMs: 0, dryRun: false, now: Date.now() + 1e9, babysitBin: "/nonexistent/babysit" });
 		expect(result.skippedLive).toEqual(["old"]);
+		expect(result.deleted).toEqual(["done"]);
 		expect(readdirSync(rootBase)).toEqual(["old"]);
 	} finally {
 		rmSync(rootBase, { recursive: true, force: true });
@@ -2427,22 +2448,9 @@ test("index.ts imports only gc.mjs exports that every release has, so /reload su
 	expect(source.match(/from "\.\/gc\.mjs"/g)).toHaveLength(1);
 });
 
-test("gc.mjs and index.ts derive the same namespace", async () => {
-	const gc = await import("./gc.mjs");
-	for (const root of ["/a/0193a-b", "/tmp/session root's", `/x/${"b".repeat(200)}`]) {
-		expect(gc.namespaceForRoot(root)).toBe(namespaceForRoot(root));
-	}
-});
-
-test("namespaces map any metadata root onto babysit's namespace alphabet", () => {
-	expect(namespaceForRoot("/home/u/.pi-babysit/0193a-b")).toBe("pi/0193a-b");
-	expect(namespaceForRoot("/tmp/session root's")).toBe("pi/session-root-s");
-	expect(namespaceForRoot(`/x/${"a".repeat(200)}`).length).toBe(128);
-});
-
-test("every host's registry is observed with the same babysit command shape", () => {
-	expect(registryEventsArgs(LOCAL_HOST, "pi/sid")).toEqual(["events", "--namespace", "pi/sid"]);
-	expect(registryEventsArgs("user@box", "pi/sid")).toEqual(["--host", "user@box", "events", "--namespace", "pi/sid"]);
+test("every host's registry is observed with one events channel and no namespace filter", () => {
+	expect(registryEventsArgs(LOCAL_HOST)).toEqual(["events"]);
+	expect(registryEventsArgs("ts://box")).toEqual(["--host", "ts://box", "events"]);
 	expect(hostLabel(LOCAL_HOST)).toBe("this machine");
 	expect(hostLabel("user@box")).toBe("user@box");
 });

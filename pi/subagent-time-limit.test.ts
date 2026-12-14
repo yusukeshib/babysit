@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { killSessionsRunning } from "./test-support/fake-babysit.ts";
 
 // A worker that never finishes on its own must be told, through the real
 // babysit poller, that most of its absolute timeout has elapsed. The fake `pi`
@@ -79,11 +80,7 @@ process.exit(0);
 		expect(result.status, result.stdout + result.stderr).toBe(0);
 		expect(result.stdout).toContain("ok");
 	} finally {
-		const env: NodeJS.ProcessEnv = { ...process.env };
-		delete env.BABYSIT_DIR;
-		spawnSync(process.env.PI_BABYSIT_CLI ?? "babysit", ["kill", "--namespace", "pi/time-limit"], {
-			env, encoding: "utf8", timeout: 5_000,
-		});
+		killSessionsRunning(fakePi);
 		rmSync(dir, { recursive: true, force: true });
 	}
 }, 40_000);

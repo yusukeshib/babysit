@@ -87,7 +87,7 @@ test("a failed or unconfirmed remote launch is never tracked", () => {
 		"pi-remote-launch-",
 		`
 if (args[0] === 'run' && host === 'denied') { console.error('me@denied: Permission denied (publickey).'); process.exit(255); }
-if (args[0] === 'run' && host === 'old') { console.error("error: unexpected argument '--namespace' found"); process.exit(2); }
+if (args[0] === 'run' && host === 'old') { console.error("error: unexpected argument '--no-tty' found"); process.exit(2); }
 if (args[0] === 'run' && host === 'garbled') { console.log('not json'); process.exit(0); }
 if (args[0] === 'run' && (host === 'good' || host === 'dropped')) {
 	if (host === 'dropped') { console.error('Connection to dropped closed by remote host.'); process.exit(255); }
@@ -114,7 +114,8 @@ assert.equal(readMeta('dropped').host, 'dropped');
 const ok = await call('run', { host: 'good', name: 'good', command: 'true', cwd: '/srv/app', continueAfterStart: true });
 assert(!ok.isError, JSON.stringify(ok));
 assert.equal(readMeta('good').host, 'good');
-assert.equal(readMeta('good').namespace, 'pi/fake');
+assert.equal(readMeta('good').owner, 'self');
+assert.equal(readMeta('good').namespace, undefined);
 assert.equal(readMeta('good').registryDir, undefined);
 assert.equal(readMeta('good').timeoutMs, 60_000);
 const launch = callLog().find(c => c.host === 'good' && c.args[0] === 'run');
@@ -122,7 +123,7 @@ assert.deepEqual(launch.args.slice(launch.args.indexOf('--cwd'), launch.args.ind
 assert.deepEqual(launch.args.slice(-3), ['sh', '-c', 'true']);
 assert.equal(launch.args[launch.args.indexOf('--id') + 1], readMeta('good').babysitId);
 assert.match(readMeta('good').babysitId, /^good-[0-9a-f]{6}$/);
-assert.equal(launch.args[launch.args.indexOf('--namespace') + 1], 'pi/fake');
+assert(!launch.args.includes('--namespace'), JSON.stringify(launch.args));
 `,
 	);
 }, 40_000);
