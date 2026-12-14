@@ -331,20 +331,22 @@ test("process commands receive current Pi session metadata", () => {
 
 test("RPC response offsets exclude lifecycle events from the preceding run", () => {
 	const previousEnd = `${JSON.stringify({ type: "agent_end", messages: [] })}\r\n`;
-	const response = `${JSON.stringify({ type: "response", command: "prompt", success: true })}\r\n`;
+	const other = `${JSON.stringify({ id: "app-1", type: "response", command: "prompt", success: true })}\r\n`;
+	const response = `${JSON.stringify({ id: "rpc-1", type: "response", command: "prompt", success: true })}\r\n`;
 	const nextRun = `${JSON.stringify({ type: "agent_start" })}\r\n`;
-	const bytes = Buffer.from(previousEnd + response + nextRun);
+	const bytes = Buffer.from(previousEnd + other + response + nextRun);
 	const since = 100;
-	const parsed = parseRpcResponseBytes(bytes, since, "prompt");
+	const parsed = parseRpcResponseBytes(bytes, since, "prompt", "rpc-1");
 
+	// Another client's response to the same command is not ours.
 	expect(parsed.ok).toBe(true);
 	if (!parsed.ok) throw new Error(parsed.error);
-	expect(parsed.offset).toBe(since + Buffer.byteLength(previousEnd + response));
+	expect(parsed.offset).toBe(since + Buffer.byteLength(previousEnd + other + response));
 	expect(parseEvents(nextRun)).toMatchObject({ agentStarts: 1, agentEnds: 0 });
 });
 
 test("RPC response waits for a complete top-level response record", () => {
-	const pattern = new RegExp(rpcResponsePattern("steer").replace(/^\(\?m\)/, ""), "m");
+	const pattern = new RegExp(rpcResponsePattern("rpc-123").replace(/^\(\?m\)/, ""), "m");
 	const assistantText = `${JSON.stringify({
 		type: "message_end",
 		message: { role: "assistant", content: [{ type: "text", text: '\\"command\\":\\"steer\\"' }] },
@@ -355,13 +357,20 @@ test("RPC response waits for a complete top-level response record", () => {
 	})}\n`;
 	const partial = JSON.stringify({ id: "rpc-123", type: "response", command: "steer", success: true });
 	const complete = `${partial}\n`;
+	const idLast = `${JSON.stringify({ type: "response", command: "steer", success: true, id: "rpc-123" })}\n`;
 	const withoutId = `${JSON.stringify({ type: "response", command: "steer", success: true })}\n`;
+	const otherId = `${JSON.stringify({ id: "rpc-1234", type: "response", command: "steer", success: true })}\n`;
+	const command = `${JSON.stringify({ id: "rpc-123", type: "steer", message: "x" })}\n`;
 
 	expect(pattern.test(assistantText)).toBe(false);
 	expect(pattern.test(nestedResponse)).toBe(false);
 	expect(pattern.test(partial)).toBe(false);
 	expect(pattern.test(complete)).toBe(true);
-	expect(pattern.test(withoutId)).toBe(true);
+	expect(pattern.test(idLast)).toBe(true);
+	// Only the answer to this command: not someone else's, nor the command itself.
+	expect(pattern.test(withoutId)).toBe(false);
+	expect(pattern.test(otherId)).toBe(false);
+	expect(pattern.test(command)).toBe(false);
 });
 
 test("terminal subagent progress cache entries are pruned while running entries remain", () => {
@@ -838,10 +847,9 @@ test("RPC logs track parked, resumed, and failed RPC state", () => {
 			{ type: "agent_settled" },
 		]),
 	).toMatchObject({ done: true, waitingOnProcess: false, finalText: "finished", agentStarts: 2, agentEnds: 2 });
-	expect(compare([{ type: "response", command: "prompt", success: false, error: "rejected" }])).toMatchObject({
-		done: false,
-		errorMsg: "rejected",
-	});
+	// A failed command is reported to whoever sent it, never as the task's error:
+	// another client (babysit-app, another pi) may have sent it.
+	expect(compare([{ id: "app-1", type: "response", command: "prompt", success: false, error: "rejected" }]).errorMsg).toBeUndefined();
 
 	// agent_end is only a low-level run boundary; retries and continuations may follow.
 	expect(compare([{ type: "agent_start" }, { type: "agent_end", messages: [] }])).toMatchObject({

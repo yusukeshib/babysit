@@ -145,6 +145,14 @@ message from someone else does not replace it; `babysit_wait` returns it and
 a completion notification reports it as optional to read. Before anything was
 sent from here, `babysit_wait` on an idle agent returns at once.
 
+Any client may write to any agent, an own subagent included (another pi, or
+the user in babysit-app). pi-babysit gives each RPC command it awaits a fresh
+id and reads only the response with that id, so another client's responses,
+failed ones included, never become its own or a task's error. A message to an
+own subagent whose task already settled opens a new answer window even when it
+joins someone else's run as steering, so `babysit_wait` returns the answer to
+it, not the previous task's.
+
 The built-in `bash` tool is removed from the active tool set so the model does
 not waste a failed tool turn before choosing `babysit_run`. Process commands
 retain the built-in Bash tool's dynamic Pi metadata environment:

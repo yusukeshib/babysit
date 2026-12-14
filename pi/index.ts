@@ -35,6 +35,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1478,16 +1479,27 @@ function elapsedOf(id: string): string | null {
 // RPC plumbing over babysit (subagent kind: send a command, await its response)
 // ---------------------------------------------------------------------------
 
+/**
+ * A fresh id for an RPC command pi-babysit awaits. pi echoes it in the
+ * response, so the response is told apart from answers to anyone else writing
+ * to the same agent (another pi, babysit-app, the status requests).
+ */
+export function newRpcId(): string {
+	return `pi-babysit-${randomUUID()}`;
+}
+
 // `babysit send --json` returns the raw-log byte offset just BEFORE the input
 // was injected — pass it to `expect --since` to wait for the reply race-free.
+// A command without an id gets a fresh one; `rpcId` is the id to await.
 async function sendRpc(
 	id: string,
 	cmd: Record<string, unknown>,
-): Promise<{ offset: number } | { error: string }> {
-	const r = await bs(["send", "-s", id, "--json", "--", JSON.stringify(cmd)]);
+): Promise<{ offset: number; rpcId: string } | { error: string }> {
+	const rpcId = typeof cmd.id === "string" ? cmd.id : newRpcId();
+	const r = await bs(["send", "-s", id, "--json", "--", JSON.stringify({ id: rpcId, ...cmd })]);
 	if (r.code !== 0) return { error: r.stderr || r.stdout || "send failed" };
 	try {
-		return { offset: JSON.parse(r.stdout).offset as number };
+		return { offset: JSON.parse(r.stdout).offset as number, rpcId };
 	} catch {
 		return { error: `could not parse send output: ${r.stdout}` };
 	}
@@ -1543,14 +1555,18 @@ export function requestSubagentStatus(
 	})();
 }
 
+/**
+ * The response to the command with id `rpcId` in `bytes` (log bytes from
+ * offset `since`). Responses to other commands, whoever sent them, are skipped.
+ */
 export function parseRpcResponseBytes(
 	bytes: Buffer,
 	since: number,
 	command: string,
+	rpcId: string,
 ):
 	| { ok: true; data?: Record<string, unknown>; offset: number }
-	| { ok: false; error: string; ignoredThrough?: number } {
-	let ignoredThrough: number | undefined;
+	| { ok: false; error: string } {
 	let start = 0;
 	while (start < bytes.length) {
 		const newline = bytes.indexOf(0x0a, start);
@@ -1563,10 +1579,7 @@ export function parseRpcResponseBytes(
 		if (line.startsWith("{")) {
 			try {
 				const event = JSON.parse(line);
-				if (event.type === "response" && event.command === command && event.id === SUBAGENT_STATUS_REQUEST_ID) {
-					// The answer to a status request, not to the command being awaited.
-					ignoredThrough = since + end;
-				} else if (event.type === "response" && event.command === command) {
+				if (event.type === "response" && event.id === rpcId) {
 					if (event.success === false) {
 						return { ok: false, error: clip(String(event.error ?? `${command} failed`)) };
 					}
@@ -1582,23 +1595,20 @@ export function parseRpcResponseBytes(
 		}
 		start = end;
 	}
-	return {
-		ok: false,
-		error: `no ${command} response found in log`,
-		...(ignoredThrough === undefined ? {} : { ignoredThrough }),
-	};
+	return { ok: false, error: `no ${command} response found in log` };
 }
 
-// Wait for `{"type":"response","command":<command>}` after `since`, then parse
-// it. Distinguishes: success, explicit failure (success:false → the error
+// Wait for the response to the command with id `rpcId` after `since`, then
+// parse it. Distinguishes: success, explicit failure (success:false → the error
 // message, e.g. "No API key found for …"), subagent death, and timeout — this
 // is what makes bad-model/config failures LOUD instead of silent.
-export function rpcResponsePattern(command: string): string {
-	const escaped = command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	// Match only a complete response record. A loose `"command":"…"` can occur
-	// in assistant/tool text, and matching before the terminating newline can
-	// race the writer while the JSON record is still partial.
-	return `(?m)^\\{(?:"id":"[^"\\n]*",)?"type":"response","command":"${escaped}"[^\\n]*\\}\\r?\\n`;
+export function rpcResponsePattern(rpcId: string): string {
+	const id = `"id":"${rpcId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`;
+	const response = '"type":"response"';
+	// Match only a complete top-level record (a JSON line that ends in its
+	// newline): matching before the newline can race the writer while the record
+	// is still partial. The id is fresh, so nothing else carries it.
+	return `(?m)^\\{[^\\n]*(?:${id}[^\\n]*${response}|${response}[^\\n]*${id})[^\\n]*\\}\\r?\\n`;
 }
 
 /**
@@ -1627,9 +1637,10 @@ async function readLogWindowFrom(
 	return { bytes: kept, offset: end - kept.length };
 }
 
+/** The response to `sent` (a sendRpc result) for `command`. */
 async function rpcResponse(
 	id: string,
-	since: number,
+	sent: { offset: number; rpcId: string },
 	command: string,
 	timeout = "30s",
 	signal?: AbortSignal,
@@ -1637,42 +1648,9 @@ async function rpcResponse(
 	| { ok: true; data?: Record<string, unknown>; offset: number }
 	| { ok: false; error: string }
 > {
-	const timeoutMs = parseDurMs(timeout);
-	const deadline = timeoutMs === null ? undefined : Date.now() + timeoutMs;
-	// The pattern also matches the answer to a status request for the same
-	// command (requestSubagentStatus); after one, wait again past it.
-	for (let from = since; ; ) {
-		const remainingMs = deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
-		const found = await expectRpcResponse(id, since, from, command, timeout, remainingMs, signal);
-		if (found.ok || found.ignoredThrough === undefined) return found;
-		from = found.ignoredThrough;
-	}
-}
-
-async function expectRpcResponse(
-	id: string,
-	since: number,
-	from: number,
-	command: string,
-	timeout: string,
-	remainingMs: number | undefined,
-	signal?: AbortSignal,
-): Promise<
-	| { ok: true; data?: Record<string, unknown>; offset: number }
-	| { ok: false; error: string; ignoredThrough?: number }
-> {
+	const { offset: since, rpcId } = sent;
 	const e = await bs(
-		[
-			"expect",
-			"-s",
-			id,
-			"--since",
-			String(from),
-			"--timeout",
-			remainingMs === undefined ? timeout : `${remainingMs}ms`,
-			"--",
-			rpcResponsePattern(command),
-		],
+		["expect", "-s", id, "--since", String(since), "--timeout", timeout, "--", rpcResponsePattern(rpcId)],
 		{ signal },
 	);
 	if (e.code !== 0) {
@@ -1704,8 +1682,8 @@ async function expectRpcResponse(
 		};
 	}
 	try {
-		const window = await readLogWindowFrom(id, from);
-		return parseRpcResponseBytes(window.bytes, window.offset, command);
+		const window = await readLogWindowFrom(id, since);
+		return parseRpcResponseBytes(window.bytes, window.offset, command, rpcId);
 	} catch (error) {
 		return { ok: false, error: `could not read ${command} response: ${String(error)}` };
 	}
@@ -2537,13 +2515,9 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 			// A settle that only parks on a background process is not the end.
 			if (progress.agentStarts <= progress.agentEnds && !progress.lastEndWasProcessWait) progress.taskSettled = true;
 			break;
-		case "response":
-			// Status answers are for log readers only, never part of the task.
-			if (event.id === SUBAGENT_STATUS_REQUEST_ID) break;
-			if (event.success === false) {
-				progress.errorMsg = String(event.error ?? `rpc ${event.command ?? "command"} failed`);
-			}
-			break;
+		// Responses are not part of the task: pi-babysit reads the answers to its
+		// own commands where it sends them (rpcResponse), and the rest answer
+		// someone else (status requests, another pi, babysit-app).
 		case "error":
 			progress.errorMsg = String(event.message ?? event.error ?? line);
 			break;
@@ -3186,7 +3160,7 @@ async function spawnSubagent(
 		await bs(["kill", "-s", id]);
 		return { error: `could not reach subagent ${id}: ${gs.error}` };
 	}
-	const ready = await rpcResponse(id, gs.offset, "get_state", "30s");
+	const ready = await rpcResponse(id, gs, "get_state", "30s");
 	if (!ready.ok) {
 		await bs(["kill", "-s", id]);
 		return { error: `subagent ${id} did not start: ${ready.error}` };
@@ -3214,7 +3188,7 @@ async function spawnSubagent(
 	}
 	// Validate the prompt was ACCEPTED (this is where "No API key found for …"
 	// and similar config errors surface — fail the spawn loudly).
-	const resp = await rpcResponse(id, sent.offset, "prompt", "60s");
+	const resp = await rpcResponse(id, sent, "prompt", "60s");
 	if (!resp.ok) {
 		await bs(["kill", "-s", id]);
 		return { error: `subagent ${id} rejected the task: ${resp.error}` };
@@ -3712,7 +3686,7 @@ async function waitForTask(
 async function agentStreaming(id: string, timeout = "10s"): Promise<{ streaming: boolean; offset: number } | undefined> {
 	const gs = await sendRpc(id, { type: "get_state" });
 	if ("error" in gs) return undefined;
-	const r = await rpcResponse(id, gs.offset, "get_state", timeout);
+	const r = await rpcResponse(id, gs, "get_state", timeout);
 	return r.ok ? { streaming: Boolean((r.data as { isStreaming?: boolean } | undefined)?.isStreaming), offset: r.offset } : undefined;
 }
 
@@ -4639,7 +4613,7 @@ export default function (pi: ExtensionAPI) {
 					type: "steer",
 					message: `Hard budget reached (${hardReason}). Stop calling tools and return your best answer now.`,
 				});
-				if (!("error" in sent)) await rpcResponse(id, sent.offset, "steer", "3s");
+				if (!("error" in sent)) await rpcResponse(id, sent, "steer", "3s");
 				return true;
 			}
 			if (now - meta.budgetExceededAt < SUBAGENT_BUDGET_GRACE_MS) return true;
@@ -4671,7 +4645,7 @@ export default function (pi: ExtensionAPI) {
 			message: `Budget is approaching its limit (${softReason}). Wrap up now and preserve your best findings.`,
 		});
 		if ("error" in sent) return false;
-		const accepted = await rpcResponse(id, sent.offset, "steer", "3s");
+		const accepted = await rpcResponse(id, sent, "steer", "3s");
 		if (!accepted.ok) return false;
 		const current = readMeta(id);
 		if (
@@ -4692,7 +4666,7 @@ export default function (pi: ExtensionAPI) {
 		if (latestStatus?.state !== "running") return;
 		const sent = await sendRpc(id, { type: "steer", message: subagentTimeWarning(deadlineAt, now) });
 		if ("error" in sent) return;
-		const accepted = await rpcResponse(id, sent.offset, "steer", "3s");
+		const accepted = await rpcResponse(id, sent, "steer", "3s");
 		if (!accepted.ok) return;
 		const current = readMeta(id);
 		if (
@@ -6034,6 +6008,7 @@ export default function (pi: ExtensionAPI) {
 			const reference = !isOwnSession(meta);
 			const text = reference ? withSenderLine(params.text, await senderIdentity(ctx)) : params.text;
 			let mode = params.mode ?? "auto";
+			let currentTaskDone: boolean | undefined;
 			if (mode === "auto" || mode === "task") {
 				// A prompt sent while the current run is streaming can queue behind that
 				// run while immediately replacing our per-task offsets and budget state.
@@ -6043,14 +6018,13 @@ export default function (pi: ExtensionAPI) {
 				let streaming: boolean | undefined;
 				let stateOffset: number | undefined;
 				if (!("error" in gs)) {
-					const r = await rpcResponse(params.id, gs.offset, "get_state", "10s");
+					const r = await rpcResponse(params.id, gs, "get_state", "10s");
 					if (r.ok) {
 						streaming = Boolean((r.data as { isStreaming?: boolean })?.isStreaming);
 						stateOffset = r.offset;
 					}
 				}
 				await ensureTaskProgress(params.id, "running", stateOffset);
-				let currentTaskDone: boolean | undefined;
 				try {
 					currentTaskDone = taskProgressOf(params.id).progress.done;
 				} catch {
@@ -6091,7 +6065,7 @@ export default function (pi: ExtensionAPI) {
 					details: {},
 				};
 			}
-			const resp = await rpcResponse(params.id, sent.offset, cmd.type, "15s");
+			const resp = await rpcResponse(params.id, sent, cmd.type, "15s");
 			if (!resp.ok) {
 				return {
 					content: [{ type: "text", text: `${cmd.type} was not accepted: ${resp.error}` }],
@@ -6102,7 +6076,9 @@ export default function (pi: ExtensionAPI) {
 			// A message to an agent this pi does not own opens an answer window
 			// whether it arrives as a prompt or as steering: the reply this pi waits
 			// for starts after it, never at an earlier settle (someone else's work).
-			if (mode === "task" || reference) {
+			// So does steering to an own subagent whose task is done: the run it
+			// joins was started by someone else (the user in babysit-app, another pi).
+			if (mode === "task" || reference || currentTaskDone === true) {
 				// New task → new bookkeeping window, so check/wait track THIS task.
 				// Keep every session field and reset only the per-task ones, so a
 				// field added to Meta later is not silently dropped here.

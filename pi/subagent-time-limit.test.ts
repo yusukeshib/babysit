@@ -23,16 +23,16 @@ const rl = readline.createInterface({ input: process.stdin });
 let task = '';
 rl.on('line', (line) => {
   const command = JSON.parse(line);
-  if (command.type === 'get_state') { emit({ type: 'response', command: 'get_state', success: true, data: { model: { id: 'fake-model' }, isStreaming: false } }); return; }
+  if (command.type === 'get_state') { emit({ id: command.id, type: 'response', command: 'get_state', success: true, data: { model: { id: 'fake-model' }, isStreaming: false } }); return; }
   if (command.type === 'prompt') {
     task = command.message;
-    emit({ type: 'response', command: 'prompt', success: true });
+    emit({ id: command.id, type: 'response', command: 'prompt', success: true });
     emit({ type: 'agent_start' });
     emit({ type: 'turn_start' });
     return;
   }
   if (command.type === 'steer') {
-    emit({ type: 'response', command: 'steer', success: true });
+    emit({ id: command.id, type: 'response', command: 'steer', success: true });
     const text = 'steered: ' + command.message + ' | task note: ' + task.split('\\n\\n').at(-1);
     emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }], usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0 } } } });
     emit({ type: 'agent_end', messages: [] });
