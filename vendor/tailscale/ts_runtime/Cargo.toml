@@ -188,3 +188,6 @@ bare_urls = "deny"
 broken_intra_doc_links = "deny"
 invalid_html_tags = "deny"
 private_intra_doc_links = "deny"
+
+[dependencies.socket2]
+version = "0.6"
