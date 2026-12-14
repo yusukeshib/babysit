@@ -272,11 +272,100 @@ impl ConnectTimeouts {
     }
 }
 
+/// How long this node's own lookup may go unanswered before the node is
+/// rebuilt. Control answers it, and control drops every node's connection at
+/// once now and then (all hosts' lookups hung at the same second): the
+/// runtime reconnects by itself, usually within a minute or two, and a
+/// rebuilt node could not get on the tailnet before control is back anyway.
+/// The bound is for a control connection that never recovers by itself.
+pub(super) const CONTROL_GRACE: Duration = Duration::from_secs(5 * 60);
+
+/// What a health check should do about the answer to the self-node lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ControlVerdict {
+    /// Nothing to do or log.
+    Fine,
+    /// The first unanswered lookup: log it, keep the node.
+    Unanswered,
+    /// Answered again after `for_` unanswered: log it.
+    Recovered { for_: Duration },
+    /// Unanswered for longer than the grace period: rebuild the node.
+    Rebuild { for_: Duration },
+}
+
+/// Since when control has not answered the self-node lookup.
+#[derive(Debug, Default)]
+pub(super) struct ControlLookups {
+    unanswered_since: Option<Instant>,
+}
+
+impl ControlLookups {
+    /// Record the outcome of one lookup (`answered`) at `now`.
+    pub(super) fn record(
+        &mut self,
+        answered: bool,
+        now: Instant,
+        grace: Duration,
+    ) -> ControlVerdict {
+        match (answered, self.unanswered_since) {
+            (true, None) => ControlVerdict::Fine,
+            (true, Some(since)) => {
+                self.unanswered_since = None;
+                ControlVerdict::Recovered {
+                    for_: now.saturating_duration_since(since),
+                }
+            }
+            (false, None) => {
+                self.unanswered_since = Some(now);
+                ControlVerdict::Unanswered
+            }
+            (false, Some(since)) => {
+                let for_ = now.saturating_duration_since(since);
+                if for_ >= grace {
+                    ControlVerdict::Rebuild { for_ }
+                } else {
+                    ControlVerdict::Fine
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    /// A control outage is logged once, tolerated for the grace period, and
+    /// its end is logged; only a longer one rebuilds the node.
+    #[test]
+    fn unanswered_control_lookups_rebuild_only_after_the_grace() {
+        let grace = 300 * SECOND;
+        let t0 = Instant::now();
+        let mut lookups = ControlLookups::default();
+        assert_eq!(lookups.record(true, t0, grace), ControlVerdict::Fine);
+        assert_eq!(lookups.record(false, t0, grace), ControlVerdict::Unanswered);
+        assert_eq!(
+            lookups.record(false, t0 + 60 * SECOND, grace),
+            ControlVerdict::Fine
+        );
+        assert_eq!(
+            lookups.record(true, t0 + 90 * SECOND, grace),
+            ControlVerdict::Recovered { for_: 90 * SECOND }
+        );
+        assert_eq!(
+            lookups.record(true, t0 + 91 * SECOND, grace),
+            ControlVerdict::Fine
+        );
+
+        let t1 = t0 + 100 * SECOND;
+        assert_eq!(lookups.record(false, t1, grace), ControlVerdict::Unanswered);
+        assert_eq!(
+            lookups.record(false, t1 + grace, grace),
+            ControlVerdict::Rebuild { for_: grace }
+        );
+    }
 
     #[tokio::test]
     async fn a_report_stops_the_node_with_its_reason() {

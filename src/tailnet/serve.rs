@@ -6,7 +6,9 @@
 
 use super::exec::{self, Keepalive, TRANSPORT_FAILURE};
 use super::frame::{self, ExecHeader, PROTOCOL_VERSION};
-use super::health::{self, ConnectTimeouts, Degraded, Startup};
+use super::health::{
+    self, CONTROL_GRACE, ConnectTimeouts, ControlLookups, ControlVerdict, Degraded, Startup,
+};
 use super::{AbortOnDrop, ExecReply, Host, Identity, LocalRequest, PORT, Status};
 use crate::paths::Babysit;
 use crate::remote::RemoteOutput;
@@ -57,6 +59,10 @@ struct Shared {
     /// health probe (a panic, or connections to peers that keep timing out).
     degraded: Arc<Degraded>,
     connect_timeouts: ConnectTimeouts,
+    /// This node as control last reported it (see [`self_node`]).
+    self_node: Mutex<Option<NodeInfo>>,
+    /// Whether control answers this node's own lookup (see `health_check`).
+    control: Mutex<ControlLookups>,
 }
 
 impl Shared {
@@ -73,9 +79,10 @@ impl Shared {
     }
 }
 
-/// How often a listening node is probed; tailscale-rs stops its runtime for
-/// good when the control connection fails, and serve then starts a new one.
+/// How often a listening node is probed (see `health_check`).
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+/// How long one health lookup may take.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_DELAY: Duration = Duration::from_secs(3);
 /// A degraded node is restarted no sooner than this after serve started, so
 /// a runtime that panicked on every start could not restart serve in a
@@ -174,6 +181,8 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         started,
         degraded,
         connect_timeouts: ConnectTimeouts::new(started, CONNECT_TIMEOUT_REBUILD_WINDOW),
+        self_node: Mutex::new(None),
+        control: Mutex::new(ControlLookups::default()),
     });
 
     let listener = bind_local(&socket)?;
@@ -386,7 +395,7 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
                 }
             },
             _ = health.tick() => {
-                if let Err(error) = probe(device).await {
+                if let Err(error) = health_check(shared, device).await {
                     return error.context("tailnet runtime stopped");
                 }
                 continue;
@@ -396,10 +405,12 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
         let device = device.clone();
         tokio::spawn(async move {
             let remote = stream.remote_addr();
-            let verdict =
-                tokio::time::timeout(PEER_CHECK_TIMEOUT, check_peer(&device, remote.ip()))
-                    .await
-                    .unwrap_or_else(|_| Err("timed out looking up the peer".into()));
+            let verdict = tokio::time::timeout(
+                PEER_CHECK_TIMEOUT,
+                check_peer(&shared, &device, remote.ip()),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timed out looking up the peer".into()));
             let peer_name = verdict
                 .as_ref()
                 .map(|(name, _)| name.clone())
@@ -423,29 +434,79 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
     }
 }
 
-/// Ask the actors serve depends on (control for the self node, the peer
-/// tracker for lookups). tailscale-rs does not restart an actor that panics,
-/// so a failed or hung answer means the node must be rebuilt. A panic in an
-/// actor this does not reach is caught by the panic hook instead (see
-/// `health`).
-async fn probe(device: &Device) -> Result<()> {
-    let limit = Duration::from_secs(10);
-    tokio::time::timeout(limit, device.self_node())
-        .await
-        .context("self node lookup hung")??;
-    tokio::time::timeout(limit, device.peers())
+/// Whether the runtime itself still works: the peer tracker answers from
+/// the netmap it holds, without control. tailscale-rs does not restart an
+/// actor that panics, so a failed or hung answer means the node must be
+/// rebuilt. A panic in an actor this does not reach is caught by the panic
+/// hook instead (see `health`).
+async fn runtime_answers(device: &Device) -> Result<()> {
+    tokio::time::timeout(LOOKUP_TIMEOUT, device.peers())
         .await
         .context("peer list hung")??;
     Ok(())
 }
 
-/// Babysit peers this node would accept connections from, sorted by name.
-async fn list_hosts(device: &Device) -> Result<Vec<Host>> {
-    let limit = Duration::from_secs(10);
-    let this = tokio::time::timeout(limit, device.self_node())
+/// The periodic health check of a listening node: the runtime must answer
+/// ([`runtime_answers`]), and control must answer this node's own lookup.
+///
+/// The self node comes from control's connection: when control drops it
+/// (it does so for every node at once now and then), the runtime's control
+/// actor starts again and the lookup waits (or fails while that actor is
+/// being replaced) until it has reconnected, while the runtime and its
+/// connections to peers keep working. That is no reason to rebuild the node,
+/// which could not get back on the tailnet before control answers anyway;
+/// only a lookup that keeps failing for [`CONTROL_GRACE`] is.
+async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
+    runtime_answers(device).await?;
+    let answered = match tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await {
+        Ok(Ok(node)) => {
+            *shared.self_node.lock().unwrap() = Some(node);
+            true
+        }
+        Ok(Err(_)) | Err(_) => false,
+    };
+    let verdict = shared
+        .control
+        .lock()
+        .unwrap()
+        .record(answered, Instant::now(), CONTROL_GRACE);
+    match verdict {
+        ControlVerdict::Fine => {}
+        ControlVerdict::Unanswered => log(format!(
+            "control does not answer this node's lookup; keeping the node (connections to known peers keep working) for up to {}s",
+            CONTROL_GRACE.as_secs()
+        )),
+        ControlVerdict::Recovered { for_ } => {
+            log(format!("control answers again after {}s", for_.as_secs()));
+        }
+        ControlVerdict::Rebuild { for_ } => {
+            bail!(
+                "control did not answer this node's lookup for {}s",
+                for_.as_secs()
+            )
+        }
+    }
+    Ok(())
+}
+
+/// This node as control reports it. Once known it is kept (the health check
+/// refreshes it), so authorizing and dialing peers keep working while
+/// control does not answer; see `health_check`.
+async fn self_node(shared: &Shared, device: &Device, limit: Duration) -> Result<NodeInfo> {
+    if let Some(node) = shared.self_node.lock().unwrap().clone() {
+        return Ok(node);
+    }
+    let node = tokio::time::timeout(limit, device.self_node())
         .await
         .context("self node lookup hung")??;
-    let peers = tokio::time::timeout(limit, device.peers())
+    *shared.self_node.lock().unwrap() = Some(node.clone());
+    Ok(node)
+}
+
+/// Babysit peers this node would accept connections from, sorted by name.
+async fn list_hosts(shared: &Shared, device: &Device) -> Result<Vec<Host>> {
+    let this = self_node(shared, device, LOOKUP_TIMEOUT).await?;
+    let peers = tokio::time::timeout(LOOKUP_TIMEOUT, device.peers())
         .await
         .context("peer list hung")??;
     let this = identity(&this);
@@ -723,11 +784,10 @@ fn merge_listings(
 
 type PeerVerdict = Result<(String, Result<(), String>), String>;
 
-async fn check_peer(device: &Device, ip: std::net::IpAddr) -> PeerVerdict {
-    let this = device
-        .self_node()
+async fn check_peer(shared: &Shared, device: &Device, ip: std::net::IpAddr) -> PeerVerdict {
+    let this = self_node(shared, device, PEER_CHECK_TIMEOUT)
         .await
-        .map_err(|error| format!("reading own node: {error}"))?;
+        .map_err(|error| format!("reading own node: {error:#}"))?;
     let peer = device
         .peer_by_tailnet_ip(ip)
         .await
@@ -799,7 +859,9 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
         }
         LocalRequest::Hosts => {
             let hosts = match shared.device() {
-                Some(device) => list_hosts(&device).await.map_err(|e| format!("{e:#}")),
+                Some(device) => list_hosts(shared, &device)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
                 None => Err("the tailnet node is restarting; try again".into()),
             };
             frame::write_line(&mut stream, &hosts).await
@@ -871,7 +933,10 @@ async fn dial(shared: &Arc<Shared>, peer: &str) -> Result<tailscale::netstack::T
         .device()
         .context("the tailnet node is restarting; try again")?;
     let (this, peers) = tokio::time::timeout(PEER_LOOKUP_TIMEOUT, async {
-        Ok::<_, tailscale::Error>((device.self_node().await?, device.peers().await?))
+        Ok::<_, anyhow::Error>((
+            self_node(shared, &device, PEER_LOOKUP_TIMEOUT).await?,
+            device.peers().await?,
+        ))
     })
     .await
     .context("timed out looking up the peer")??;
@@ -954,7 +1019,7 @@ async fn connect_timed_out(shared: &Shared, device: &Device, node: &NodeInfo, pe
     if online(node) == Some(false) {
         return; // The peer is gone; timing out is expected.
     }
-    if probe(device).await.is_err() {
+    if runtime_answers(device).await.is_err() {
         return; // The health check restarts this node anyway.
     }
     if shared.connect_timeouts.timed_out(peer, Instant::now()) {
