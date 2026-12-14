@@ -30,6 +30,14 @@ pub fn state_dir(bs: &Babysit) -> PathBuf {
     bs.root().join("tailnet")
 }
 
+/// Create (or verify) the private key state directory, together with the
+/// state root when this is the first babysit use on the host.
+fn prepare_state_dir(bs: &Babysit) -> Result<PathBuf> {
+    let dir = state_dir(bs);
+    crate::control::ensure_private_dir(&dir).context("preparing the tailnet key directory")?;
+    Ok(dir)
+}
+
 fn identity(node: &NodeInfo) -> Identity {
     Identity {
         user: node.user,
@@ -100,8 +108,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
 
     raise_open_file_limit();
     reap_inherited_children();
-    let dir = state_dir(bs);
-    crate::control::ensure_private_dir(&dir)?;
+    let dir = prepare_state_dir(bs)?;
     let key_file = dir.join("keys.json");
     let key_state = tailscale::config::load_key_file(&key_file, Default::default())
         .await
@@ -1108,6 +1115,25 @@ fn raise_open_file_limit() {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn state_dir_is_prepared_on_a_fresh_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("babysit-serve-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bs = Babysit::new(base.join(".babysit"));
+        let dir = prepare_state_dir(&bs).unwrap();
+        assert_eq!(dir, bs.root().join("tailnet"));
+        for private in [bs.root(), dir.as_path()] {
+            assert_eq!(
+                std::fs::metadata(private).unwrap().permissions().mode() & 0o077,
+                0,
+                "{} is private",
+                private.display()
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     fn node(name: &str, user: i64, tagged: bool) -> (String, Identity) {
         (name.to_string(), Identity { user, tagged })
