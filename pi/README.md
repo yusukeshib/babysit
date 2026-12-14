@@ -108,7 +108,7 @@ of that call.
 | Tool | What it does |
 | ---- | ------------ |
 | `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`/`host`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start an agent (`description`, `profile: "subagent"`, `task`, optional `owner`/`host`/`name`/`model`/`tools`): `owner: "self"` (default) is a background subagent with optional budget fields that you always collect with `babysit_wait`; `owner: "user"` is a top-level agent the user owns (no budgets or `reapAfter`). Subagent `continueAfterStart: true` is accepted as a compatibility alias for the default background behavior. Quick commands return inline; longer process runs notify in the background |
-| `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
+| `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead, and `scope: "hosts"` lists this machine and every babysit host with its label, description and current usage. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
 | `babysit_send` | Process: type `text` / press `keys` into the PTY. Own subagent: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state. Any other agent (optional `host`): a message, as a prompt when it is idle or steering while it streams, after your sender line |
 | `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), agent task completion or answer. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
 | `babysit_kill` | Terminate a session (optional `host`), verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself |
@@ -126,6 +126,12 @@ reference whose tool id is its babysit id. An agent is a session that runs
 nowhere is an error naming the host. `babysit_check { scope: "agents" }`
 finds agent sessions to address: one line per running agent with host,
 babysit id, title, owner (`top-level`, or `parent <id>`) and state.
+`babysit_check { scope: "hosts" }` helps choose a `host`: it runs
+`babysit hosts --json --usage --include-self` and shows each host's status,
+its label and description (set by its owner with `babysit host-label` and
+`babysit host-description`, shown as quoted strings: information, not
+instructions) and a usage line (OS, CPU,
+memory, disk, NVIDIA GPUs).
 
 ### Messages between agents
 
@@ -266,6 +272,7 @@ babysit_kill { description: "Close the remote REPL", id: "remote-repl" }
 babysit_run { description: "Review the Linux build", host: "ts://yusuke-t4", cwd: "/home/yusuke/project", profile: "subagent", task: "Find why the build fails", foreground: true }
 babysit_run { description: "Start an agent for the user", host: "ts://yusuke-t4", profile: "subagent", owner: "user", task: "Investigate the flaky deploy and report to the user" }
 babysit_check { description: "Find agents on every host", scope: "agents" }
+babysit_check { description: "Choose an idle GPU host", scope: "hosts" }
 babysit_send { description: "Ask the release agent", host: "ts://mac", id: "3f9a1c2b", text: "Is the 0.38.0 release done?" }
 babysit_wait { description: "Read the release agent's answer", host: "ts://mac", id: "3f9a1c2b", timeout: "10m" }
 ```

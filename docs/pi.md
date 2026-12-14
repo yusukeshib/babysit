@@ -29,7 +29,9 @@ this pi (`owner: "self"`, the default) or as a top-level agent for the user
 (`owner: "user"`), on any tailnet host. `babysit_check`, `babysit_send`,
 `babysit_wait` and `babysit_kill` address any session on any host by `host`
 and babysit id (another pi's agents included), and
-`babysit_check { scope: "agents" }` lists the agent sessions on every host.
+`babysit_check { scope: "agents" }` lists the agent sessions on every host;
+`babysit_check { scope: "hosts" }` lists the hosts with their labels,
+descriptions and usage, to choose where to run.
 Messages to an agent that is not this pi's own subagent start with a sender
 line naming the sending agent. Commands may never start an interactive (TUI)
 pi. A pi that does not run under babysit has no `BABYSIT_SESSION_ID`, so its

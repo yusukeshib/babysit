@@ -25,20 +25,38 @@ pub struct RemoteInfo {
     /// a babysit older than 0.40.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The host's description (`babysit host-description`); absent without
+    /// one, and from a babysit older than 0.41.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl RemoteInfo {
+    /// This host's info, as `__remote-info` reports it.
+    pub fn local(bs: &Babysit) -> Self {
+        use crate::host::{Field, read};
+        Self {
+            protocol: REMOTE_PROTOCOL,
+            version: env!("CARGO_PKG_VERSION").into(),
+            label: read(bs, Field::Label),
+            description: read(bs, Field::Description),
+        }
+    }
 }
 
 pub fn print_info() -> Result<()> {
-    let label = Babysit::from_home()
-        .ok()
-        .and_then(|bs| crate::host_label::read(&bs));
-    println!(
-        "{}",
-        serde_json::to_string(&RemoteInfo {
+    // Without a home there is no label or description, but the check still
+    // answers.
+    let info = match Babysit::from_home() {
+        Ok(bs) => RemoteInfo::local(&bs),
+        Err(_) => RemoteInfo {
             protocol: REMOTE_PROTOCOL,
             version: env!("CARGO_PKG_VERSION").into(),
-            label,
-        })?
-    );
+            label: None,
+            description: None,
+        },
+    };
+    println!("{}", serde_json::to_string(&info)?);
     Ok(())
 }
 
@@ -96,6 +114,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         // Read only their arguments and the session state; `send` and `key`
         // take their input from arguments, not stdin.
         C::RemoteInfo
+        | C::HostInfo
         | C::List { .. }
         | C::Status { .. }
         | C::Log { .. }
@@ -113,6 +132,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         | C::Unflag { .. }
         | C::Title { .. }
         | C::HostLabel { .. }
+        | C::HostDescription { .. }
         | C::Detach { .. }
         | C::Prune { .. }
         | C::Upgrade => Closed,
@@ -1345,6 +1365,9 @@ mod tests {
             ),
             (&["run", "-d", "--", "cat"], Closed),
             (&["__remote-info"], Closed),
+            (&["__host-info"], Closed),
+            (&["host-label", "Work Mac"], Closed),
+            (&["host-description", "GPU box"], Closed),
             (&["list", "--json"], Closed),
             (&["ls"], Closed),
             (&["list", "--watch"], Closed),

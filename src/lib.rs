@@ -18,7 +18,7 @@ pub mod cli;
 pub mod control;
 mod events;
 pub mod exe;
-pub mod host_label;
+pub mod host;
 mod logfile;
 pub mod pane;
 pub mod paths;

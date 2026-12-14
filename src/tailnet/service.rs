@@ -333,6 +333,13 @@ pub async fn status(bs: &Babysit) -> Result<()> {
     } else {
         println!("service:   not installed");
     }
+    use crate::host::{Field, read};
+    if let Some(label) = read(bs, Field::Label) {
+        println!("label:     {label}");
+    }
+    if let Some(description) = read(bs, Field::Description) {
+        println!("desc:      {description}");
+    }
     match super::serve::status(bs).await {
         Ok(status) => super::serve::print_status(&status),
         Err(error) => println!("serve:     not running ({error})"),

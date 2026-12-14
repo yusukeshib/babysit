@@ -10,6 +10,7 @@ pub mod frame;
 mod health;
 pub mod serve;
 pub mod service;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 
