@@ -85,9 +85,12 @@ const unbounded = await call('wait', { id: 'server', timeout: 'none' });
 assert(!unbounded.thrown, text(unbounded));
 const waits = read().calls.filter((c) => c.args[0] === 'wait');
 assert.equal(waits.at(-1).args[waits.at(-1).args.indexOf('--timeout') + 1], '0', 'babysit wait without a limit');
-// A bare zero is a zero duration, like "0s": one check without waiting.
-const zero = await call('wait', { id: 'server', timeout: '0' });
+// "0s" checks once without waiting. A bare "0" means no limit to
+// babysit_run, so babysit_wait rejects it rather than reading it the other way.
+const zero = await call('wait', { id: 'server', timeout: '0s' });
 assert.equal(zero.details.timedOut, true, text(zero));
+const bare = await call('wait', { id: 'server', timeout: '0' });
+assert(bare.isError && /Invalid timeout "0".*"0s".*"none"/.test(text(bare)), text(bare));
 const invalid = await call('wait', { id: 'server', timeout: 'soon' });
 assert(invalid.isError && /Invalid timeout "soon".*"none"/.test(text(invalid)), text(invalid));
 const latest = await call('wait', { id: 'server', latest: true });

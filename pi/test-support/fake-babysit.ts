@@ -31,6 +31,10 @@ import { spawnSync } from "node:child_process";
  *   start).
  * - `waitExit[babysitId]`: exit code a `wait` records before returning.
  * - `logDelayMs`: delay before every `log` answer.
+ * - `followOpen: true`: `log --follow` stays open after writing the log, like
+ *   babysit's follower of a running session, until it is terminated; each
+ *   SIGTERM it gets counts in `followStops`.
+ * - `disposition`: `data.disposition` of `prompt` and `steer` responses.
  * - `splitLogAt`: plain `log` output is written in two chunks split at this byte.
  * - `expect`: `{ code, stderr }` result of `expect` (default exit 124), after
  *   `expectDelayMs`. A match with `--json` prints `{matched, offset}`, where
@@ -202,6 +206,11 @@ if (command === 'log') {
 		console.log(JSON.stringify({ text: out, offset: end, done: session.state !== 'running', ...(timestamps ? { timestamps } : {}) }));
 		process.exit(0);
 	}
+	if (before.includes('--follow') && read().followOpen) {
+		process.on('SIGTERM', () => { update((s) => { s.followStops = (s.followStops ?? 0) + 1; }); process.exit(0); });
+		process.stdout.write(bytes.subarray(since));
+		await new Promise(() => {});
+	}
 	if (before.includes('--follow')) { process.stdout.write(bytes.subarray(since), () => process.exit(0)); await new Promise(() => {}); }
 	const split = read().splitLogAt;
 	if (split === undefined) { process.stdout.write(bytes); process.exit(0); }
@@ -236,7 +245,7 @@ if (command === 'send' || command === 'key') {
 	const offset = update((s) => {
 		const current = s.logs?.[id] ?? '';
 		if (rpc && typeof rpc.type === 'string') {
-			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}), ...(rpc.type === 'get_session_stats' && s.sessionStats ? { data: s.sessionStats } : {}) };
+			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}), ...(rpc.type === 'get_session_stats' && s.sessionStats ? { data: s.sessionStats } : {}), ...((rpc.type === 'prompt' || rpc.type === 'steer') && s.disposition ? { data: { disposition: s.disposition } } : {}) };
 			(s.logs ??= {})[id] = current + JSON.stringify(response) + '\\n' + (s.rpcTrailer ?? '');
 		}
 		return Buffer.byteLength(current);

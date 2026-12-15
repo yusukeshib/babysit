@@ -82,9 +82,11 @@ export function reapGraceMs(value: string | undefined): number | null {
 /**
  * Upper bound for the cleanup an agent runs before it exits on its own (idle
  * reap, budget): the quit cleanup terminates the processes it started without
- * a timeout. The exit happens after this bound even if the cleanup hangs.
+ * a timeout. The exit happens after this bound even if the cleanup hangs. It
+ * leaves room for a registry sync that times out (10s) plus a kill
+ * confirmation (4s), so one slow host does not use it up.
  */
-export const BEFORE_EXIT_BOUND_MS = 10_000;
+export const BEFORE_EXIT_BOUND_MS = 20_000;
 
 /** Cleanup run before an agent exits on its own; bounded by BEFORE_EXIT_BOUND_MS. */
 export type BeforeExit = () => Promise<void>;
@@ -94,6 +96,20 @@ export type BeforeExit = () => Promise<void>;
  * Self-exits use `process.exit`, which emits no `session_shutdown`, so they
  * run the quit cleanup through this instead.
  */
+export const EXITING_REFUSAL = "This agent is stopping itself and takes no new work.";
+
+/**
+ * Once `exiting()` is true, refuse new work: a prompt or steering message is
+ * handled without a run (its sender sees the `handled` disposition), and a
+ * tool call is blocked, so nothing is started that the exit would drop or
+ * orphan. A run that already started before the exit began keeps going until
+ * the exit.
+ */
+export function refuseWorkWhileExiting(pi: Pick<ExtensionAPI, "on">, exiting: () => boolean): void {
+	pi.on("input", () => (exiting() ? { action: "handled" as const } : undefined));
+	pi.on("tool_call", () => (exiting() ? { block: true, reason: EXITING_REFUSAL } : undefined));
+}
+
 export async function exitAfterCleanup(
 	code: number,
 	beforeExit: BeforeExit | undefined,
@@ -264,6 +280,11 @@ export default function installSelfReaper(pi: Pick<ExtensionAPI, "on">, deps: Se
 		const messages = (event as { messages?: ParkedMessage[] }).messages;
 		lastEndWasParked = isParked(messages);
 	});
+
+	// Once the exit has begun (its cleanup may take seconds), a new message
+	// would be accepted and then dropped. A prompt whose input handling passed
+	// just before the timer fired can still start a run; the exit ends it.
+	refuseWorkWhileExiting(pi, () => exiting);
 
 	// agent_end can precede automatic retries, compaction retries, and queued
 	// continuations. Start the grace timer only once Pi is truly settled. An

@@ -37,7 +37,7 @@
  * agent idles parked on a process, it is appended for the run that resumes.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type BeforeExit, exitAfterCleanup, fmtDuration, isParked, parseDurationMs } from "./self-reap";
+import { type BeforeExit, exitAfterCleanup, fmtDuration, isParked, parseDurationMs, refuseWorkWhileExiting } from "./self-reap";
 
 export interface SubagentBudget {
 	maxCost?: number;
@@ -395,6 +395,10 @@ export function installSelfLimits(
 	pi.on("agent_end", (event) => {
 		lastEndWasParked = isParked((event as { messages?: Parameters<typeof isParked>[0] }).messages);
 	});
+
+	// The over-budget run keeps going until the exit, after its cleanup: it
+	// must start no process the cleanup has already missed, and take no task.
+	refuseWorkWhileExiting(pi, () => exiting);
 
 	pi.on("agent_settled", (event, ctx) => {
 		remember(ctx);

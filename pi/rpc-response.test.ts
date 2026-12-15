@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { expectMatchOffset, parseRpcResponseBytes, STARTUP_PROBE_PATTERN } from "./index.ts";
+import {
+	expectMatchOffset,
+	parseEvents,
+	parseRpcResponseBytes,
+	STARTUP_PROBE_PATTERN,
+	STARTUP_RETRY_PROBE_PATTERN,
+	startupVerdict,
+} from "./index.ts";
 import { runFakeScenario } from "./test-support/fake-babysit.ts";
 
 const ev = (event: unknown) => `${JSON.stringify(event)}\n`;
@@ -33,6 +40,44 @@ test("the startup probe ends at the first model call, not at the user's own mess
 	for (const type of ["error", "extension_error", "agent_settled"]) expect(probe.test(user + ev({ type }))).toBe(true);
 	// Only a complete line.
 	expect(probe.test(JSON.stringify({ type: "agent_settled" }))).toBe(false);
+});
+
+// pi-ai's failed request: stopReason error with an all-zero usage.
+const zeroUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+const failedCall = (errorMessage: string) =>
+	ev({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage, usage: zeroUsage } });
+const answer = (text: string) =>
+	ev({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop", usage: { input: 1, output: 2, totalTokens: 3 } } });
+
+test("a failed model call is no model response, and a retried one is not the outcome", () => {
+	const failed = parseEvents(failedCall("HTTP 401"));
+	expect(failed.modelCalls).toBe(0);
+	expect(failed.errorMsg).toBe("HTTP 401");
+	const retried = parseEvents(
+		failedCall("529 overloaded") + ev({ type: "agent_end", messages: [], willRetry: true }) + ev({ type: "auto_retry_start", attempt: 1 }) + answer("fine"),
+	);
+	expect(retried.modelCalls).toBe(1);
+	expect(retried.tokens).toBe(3);
+	expect(retried.errorMsg).toBeUndefined();
+	// A retry that fails too reports its own error.
+	expect(parseEvents(failedCall("529") + ev({ type: "auto_retry_start", attempt: 1 }) + failedCall("529 again")).errorMsg).toBe("529 again");
+	// Other errors are kept across a retry.
+	expect(parseEvents(ev({ type: "extension_error", error: "boom" }) + ev({ type: "auto_retry_start", attempt: 1 })).errorMsg).toBe("boom");
+});
+
+test("the startup verdict fails only a first call that failed and is not retried", () => {
+	const user = ev({ type: "message_end", message: { role: "user", content: "go" } });
+	expect(startupVerdict(user + answer("hi"))).toEqual({ verdict: "ok" });
+	expect(startupVerdict(user + failedCall("HTTP 401"))).toEqual({ verdict: "pending" });
+	expect(startupVerdict(user + failedCall("HTTP 401") + ev({ type: "agent_end", messages: [] }) + ev({ type: "agent_settled" }))).toEqual({
+		verdict: "failed",
+		error: "HTTP 401",
+	});
+	expect(startupVerdict(user + failedCall("529") + ev({ type: "agent_end", messages: [] }) + ev({ type: "auto_retry_start", attempt: 1 }))).toEqual({ verdict: "ok" });
+	expect(startupVerdict(user + ev({ type: "error", message: "bad" }))).toEqual({ verdict: "failed", error: "bad" });
+	const retryProbe = new RegExp(STARTUP_RETRY_PROBE_PATTERN.slice("(?m)".length), "m");
+	expect(retryProbe.test(ev({ type: "agent_end", messages: [] }))).toBe(false);
+	for (const type of ["auto_retry_start", "agent_settled", "error", "extension_error"]) expect(retryProbe.test(ev({ type }))).toBe(true);
 });
 
 test("responses followed by more than 1 MB of streaming output are found (launch and steering)", () => {
@@ -86,11 +131,32 @@ rl.on('line', (line) => {
   emit({ id: command.id, type: 'response', command: 'prompt', success: true });
   emit({ type: 'agent_start' });
   emit({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: command.message }] } });
+  // pi-ai's failed request: an assistant message with stopReason error and
+  // an all-zero usage, followed by pi's agent_end (and auto_retry_start when
+  // it retries).
+  const failure = (errorMessage) => ({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } });
   if (command.message.includes('AUTH-FAIL')) {
     setTimeout(() => {
-      emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'HTTP 401: invalid x-api-key' } });
-      emit({ type: 'agent_end', messages: [] });
+      emit(failure('HTTP 401: invalid x-api-key'));
+      emit({ type: 'turn_end' });
+      emit({ type: 'agent_end', messages: [], willRetry: false });
       emit({ type: 'agent_settled' });
+    }, 200);
+    return;
+  }
+  if (command.message.includes('OVERLOADED')) {
+    setTimeout(() => {
+      emit(failure('529 overloaded_error'));
+      emit({ type: 'turn_end' });
+      emit({ type: 'agent_end', messages: [], willRetry: true });
+      emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 300, errorMessage: '529 overloaded_error' });
+      setTimeout(() => {
+        emit({ type: 'agent_start' });
+        emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'retried fine' }], stopReason: 'stop', usage: { input: 1, output: 2, totalTokens: 3, cost: { total: 0.001 } } } });
+        emit({ type: 'auto_retry_end', success: true, attempt: 1 });
+        emit({ type: 'agent_end', messages: [] });
+        emit({ type: 'agent_settled' });
+      }, 300);
     }, 200);
     return;
   }
@@ -129,9 +195,17 @@ try {
 	const failed = await call('babysit_run', { profile: 'subagent', name: 'auth', task: 'AUTH-FAIL', timeout: '60s', reapAfter: 'none' });
 	assert(failed.isError, text(failed));
 	assert.match(text(failed), /failed before its first model response: HTTP 401: invalid x-api-key/);
+
+	// A retryable error that pi retries does not fail the launch.
+	const retried = await call('babysit_run', { profile: 'subagent', name: 'retry', task: 'OVERLOADED', timeout: '60s', reapAfter: 'none' });
+	assert(!retried.isError, text(retried));
+	const retriedAnswer = await call('babysit_wait', { id: 'retry', timeout: '30s' });
+	assert.match(text(retriedAnswer), /retried fine/);
+	assert.doesNotMatch(text(retriedAnswer), /Extension error|overloaded/);
 } finally {
 	await call('babysit_kill', { id: 'flood' }).catch(() => {});
 	await call('babysit_kill', { id: 'auth' }).catch(() => {});
+	await call('babysit_kill', { id: 'retry' }).catch(() => {});
 	await hooks.get('session_shutdown')?.({ reason: 'quit' });
 }
 console.log('ok');

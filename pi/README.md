@@ -314,9 +314,9 @@ Agents use the same registries and commands, so `host` works for them too:
 - **Progress** comes from Pi's RPC event stream, read with
   `babysit log --raw --since N --json` once and then streamed by one resident
   `babysit log --raw --follow --since N` per running agent started here or
-  owing this pi an answer; any other agent (a reference that is only
-  inspected) is read incrementally when a tool call asks, with no resident
-  stream. Results show `babysit [--host …] log -s … --raw` as the log locator.
+  owing this pi an answer, and for the length of a `babysit_wait` on any other
+  agent; otherwise (a reference that is only inspected) an agent is read
+  incrementally when a tool call asks, with no resident stream. Results show `babysit [--host …] log -s … --raw` as the log locator.
 - **Responses** to the RPC commands pi-babysit sends (`get_state`, `prompt`,
   `steer`) are awaited with `babysit expect --json` and read from the front of
   the range, up to the offset `expect` reports, with streaming updates
@@ -409,10 +409,12 @@ terminal states without contacting hosts that have nothing else running.
 
 A status that cannot be read (the registry is unreachable, or its `babysit
 events` stream ended, as it does after `babysit upgrade`) is unknown, never
-"exited" or "missing". `babysit_wait` keeps retrying it about once a second
-until its `timeout`, then reports a timeout that names the transport error
-(an interrupted wait names it too), and does not collect the agent's answer,
-which is still delivered once it is read. `babysit_send` sends nothing and
+"exited" or "missing". A `babysit_wait` on an agent keeps retrying it about
+once a second until its `timeout`, then reports a timeout that names the
+transport error (an interrupted wait names it too), and does not collect the
+agent's answer, which is still delivered once it is read. A `babysit_wait` on
+a process retries a few times and then returns as interrupted, naming the
+error. `babysit_send` sends nothing and
 `babysit_kill` reports the kill as unverified, naming the error.
 
 ## Session widget
@@ -691,7 +693,11 @@ grace window using the same parked-turn rule, so an agent waiting on a long
 build is never false-killed. Before this exit, and before the budget exit
 below, the agent runs the same cleanup as a pi quit (it terminates the
 processes it started with `timeout: "none"` and the work their commands
-started), for at most 10s; then it exits regardless. Callers can set `reapAfter: "5m"` on
+started), for at most 20s; then it exits regardless. The tracked processes are
+killed first, without waiting for a registry read. From the start of the exit,
+the agent takes no new work: a prompt or steering message is handled without
+a run (`babysit_send` reports that no answer will come) and tool calls are
+blocked. Callers can set `reapAfter: "5m"` on
 `babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`; the
 default is 120s for every agent. The starter hands the value to the agent as
 `PI_BABYSIT_REAP_AFTER`.
@@ -745,9 +751,9 @@ plan its work instead of being cut off without notice. When 80% of the timeout
 has elapsed (measured from the worker's start on its own host), the worker
 steers its running task once to finish or return its best result. A follow-up
 task that starts inside that window is told the remaining time at its start
-instead: by the time note in its prompt when the pi that launched the agent
-sent it, else (a message from another pi or a human) by the same warning,
-added to the task's first turn. `timeout: "none"` adds neither.
+instead: by the time note in its prompt when its prompt carries one (the
+launcher's `mode: "task"` messages do), else by the same warning, added to
+the task's first turn. `timeout: "none"` adds neither.
 
 ## Environment overrides
 

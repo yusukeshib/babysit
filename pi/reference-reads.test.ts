@@ -30,6 +30,34 @@ assert(reads.length >= 1, JSON.stringify(read().calls));
 	expect(result.stdout).toContain("scenario passed");
 });
 
+test("a wait on a busy reference that owes nothing keeps one follower for the wait, and stops it after", () => {
+	// The reference works on someone else's task; nothing settles while this
+	// pi waits. Polling with a one-shot `babysit log` per 100 ms wait step made
+	// about 10 CLI spawns a second (a tailnet round trip each on a remote host).
+	const busy = task.slice(0, task.indexOf('{"type":"message_end","message":{"role":"assistant"'));
+	const result = runFakeScenario(`
+await startSession();
+const checked = await call('check', { id: 'peer', host: 'local' });
+assert(!checked.isError, text(checked));
+const logCalls = () => read().calls.filter((c) => c.args[0] === 'log' && !c.args.includes('--timestamps'));
+const before = logCalls().length;
+const waited = await call('wait', { id: 'peer', timeout: '2s' });
+assert.match(text(waited), /timed out/, text(waited));
+const during = logCalls().slice(before);
+const follows = during.filter((c) => c.args.includes('--follow'));
+assert.equal(follows.length, 1, JSON.stringify(during.map((c) => c.args.join(' '))));
+assert(during.length <= 3, 'one-shot reads during the wait: ' + JSON.stringify(during.map((c) => c.args.join(' '))));
+// The follower ends with the wait.
+for (const end = Date.now() + 3_000; (read().followStops ?? 0) === 0 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+assert.equal(read().followStops, 1, 'the follower outlived the wait');
+// A check afterwards reads one-shot again.
+await call('check', { id: 'peer' });
+assert.equal(logCalls().filter((c) => c.args.includes('--follow')).length, 1);
+`, { sessions: { local: { peer } }, logs: { peer: busy }, followOpen: true, streaming: true });
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+});
+
 for (const oldTimestamps of [false, true]) {
 	test(`a settle time is read for its line only${oldTimestamps ? ", or as before from a babysit that rejects that" : ""}`, () => {
 		const result = runFakeScenario(`

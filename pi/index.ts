@@ -159,7 +159,7 @@ export function agentGuidance(babysitRunAvailable = true): string {
 const POLL_MS = 2500;
 /** Background poller tick; it reads registry snapshots pushed by `babysit events`. */
 const POLL_TICK_MS = 250;
-const KILL_CONFIRM_TIMEOUT_MS = 4_000;
+export const KILL_CONFIRM_TIMEOUT_MS = 4_000;
 
 interface BsSession {
 	id: string;
@@ -1188,14 +1188,62 @@ export function sessionsStartedByOwnProcesses(
 	return found;
 }
 
+/**
+ * Quit cleanup: terminate the processes this pi started without a timeout,
+ * and the untracked work their commands started. The tracked processes are
+ * killed at once from their metadata, with no registry read first, so a host
+ * whose registry is slow or unreachable cannot keep them alive (a self-exit
+ * bounds this cleanup); the parent-chain search runs alongside.
+ */
 async function terminateSessionsOnQuit(): Promise<void> {
-	let listed: Awaited<ReturnType<typeof listSessions>>;
+	const entries = trackedMetadata();
+	await Promise.allSettled([terminateOwnProcessesOnQuit(entries), terminateOwnProcessWorkOnQuit(entries)]);
+}
+
+/** Kill each tracked process that terminatedOnQuit selects and that is not known to have ended. */
+async function terminateOwnProcessesOnQuit(entries: Array<{ id: string; meta: Meta }>): Promise<void> {
+	// A pi session may track many independent commands. Terminate them
+	// concurrently so quitting Pi does not wait for serial kill timeouts;
+	// allSettled ensures one unreachable worker cannot skip cleanup for others.
+	await Promise.allSettled(
+		entries
+			.filter(({ meta }) => terminatedOnQuit(meta) && !isResolvedState(meta.remoteTerminalState))
+			.map(async ({ id, meta }) => {
+				const where = hostLabel(meta.host ?? LOCAL_HOST);
+				const result = await bs(["kill", "-s", id, "--json"]);
+				const confirmed = result.code === 0 && validateKillResponse(result.stdout) === null;
+				if (!confirmed) {
+					// Not confirmed: it may have ended on its own (babysit refuses to
+					// kill a finished session), or the kill may still be in progress.
+					const lookup = result.code === 0 ? await awaitConfirmedTermination(id) : await lookupStatus(id);
+					const state = lookup.session?.state;
+					if (lookup.error !== undefined) {
+						console.error(`Babysit shutdown cleanup unknown for ${id} on ${where}: ${lookup.error}`);
+						return;
+					}
+					// Ended before the kill: its completion stays deliverable.
+					if (result.code !== 0 && (state === undefined || isConfirmedTerminalState(state))) return;
+					// `dead` has no live worker left, as for babysit_kill.
+					if (!state || !(isConfirmedTerminalState(state) || state === "dead")) {
+						console.error(`Cleanup unverified for ${id} on ${where}: ${result.stderr.trim() || state || "terminal state unavailable"}`);
+						return;
+					}
+				}
+				// A later resume of this Pi session must not turn intentional shutdown
+				// cleanup into a process-completion notification.
+				suppressNotify(id, "kill");
+			}),
+	);
+}
+
+/**
+ * Kill the untracked work that this pi's own processes started. Commands
+ * launched here may start work with `babysit run -d`. babysit records the
+ * command's session as its parent, so that work is found by its parent chain,
+ * on this machine and every host with tracked sessions.
+ */
+async function terminateOwnProcessWorkOnQuit(entries: Array<{ id: string; meta: Meta }>): Promise<void> {
 	try {
-		listed = await listSessions();
-		// Commands launched here may start work with `babysit run -d`. babysit
-		// records the command's session as its parent, so that work is found by
-		// its parent chain, on this machine and every host with tracked sessions.
-		const entries = trackedMetadata();
 		const trackedIds = new Set(entries.map(({ id, meta }) => babysitIdOf(id, meta)));
 		const ownProcesses = new Set(
 			entries.filter(({ meta }) => meta.kind === "process" && startedHere(meta)).map(({ id, meta }) => babysitIdOf(id, meta)),
@@ -1214,8 +1262,8 @@ async function terminateSessionsOnQuit(): Promise<void> {
 				if (registry.error) console.error(`Babysit shutdown cleanup unknown on ${hostLabel(host)}: ${registry.error}`);
 				else registries.set(host, registry.sessions);
 			}));
-			// Concurrently, like the tracked sessions below, so quitting does not
-			// wait for one kill after another.
+			// Concurrently, like the tracked processes, so quitting does not wait
+			// for one kill after another.
 			await Promise.allSettled(
 				sessionsStartedByOwnProcesses(registries, ownProcesses, trackedIds).map(async ({ host, id }) => {
 					const result = await bs(["kill", "-s", id, "--json"], { host, rawId: true });
@@ -1225,38 +1273,7 @@ async function terminateSessionsOnQuit(): Promise<void> {
 		}
 	} catch (error) {
 		console.error(`Babysit shutdown cleanup unknown: ${error instanceof Error ? error.message : String(error)}`);
-		return;
 	}
-
-	// A pi session may track many independent commands and agents. Terminate
-	// them concurrently so quitting Pi does not wait for serial kill timeouts.
-	// allSettled ensures one unreachable worker cannot skip cleanup for others.
-	const metadata = new Map(trackedMetadata().map(({ id, meta }) => [id, meta]));
-	await Promise.allSettled(
-		listed.sessions
-			.filter((session) => {
-				const meta = metadata.get(session.id);
-				return session.state === "running" && meta !== undefined && terminatedOnQuit(meta);
-			})
-			.map(async (session) => {
-				if (session.transportError) {
-					console.error(`Babysit shutdown cleanup unknown for ${session.id}: ${session.transportError}`);
-					return;
-				}
-				const result = await bs(["kill", "-s", session.id, "--json"]);
-				const lookup = await awaitConfirmedTermination(session.id);
-				const terminal = lookup.session;
-				// `dead` has no live worker left, as for babysit_kill.
-				if (!terminal || !(isConfirmedTerminalState(terminal.state) || terminal.state === "dead")) {
-					const why = lookup.error !== undefined ? `status unknown: ${lookup.error}` : result.stderr || "terminal state unavailable";
-					console.error(`Cleanup unverified for ${session.id} on ${hostLabel(session.host ?? LOCAL_HOST)}: ${why}`);
-					return;
-				}
-				// A later resume of this Pi session must not turn intentional shutdown
-				// cleanup into a process-completion notification.
-				suppressNotify(session.id, "kill");
-			}),
-	);
 }
 
 // ---------------------------------------------------------------------------
@@ -1763,8 +1780,7 @@ export function parseRpcResponseBytes(
 		const newline = bytes.indexOf(0x0a, start);
 		const end = newline < 0 ? bytes.length : newline + 1;
 		const raw = bytes.subarray(start, newline < 0 ? end : newline).toString("utf8");
-		const marker = newline < 0 ? null : SKIP_MARKER.exec(raw);
-		offset += marker ? Number(marker[1]) : end - start;
+		offset += newline < 0 ? end - start : loggedLineBytes(raw, end - start);
 		const line = raw.replace(/\r$/, "").trim();
 		if (line.startsWith("{")) {
 			try {
@@ -1939,15 +1955,17 @@ export function parseDurMs(s?: string): number | null {
 
 /**
  * babysit_wait's `timeout` in ms: null (wait indefinitely) when omitted or
- * "none"; 0 for a zero duration (check once without waiting). Throws for
- * anything else that is not a duration.
+ * "none"; 0 for a zero duration with a unit such as "0s" (check once without
+ * waiting). Throws for anything else that is not a duration, and for a bare
+ * "0", which means no limit to babysit_run (parseDurMs).
  */
 export function parseWaitTimeout(timeout: string | undefined): number | null {
-	if (timeout === undefined || timeout.trim().toLowerCase() === "none") return null;
-	const ms = parseDurationMs(timeout);
+	const value = timeout?.trim().toLowerCase();
+	if (value === undefined || value === "none") return null;
+	const ms = value === "0" ? null : parseDurationMs(value);
 	if (ms === null) {
 		throw new Error(
-			`Invalid timeout ${JSON.stringify(timeout)}; use an integer with ms, s, m, h, or d (for example "90s" or "5m"), or "none" to wait indefinitely.`,
+			`Invalid timeout ${JSON.stringify(timeout)}; use an integer with ms, s, m, h, or d (for example "90s" or "5m"; "0s" checks once without waiting), or "none" to wait indefinitely.`,
 		);
 	}
 	return ms;
@@ -2388,6 +2406,8 @@ export interface Progress {
 	cacheReadCost: number;
 	cacheWriteCost: number;
 	errorMsg?: string;
+	/** The error of the last failed model call, while it is `errorMsg`. */
+	modelErrorMsg?: string;
 	// RPC lifecycle bookkeeping (computed over the analyzed log slice):
 	agentStarts: number;
 	agentEnds: number;
@@ -2699,13 +2719,20 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 				}
 				if (message.stopReason === "error") {
 					progress.errorMsg = message.errorMessage || "subagent model request failed";
+					progress.modelErrorMsg = progress.errorMsg;
 				}
 				progress.streamingText = "";
 				if (message.usage) {
 					const finite = (value: number | undefined) =>
 						typeof value === "number" && Number.isFinite(value) ? value : 0;
-					progress.modelCalls++;
-					progress.tokens = message.usage.totalTokens;
+					// pi-ai gives every assistant message a usage, a failed request
+					// too (all zeros): only a message without an error is a model
+					// response, and only its total is the context size. Whatever a
+					// failed request used still counts toward the sums.
+					if (message.stopReason !== "error") {
+						progress.modelCalls++;
+						progress.tokens = message.usage.totalTokens;
+					}
 					progress.usageTokens += finite(message.usage.totalTokens);
 					progress.inputTokens += finite(message.usage.input);
 					progress.outputTokens += finite(message.usage.output);
@@ -2754,6 +2781,12 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 		// Responses are not part of the task: pi-babysit reads the answers to its
 		// own commands where it sends them (rpcResponse), and the rest answer
 		// someone else (status requests, another pi, babysit-app).
+		// pi retries a transient model error: it is no longer the outcome (a
+		// retry that fails too ends with its own error message).
+		case "auto_retry_start":
+			if (progress.modelErrorMsg !== undefined && progress.errorMsg === progress.modelErrorMsg) progress.errorMsg = undefined;
+			progress.modelErrorMsg = undefined;
+			break;
 		case "error":
 			progress.errorMsg = String(event.message ?? event.error ?? line);
 			break;
@@ -2908,7 +2941,7 @@ async function syncTaskProgress(sessions: Array<{ id: string; state: string; tra
 	// A reference that owes nothing any more (its answer was collected) keeps
 	// no resident stream.
 	for (const [id, cached] of taskProgressCache) {
-		if (cached.follower && !followsProgress(readMeta(id))) stopProgressFollower(cached);
+		if (cached.follower && !wantsFollower(id)) stopProgressFollower(cached);
 	}
 	await Promise.all(
 		sessions
@@ -2920,11 +2953,39 @@ async function syncTaskProgress(sessions: Array<{ id: string; state: string; tra
 /**
  * Whether an agent's progress is kept current by a resident log follower: one
  * started here (usage roll-up, status requests) or one that owes this pi an
- * answer. Other references (inspected with babysit_check, or waited on with
- * nothing owed) are read one-shot, incrementally, when a tool call asks.
+ * answer. Other references are followed only while a babysit_wait on them
+ * runs (holdProgressFollower), and read one-shot, incrementally, when
+ * babysit_check asks.
  */
 function followsProgress(meta: Meta | null): boolean {
 	return meta?.kind === "subagent" && (startedHere(meta) || shouldDeliverSubagentCompletion(meta));
+}
+
+/** Running waits per agent id; each keeps the agent's follower for its length. */
+const progressFollowHolds = new Map<string, number>();
+
+/** Whether an agent's progress is followed now: always (followsProgress) or for a running wait. */
+function wantsFollower(id: string): boolean {
+	return followsProgress(readMeta(id)) || (progressFollowHolds.get(id) ?? 0) > 0;
+}
+
+/**
+ * Keep an agent's progress followed while a wait runs, also for a reference
+ * that owes this pi nothing (instead of a one-shot read per poll). The
+ * returned release stops the follower once nothing wants it any more.
+ */
+function holdProgressFollower(id: string): () => void {
+	progressFollowHolds.set(id, (progressFollowHolds.get(id) ?? 0) + 1);
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		const holds = (progressFollowHolds.get(id) ?? 1) - 1;
+		if (holds > 0) progressFollowHolds.set(id, holds);
+		else progressFollowHolds.delete(id);
+		const cached = taskProgressCache.get(id);
+		if (cached?.follower && !wantsFollower(id)) stopProgressFollower(cached);
+	};
 }
 
 function taskProgressEntry(id: string): TaskProgressCache {
@@ -2948,8 +3009,7 @@ async function ensureTaskProgress(id: string, state?: string, atLeast?: number):
 	const cached = taskProgressEntry(id);
 	const finished = state !== undefined && state !== "running";
 	if (cached.complete) return;
-	const follow = followsProgress(readMeta(id));
-	if (cached.follower && !follow) stopProgressFollower(cached);
+	if (cached.follower && !wantsFollower(id)) stopProgressFollower(cached);
 	if (cached.follower) {
 		if (!finished) {
 			// A caller that knows a log offset (an RPC response) waits until the
@@ -2978,7 +3038,9 @@ async function ensureTaskProgress(id: string, state?: string, atLeast?: number):
 					// One request covers everything this catch-up read brought in. Only
 					// agents started here are asked: a reference's starter does that.
 					if (statusDue && startedHere(readMeta(id))) void requestSubagentStatus(id);
-					if (follow) startProgressFollower(id, cached);
+					// Decided after the read: an answer collected meanwhile needs no
+					// follower any more.
+					if (wantsFollower(id)) startProgressFollower(id, cached);
 				}
 			} catch {
 				/* the next observation retries */
@@ -3084,6 +3146,15 @@ export function emptyTaskScan(): TaskScan {
 const SKIP_MARKER = /^\x1b_babysit-skip:(\d+)\x1b\\$/;
 
 /**
+ * Log bytes a complete line read with `--skip-json` stands for: the length a
+ * babysit skip marker names, else `bytes` (the line's own length with its LF).
+ */
+function loggedLineBytes(line: string, bytes: number): number {
+	const marker = SKIP_MARKER.exec(line);
+	return marker ? Number(marker[1]) : bytes;
+}
+
+/**
  * Fold log text read from `scan.offset` with TASK_SCAN_SKIP_JSON into `scan`.
  * Only complete lines count: the next read starts at the first incomplete one.
  */
@@ -3093,12 +3164,8 @@ export function scanTaskBoundaries(scan: TaskScan, text: string): void {
 	for (let newline = text.indexOf("\n"); newline >= 0; newline = text.indexOf("\n", start)) {
 		const line = text.slice(start, newline);
 		start = newline + 1;
-		const marker = SKIP_MARKER.exec(line);
-		if (marker) {
-			offset += Number(marker[1]);
-			continue;
-		}
-		offset += Buffer.byteLength(line) + 1;
+		// A skip marker is no JSON line, so it is passed over below.
+		offset += loggedLineBytes(line, Buffer.byteLength(line) + 1);
 		const trimmed = line.replace(/\r$/, "").trim();
 		if (!trimmed.startsWith("{")) continue;
 		let event: { type?: unknown; command?: unknown; success?: unknown; data?: { disposition?: unknown } | null };
@@ -3645,6 +3712,39 @@ export function agentLaunchArguments(opts: {
 export const STARTUP_PROBE_PATTERN =
 	'(?m)^\\{"type":"(?:message_end"[^\\n]*"role":"assistant"|(?:error|extension_error|agent_settled)")[^\\n]*\\n';
 
+/**
+ * After a failed first model call: the line that tells whether pi retries it
+ * (`auto_retry_start`, which pi writes after the failed call's `agent_end`) or
+ * gives up (`agent_settled`, or an `error`/`extension_error`).
+ */
+export const STARTUP_RETRY_PROBE_PATTERN =
+	'(?m)^\\{"type":"(?:auto_retry_start|agent_settled|error|extension_error)"[^\\n]*\\n';
+
+/**
+ * What the start of an agent's log says about its launch: `ok` once a model
+ * call succeeded, nothing failed, or pi retries the failed call (a transient
+ * 429/529 must not kill a healthy agent); `failed` with the error when the
+ * agent failed before any model response and gave up; `pending` when its
+ * first call failed and pi has not said yet whether it retries.
+ */
+export function startupVerdict(logText: string): { verdict: "ok" | "pending" } | { verdict: "failed"; error: string } {
+	const progress = parseEvents(logText);
+	// parseEvents drops a model error that pi retries (auto_retry_start).
+	if (!progress.errorMsg || progress.modelCalls > 0) return { verdict: "ok" };
+	let decided = false;
+	for (const line of logText.split("\n")) {
+		if (!line.startsWith("{")) continue;
+		let type: unknown;
+		try {
+			type = (JSON.parse(line) as { type?: unknown }).type;
+		} catch {
+			continue;
+		}
+		if (type === "agent_settled" || type === "error" || type === "extension_error") decided = true;
+	}
+	return decided ? { verdict: "failed", error: progress.errorMsg } : { verdict: "pending" };
+}
+
 interface SubagentOpts {
 	description: string;
 	name?: string;
@@ -3814,10 +3914,32 @@ async function spawnSubagent(
 	if (startupProbe.code === 0) {
 		try {
 			const window = await readMatchedRange(id, resp.offset, startupProbe.stdout);
-			const initialProgress = parseEvents(window.bytes.toString("utf8"));
-			if (initialProgress.errorMsg && initialProgress.modelCalls === 0) {
+			let text = window.bytes.toString("utf8");
+			let verdict = startupVerdict(text);
+			if (verdict.verdict === "pending") {
+				// The first call failed: a retryable error is retried, so wait for
+				// pi's decision. No decision in time: keep the agent (its own
+				// events report a later failure).
+				const retryProbe = await bs([
+					"expect",
+					"-s",
+					id,
+					"--since",
+					String(window.end),
+					"--timeout",
+					"2s",
+					"--json",
+					"--",
+					STARTUP_RETRY_PROBE_PATTERN,
+				]);
+				if (retryProbe.code === 0) {
+					text += (await readMatchedRange(id, window.end, retryProbe.stdout)).bytes.toString("utf8");
+					verdict = startupVerdict(text);
+				}
+			}
+			if (verdict.verdict === "failed") {
 				await bs(["kill", "-s", id]);
-				return { error: `subagent ${id} failed before its first model response: ${initialProgress.errorMsg}` };
+				return { error: `subagent ${id} failed before its first model response: ${verdict.error}` };
 			}
 		} catch {
 			/* normal startup continues; the full stream remains available to check/wait */
@@ -4390,6 +4512,19 @@ export function usageChargeDue(
 // process exit; pi will resume itself"). Parse appended bytes incrementally
 // and re-check every SUBAGENT_WAIT_POLL_MS.
 async function waitForTask(
+	id: string,
+	limitMs: number | null,
+	signal?: AbortSignal,
+): Promise<WaitOutcome> {
+	const release = holdProgressFollower(id);
+	try {
+		return await waitForTaskFollowed(id, limitMs, signal);
+	} finally {
+		release();
+	}
+}
+
+async function waitForTaskFollowed(
 	id: string,
 	limitMs: number | null,
 	signal?: AbortSignal,
@@ -5419,7 +5554,9 @@ export default function (pi: ExtensionAPI) {
 	if (process.env[SUBAGENT_ENV] === "1") {
 		// Both exit with process.exit, which emits no session_shutdown: run the
 		// quit cleanup first (bounded), so the processes this agent started
-		// without a timeout do not outlive it.
+		// without a timeout do not outlive it. When the bound expires first, the
+		// process `exit` handler of cliChildren still terminates every CLI
+		// child (log followers included).
 		const beforeExit = async () => {
 			await terminateSessionsOnQuit();
 			terminateCliChildren();
@@ -7061,6 +7198,19 @@ export default function (pi: ExtensionAPI) {
 					content: [{ type: "text", text: `${cmd.type} was not accepted: ${resp.error}` }],
 					isError: true,
 					details: { mode },
+				};
+			}
+			// `handled`: pi consumed the message without a run or a queue entry (an
+			// agent that is stopping itself refuses new work this way, as does an
+			// extension command), so no answer to it will come.
+			if (resp.data?.disposition === "handled") {
+				return {
+					content: [{
+						type: "text",
+						text: `${params.id} handled the message without taking it as ${mode === "steer" ? "steering" : "a task"} (an agent that is stopping itself, after its idle reap or budget, refuses new work); no answer to it will come.`,
+					}],
+					isError: true,
+					details: { mode, disposition: "handled" },
 				};
 			}
 			// A message to a reference opens an answer window whether it arrives as
