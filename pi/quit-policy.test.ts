@@ -5,25 +5,26 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { sessionsStartedByOwnProcesses, terminatedOnQuit } from "./index.ts";
 
-test("only own workers that would never end are terminated on quit", () => {
-	const bounded = { kind: "process" as const, timeoutMs: 60_000 };
-	const unbounded = { kind: "process" as const };
-	const agent = { kind: "subagent" as const, timeoutMs: 900_000, reapAfter: "120s" };
-	const reapingAgent = { kind: "subagent" as const, reapAfter: "120s" };
-	const boundedAgent = { kind: "subagent" as const, timeoutMs: 900_000, reapAfter: "none" };
-	const endlessAgent = { kind: "subagent" as const, reapAfter: "off" };
-	for (const meta of [bounded, agent, reapingAgent, boundedAgent]) {
-		expect(terminatedOnQuit(meta)).toBe(false);
+test("only processes started here without a timeout are terminated on quit; agents never", () => {
+	const self = "pi-self";
+	const here = { parent: self };
+	const unbounded = { kind: "process" as const, ...here };
+	for (const meta of [
+		{ kind: "process" as const, timeoutMs: 60_000, ...here },
+		{ kind: "subagent" as const, timeoutMs: 900_000, reapAfter: "120s", ...here },
+		{ kind: "subagent" as const, reapAfter: "off", ...here },
+		{ kind: "subagent" as const, ...here },
+	]) {
+		expect(terminatedOnQuit(meta, self)).toBe(false);
 	}
-	for (const meta of [unbounded, endlessAgent, { kind: "subagent" as const }, { ...unbounded, owner: "self" as const }]) {
-		expect(terminatedOnQuit(meta)).toBe(true);
+	expect(terminatedOnQuit(unbounded, self)).toBe(true);
+	// References are never terminated, however unbounded: another parent, none,
+	// metadata from before parents were recorded, and every session when this
+	// pi does not run under babysit.
+	for (const parent of ["other-pi", null, undefined]) {
+		expect(terminatedOnQuit({ kind: "process", parent }, self)).toBe(false);
 	}
-	// References are never terminated, however unbounded.
-	for (const owner of ["user", "foreign"] as const) {
-		for (const meta of [unbounded, endlessAgent, { kind: "subagent" as const }]) {
-			expect(terminatedOnQuit({ ...meta, owner })).toBe(false);
-		}
-	}
+	expect(terminatedOnQuit(unbounded, undefined)).toBe(false);
 });
 
 test("untracked sessions are terminated on quit only when their parent chain reaches an own process", () => {
@@ -105,9 +106,10 @@ await run({ name: 'bounded', timeout: '10m' });
 await run({ name: 'unbounded', timeout: 'none' });
 assert.equal(meta('bounded').timeoutMs, 600000);
 assert.equal(meta('unbounded').timeoutMs, undefined);
+assert.equal(meta('unbounded').parent, 'pi-self');
 // Subagents are registered directly: the quit behavior reads only their metadata.
 const state = read();
-for (const [name, extra] of [['agent', { owner: 'self', reapAfter: '120s', timeoutMs: 900000, deadlineAt: Date.now() + 900000 }], ['endless-agent', { reapAfter: 'none', namespace: 'pi/quit' }], ['user-agent', { owner: 'user' }], ['foreign', { owner: 'foreign' }]]) {
+for (const [name, extra] of [['agent', { parent: 'pi-self', reapAfter: '120s', timeoutMs: 900000, deadlineAt: Date.now() + 900000 }], ['endless-agent', { parent: 'pi-self', reapAfter: 'none' }], ['top-level-agent', { parent: null }], ['foreign', { parent: 'other-pi' }], ['old-agent', { owner: 'self' }]]) {
   const babysitId = name + '-000000';
   state.sessions[babysitId] = { id: babysitId, state: 'running', alive: true };
   fs.writeFileSync(metaDir + '/' + name + '.json', JSON.stringify({ kind: 'subagent', babysitId, name, description: 'Agent ' + name, task: 'Work', notified: true, promptOffset: 0, ...extra }));
@@ -131,7 +133,7 @@ const idOf = (name) => fs.existsSync(metaDir + '/' + name + '.json') ? meta(name
 const expected = ${JSON.stringify(expectedKilled)}.map(idOf).sort();
 assert.deepEqual([...new Set(kills())].sort(), expected);
 const running = Object.values(read().sessions).filter((s) => s.state === 'running').map((s) => s.id).sort();
-const all = ['bounded', 'unbounded', 'agent', 'endless-agent', 'user-agent', 'foreign', 'manual', 'child', 'grandchild', 'agent-work'].map(idOf);
+const all = ['bounded', 'unbounded', 'agent', 'endless-agent', 'top-level-agent', 'foreign', 'old-agent', 'manual', 'child', 'grandchild', 'agent-work'].map(idOf);
 assert.deepEqual(running, all.filter((id) => !expected.includes(id)).sort());
 console.log('quit scenario passed');
 process.exit(0);
@@ -145,7 +147,10 @@ process.exit(0);
 			PI_BABYSIT_QUICK_GRACE: "1ms",
 			PI_BABYSIT_RETENTION_DAYS: "0",
 			FAKE_STATE: state,
+			// This pi runs as babysit session pi-self: what it starts records that parent.
+			BABYSIT_SESSION_ID: "pi-self",
 		};
+		for (const name of ["PI_BABYSIT_SUBAGENT", "PI_BABYSIT_REAP_AFTER", "PI_BABYSIT_TIMEOUT", "BABYSIT_NAMESPACE"]) delete env[name];
 		const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env, encoding: "utf8", timeout: 30_000 });
 		expect(result.status, result.stdout + result.stderr).toBe(0);
 		expect(result.stdout).toContain("quit scenario passed");
@@ -154,6 +159,6 @@ process.exit(0);
 	}
 }
 
-test("Pi quit keeps subagents, references and bounded processes, and terminates unbounded own work", () => {
-	runQuitScenario(["unbounded", "endless-agent", "child", "grandchild"]);
+test("Pi quit keeps every agent, references and bounded processes, and terminates unbounded processes started here", () => {
+	runQuitScenario(["unbounded", "child", "grandchild"]);
 }, 40_000);

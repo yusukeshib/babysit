@@ -6,7 +6,6 @@ import {
 	formatHostListing,
 	formatHostUsage,
 	isPiRpcCommand,
-	ownerOf,
 	parseAgentListing,
 	parseEvents,
 	parseHostListing,
@@ -14,37 +13,36 @@ import {
 	senderLine,
 	shellSimpleCommands,
 	shouldKeepPolling,
+	startedHere,
 	tuiPiViolation,
 	withSenderLine,
 } from "./index.ts";
 import { runFakeScenario } from "./test-support/fake-babysit.ts";
 
-test("both owners share one agent launch path: --no-tty, no namespace, no wrapper", () => {
+test("every agent has one launch path: the agent environment, --no-tty, no namespace, no wrapper", () => {
 	const common = { babysitId: "a-123456", piBin: "pi", piArgs: ["--mode", "rpc"], timeout: "15m", remote: false };
-	const self = agentLaunchArguments({ ...common, owner: "self", reapAfter: "120s", cwd: "/w", budget: { maxCost: 0.5, maxTurns: 3 } });
-	expect(self.args).toEqual([
+	const bounded = agentLaunchArguments({ ...common, reapAfter: "120s", cwd: "/w", budget: { maxCost: 0.5, maxTurns: 3 } });
+	expect(bounded).toEqual([
 		"run", "-d", "--no-tty", "--json", "--id", "a-123456", "--cwd", "/w",
 		"--env", "PI_BABYSIT_REAP_AFTER=120s",
-		// The limits the subagent enforces itself (self-limits.ts).
+		// The limits the agent enforces itself (self-limits.ts).
 		"--env", "PI_BABYSIT_TIMEOUT=900000ms", "--env", "PI_BABYSIT_MAX_COST=0.5", "--env", "PI_BABYSIT_MAX_TURNS=3",
-		"--env", "PI_BABYSIT_SUBAGENT=1", "--env", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH=1",
+		"--env", "PI_BABYSIT_SUBAGENT=1",
 		"--timeout", "15m", "--", "pi", "--mode", "rpc",
 	]);
-	// An unbounded subagent gets no timeout to warn about.
-	const endless = agentLaunchArguments({ ...common, owner: "self", timeout: "none", reapAfter: "none" });
-	expect(endless.args.filter((arg) => arg.startsWith("PI_BABYSIT_"))).toEqual([
-		"PI_BABYSIT_REAP_AFTER=none", "PI_BABYSIT_SUBAGENT=1", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH=1",
+	// An unbounded agent gets no timeout to warn about, and `noParent` only
+	// adds --no-parent: babysit records the inherited parent otherwise.
+	const endless = agentLaunchArguments({ ...common, noParent: true, timeout: "none", reapAfter: "none", idleTimeout: "10m" });
+	expect(endless).toEqual([
+		"run", "-d", "--no-tty", "--json", "--id", "a-123456", "--no-parent",
+		"--env", "PI_BABYSIT_REAP_AFTER=none", "--env", "PI_BABYSIT_SUBAGENT=1",
+		"--timeout", "none", "--idle-timeout", "10m", "--", "pi", "--mode", "rpc",
 	]);
-	// A subagent keeps the inherited parent (this pi's babysit session).
-	expect(self.env).toEqual({});
-	const user = agentLaunchArguments({ ...common, owner: "user", timeout: "none", idleTimeout: "10m" });
-	expect(user.args).toEqual(["run", "-d", "--no-tty", "--json", "--id", "a-123456", "--timeout", "none", "--idle-timeout", "10m", "--", "pi", "--mode", "rpc"]);
-	// A user's agent is launched without BABYSIT_SESSION_ID, so it has no parent.
-	expect(user.env).toEqual({ BABYSIT_SESSION_ID: undefined });
-	for (const { args } of [self, user]) {
+	for (const args of [bounded, endless]) {
 		expect(args).not.toContain("--namespace");
 		expect(args).not.toContain("--size");
 		expect(args.join(" ")).not.toContain("stty");
+		expect(args.join(" ")).not.toContain("DEPTH");
 	}
 });
 
@@ -92,21 +90,30 @@ test("a task's answer ends at its first completing settle", () => {
 	expect(progress.cost).toBe(0.5);
 });
 
-test("references owe no polling unless a result is owed", () => {
+test("started here means the recorded parent is this pi's babysit session; references are polled only while owed", () => {
+	const self = "pi-self";
+	expect(startedHere({ parent: self }, self)).toBe(true);
+	for (const parent of ["other-pi", null, undefined]) expect(startedHere({ parent }, self)).toBe(false);
+	// Outside babysit, nothing is started here.
+	expect(startedHere({ parent: null }, undefined)).toBe(false);
+	expect(startedHere({ parent: undefined }, undefined)).toBe(false);
 	const metas: Record<string, Record<string, unknown>> = {
-		user: { kind: "subagent", owner: "user", promptOffset: 10, subagentCollectedOffset: 10 },
-		foreign: { kind: "process", owner: "foreign", notified: true },
-		asked: { kind: "subagent", owner: "foreign", promptOffset: 20 },
-		own: { kind: "process", owner: "self", notified: true },
-		old: { kind: "process", namespace: "pi/x", notified: true },
+		top: { kind: "subagent", parent: null, promptOffset: 10, subagentCollectedOffset: 10 },
+		foreign: { kind: "process", parent: "other-pi", notified: true },
+		asked: { kind: "subagent", parent: "other-pi", promptOffset: 20 },
+		own: { kind: "process", parent: self, notified: true },
+		ownAgent: { kind: "subagent", parent: self, promptOffset: 10, subagentCollectedOffset: 10 },
+		// Metadata from before parents were recorded: a reference now.
+		old: { kind: "process", owner: "self", notified: true },
 	};
 	const metaFor = (id: string) => (metas[id] ?? null) as never;
-	expect(shouldKeepPolling([{ id: "user", state: "running" }, { id: "foreign", state: "running" }], metaFor)).toBe(false);
-	expect(shouldKeepPolling([{ id: "asked", state: "running" }], metaFor)).toBe(true);
-	expect(shouldKeepPolling([{ id: "own", state: "running" }], metaFor)).toBe(true);
-	expect(shouldKeepPolling([{ id: "old", state: "running" }], metaFor)).toBe(true);
-	expect(ownerOf(metas.old as never)).toBe("self");
-	expect(ownerOf(metas.user as never)).toBe("user");
+	const running = (...ids: string[]) => ids.map((id) => ({ id, state: "running" }));
+	expect(shouldKeepPolling(running("top", "foreign", "old"), metaFor, self)).toBe(false);
+	expect(shouldKeepPolling(running("asked"), metaFor, self)).toBe(true);
+	expect(shouldKeepPolling(running("own"), metaFor, self)).toBe(true);
+	// A running agent started here is followed for its usage roll-up.
+	expect(shouldKeepPolling(running("ownAgent"), metaFor, self)).toBe(true);
+	expect(shouldKeepPolling(running("ownAgent"), metaFor, undefined)).toBe(false);
 });
 
 test("the TUI guard rejects interactive pi and babysit run pi, and allows the rest", () => {
@@ -167,7 +174,7 @@ test("the TUI guard rejects interactive pi and babysit run pi, and allows the re
 	expect(shellSimpleCommands("a 'b c' \"d $e\" > out 2>&1; f|g && h")).toEqual([["a", "b c", "d $e"], ["f"], ["g"], ["h"]]);
 });
 
-test("agent listings keep running pi RPC sessions with host, title, owner and state", () => {
+test("agent listings keep running pi RPC sessions with host, title, parent and state", () => {
 	const rows = parseAgentListing(JSON.stringify([
 		{ id: "lead", host: "local", cmd: ["pi", "--mode", "rpc"], parent: null, state: "running", alive: true, title: "Lead" },
 		{ id: "kid", host: "ts://box", cmd: ["/u/bin/pi", "--mode=rpc"], parent: "lead", state: "running", alive: true, title: null },
@@ -181,70 +188,97 @@ test("agent listings keep running pi RPC sessions with host, title, owner and st
 		{ host: "ts://box", id: "kid", parent: "lead", state: "running" },
 	]);
 	expect(formatAgentListing(rows, (row) => (row.id === "lead" ? "this pi" : undefined))).toBe(
-		'local  lead  "Lead"  owner=top-level  running  (this pi)\nts://box  kid  "(no title)"  owner=parent lead  running',
+		'local  lead  "Lead"  parent=none  running  (this pi)\nts://box  kid  "(no title)"  parent=lead  running',
 	);
 	expect(parseAgentListing("not json")).toEqual([]);
 });
 
-test("owner self and user launches: arguments, parent, metadata and first prompts", () => {
+test("agent launches: this pi as parent unless noParent, the same environment and system prompt, sender-line first prompts", () => {
 	const result = runFakeScenario(`
-const self = await call('run', { profile: 'subagent', name: 'mine', task: 'Do it', timeout: '5m' });
-assert(!self.isError, JSON.stringify(self));
-assert.equal(self.details.owner, 'self');
-const user = await call('run', { profile: 'subagent', owner: 'user', name: 'theirs', task: 'Help the user', host: 'ts://alpha' });
-assert(!user.isError, JSON.stringify(user));
-assert.equal(user.details.owner, 'user');
-assert.match(text(user), /top-level agent the user owns/);
-assert.doesNotMatch(text(user), /MUST collect/);
+const mine = await call('run', { profile: 'subagent', name: 'mine', task: 'Do it', timeout: '5m' });
+assert(!mine.isError, JSON.stringify(mine));
+assert.equal(mine.details.owner, undefined);
+assert.equal(mine.details.noParent, undefined);
+assert.match(text(mine), /^Agent started \\(id: mine\\)/);
+assert.match(text(mine), /bounded by timeout 5m, idle reap after 120s; it is not stopped when you end/);
+assert.doesNotMatch(text(mine), /MUST|collect/i);
+const top = await call('run', { profile: 'subagent', noParent: true, name: 'top', task: 'Help the user', host: 'ts://alpha', timeout: 'none', reapAfter: 'none', maxTurns: 3 });
+assert(!top.isError, JSON.stringify(top));
+assert.equal(top.details.noParent, true);
+assert.match(text(top), /without a parent/);
+assert.match(text(top), /bounded by no timeout, no idle reap, its budget/);
 const runs = read().calls.filter((c) => c.args[0] === 'run');
 assert.equal(runs.length, 2);
-const [selfRun, userRun] = runs;
+const [mineRun, topRun] = runs;
 for (const run of runs) {
   assert.deepEqual(run.args.slice(0, 4), ['run', '-d', '--no-tty', '--json']);
   assert(!run.args.includes('--namespace') && !run.args.includes('--size'), JSON.stringify(run.args));
   const sep = run.args.indexOf('--');
   assert.equal(run.args[sep + 1].split('/').at(-1), 'pi');
   assert.deepEqual(run.args.slice(sep + 2, sep + 4), ['--mode', 'rpc']);
-  assert(!run.args.some((arg) => arg.includes('stty')), JSON.stringify(run.args));
+  assert(!run.args.some((arg) => arg.includes('stty') || arg.includes('DEPTH')), JSON.stringify(run.args));
   // No namespace is inherited by anything pi-babysit runs.
   assert.equal(run.env.BABYSIT_NAMESPACE, null);
+  // Every agent gets the agent environment and the one system prompt.
+  assert(run.args.includes('PI_BABYSIT_SUBAGENT=1'), JSON.stringify(run.args));
+  const prompt = run.args[run.args.indexOf('--append-system-prompt') + 1];
+  assert.match(prompt, /independent pi agent session/);
+  assert.doesNotMatch(prompt, /cannot start/);
 }
-assert.equal(selfRun.host, 'local');
-assert.equal(selfRun.env.BABYSIT_SESSION_ID, 'lead-pi');
-assert(selfRun.args.includes('PI_BABYSIT_SUBAGENT=1') && selfRun.args.includes('--append-system-prompt'));
-assert.equal(selfRun.args[selfRun.args.indexOf('--timeout') + 1], '5m');
-assert(selfRun.args.includes('PI_BABYSIT_TIMEOUT=300000ms'), JSON.stringify(selfRun.args));
-assert.equal(userRun.host, 'ts://alpha');
-assert.equal(userRun.env.BABYSIT_SESSION_ID, null, 'a user agent has no parent');
-assert(!userRun.args.some((arg) => arg.startsWith('PI_BABYSIT_')) && !userRun.args.includes('--append-system-prompt'), JSON.stringify(userRun.args));
-assert.equal(userRun.args[userRun.args.indexOf('--timeout') + 1], 'none');
+assert.equal(mineRun.host, 'local');
+assert.equal(mineRun.env.BABYSIT_SESSION_ID, 'lead-pi');
+assert(!mineRun.args.includes('--no-parent'), JSON.stringify(mineRun.args));
+assert.equal(mineRun.args[mineRun.args.indexOf('--timeout') + 1], '5m');
+assert(mineRun.args.includes('PI_BABYSIT_TIMEOUT=300000ms') && mineRun.args.includes('PI_BABYSIT_REAP_AFTER=120s'), JSON.stringify(mineRun.args));
+assert.equal(topRun.host, 'ts://alpha');
+assert(topRun.args.includes('--no-parent'), JSON.stringify(topRun.args));
+assert(topRun.args.includes('PI_BABYSIT_REAP_AFTER=none') && topRun.args.includes('PI_BABYSIT_MAX_TURNS=3'), JSON.stringify(topRun.args));
+assert(!topRun.args.some((arg) => arg.startsWith('PI_BABYSIT_TIMEOUT=')), JSON.stringify(topRun.args));
+assert.equal(topRun.args[topRun.args.indexOf('--timeout') + 1], 'none');
 assert.equal(read().sessions.local[meta('mine').babysitId].parent, 'lead-pi');
-assert.equal(read().sessions['ts://alpha'][meta('theirs').babysitId].parent, null);
-assert.equal(meta('mine').owner, 'self');
-assert.equal(meta('theirs').owner, 'user');
-assert.equal(meta('theirs').reapAfter, undefined);
-assert.equal(meta('theirs').host, 'ts://alpha');
+assert.equal(read().sessions['ts://alpha'][meta('top').babysitId].parent, null);
+assert.equal(meta('mine').parent, 'lead-pi');
+assert.equal(meta('top').parent, null);
+assert.equal(meta('mine').owner, undefined);
+assert.equal(meta('mine').reapAfter, '120s');
+assert.equal(meta('top').reapAfter, 'none');
+assert.equal(meta('top').host, 'ts://alpha');
 const prompts = read().calls.filter((c) => c.args[0] === 'send').map((c) => JSON.parse(c.args.at(-1))).filter((m) => m.type === 'prompt');
-assert(prompts[0].message.startsWith('Task: Do it\\n\\nTime limit: '), prompts[0].message);
-assert.equal(prompts[1].message, 'Message from agent "Lead agent" (host local, session lead-pi):\\n\\nHelp the user');
+const sender = 'Message from agent "Lead agent" (host local, session lead-pi):\\n\\n';
+assert(prompts[0].message.startsWith(sender + 'Do it\\n\\nTime limit: '), prompts[0].message);
+assert.equal(prompts[1].message, sender + 'Help the user');
 // Both agents on their hosts share one events channel per host.
 assert.equal(read().calls.filter((c) => c.args[0] === 'events' && c.host === 'local').length, 1);
 assert.equal(read().calls.filter((c) => c.args[0] === 'events' && c.host === 'ts://alpha').length, 1);
 assert(read().calls.filter((c) => c.args[0] === 'events').every((c) => c.args.length === 1));
 
-// owner "user" rejects lifecycle options and owner without the subagent profile.
-for (const [args, pattern] of [
-  [{ profile: 'subagent', owner: 'user', task: 't', maxTurns: 3 }, /apply only to owner "self"/],
-  [{ profile: 'subagent', owner: 'user', task: 't', reapAfter: '30s' }, /apply only to owner "self"/],
-  [{ owner: 'user', command: 'true' }, /applies only to profile 'subagent'/],
-]) {
-  const rejected = await call('run', args);
-  assert(rejected.isError && pattern.test(text(rejected)), JSON.stringify(rejected));
-}
+// noParent applies only to agents.
+const rejected = await call('run', { noParent: true, command: 'true' });
+assert(rejected.isError && /applies only to profile 'subagent'/.test(text(rejected)), JSON.stringify(rejected));
 assert.equal(read().calls.filter((c) => c.args[0] === 'run').length, 2);
 `, {
 		sessions: { local: { "lead-pi": { id: "lead-pi", state: "running", alive: true, parent: null, cmd: ["pi", "--mode", "rpc"], title: "Lead agent" } } },
 	}, { env: { BABYSIT_SESSION_ID: "lead-pi", BABYSIT_NAMESPACE: "pi-rpc" } });
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+});
+
+test("an agent waited for inline may have no timeout: the wait ends with its first answer", () => {
+	const result = runFakeScenario(`
+await startSession();
+const pending = call('run', { profile: 'subagent', name: 'lead', task: 'Lead the team', timeout: 'none', reapAfter: 'none', foreground: true });
+for (let i = 0; i < 100 && !meta('lead')?.promptOffset; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+const id = meta('lead').babysitId;
+const logs = read().logs;
+logs[id] += [{ type: 'agent_start' }, { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Team started.' }] } }, { type: 'agent_end', messages: [] }, { type: 'agent_settled' }].map((e) => JSON.stringify(e) + '\\n').join('');
+set({ logs });
+const answered = await pending;
+assert(!answered.isError, JSON.stringify(answered));
+assert.match(text(answered), /Team started\\./);
+assert.equal(answered.usage, undefined);
+const run = read().calls.find((c) => c.args[0] === 'run');
+assert.equal(run.args[run.args.indexOf('--timeout') + 1], 'none');
+`);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });
@@ -257,8 +291,8 @@ test("agents start only on remote hosts whose babysit enforces the agent's limit
 	expect(agentHostVersionError("ts://a", undefined)).toContain("found an older babysit");
 	const result = runFakeScenario(`
 for (const [host, found] of [['ts://old', /found babysit 0\.42\.1/], ['ts://older', /found an older babysit/]]) {
-  for (const owner of ['self', 'user']) {
-    const refused = await call('run', { profile: 'subagent', owner, task: 't', host });
+  for (const noParent of [false, true]) {
+    const refused = await call('run', { profile: 'subagent', noParent, task: 't', host });
     assert(refused.isError && found.test(text(refused)) && text(refused).includes('babysit upgrade'), JSON.stringify(refused));
   }
 }
@@ -273,26 +307,30 @@ assert.deepEqual(read().calls.filter((c) => c.args[0] === 'run').map((c) => c.ho
 	expect(result.stdout).toContain("scenario passed");
 });
 
-test("a depth-1 pi may launch agents of neither owner", () => {
+test("an agent may start agents, which never inherit its own limits", () => {
+	// This pi is itself an agent with a budget and an idle grace.
 	const result = runFakeScenario(`
-for (const owner of ['self', 'user']) {
-  const rejected = await call('run', { profile: 'subagent', owner, task: 't' });
-  assert(rejected.isError && /cannot start subagents/.test(text(rejected)), JSON.stringify(rejected));
-}
-assert.equal(read().calls.filter((c) => c.args[0] === 'run').length, 0);
-`, {}, { env: { PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "1" } });
+const child = await call('run', { profile: 'subagent', name: 'helper', task: 'Review it' });
+assert(!child.isError, JSON.stringify(child));
+const run = read().calls.find((c) => c.args[0] === 'run');
+assert.equal(run.env.BABYSIT_SESSION_ID, 'worker-pi', 'the agent records its starter as parent');
+assert.deepEqual(run.agentEnv, [], 'babysit is invoked without the starter limits');
+assert(!run.args.includes('PI_BABYSIT_MAX_COST=5'), JSON.stringify(run.args));
+assert(run.args.includes('PI_BABYSIT_REAP_AFTER=120s') && run.args.includes('PI_BABYSIT_SUBAGENT=1'), JSON.stringify(run.args));
+assert.equal(meta('helper').parent, 'worker-pi');
+`, {}, { env: { BABYSIT_SESSION_ID: "worker-pi", PI_BABYSIT_SUBAGENT: "1", PI_BABYSIT_MAX_COST: "5", PI_BABYSIT_REAP_AFTER: "30s", PI_BABYSIT_TIMEOUT: "1h" } });
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });
 
-test("messages to an agent this pi does not own carry the sender line and get a bounded answer", () => {
+test("every message carries the sender line; a reference gets a bounded answer", () => {
 	const result = runFakeScenario(`
 const prompts = () => read().calls.filter((c) => c.args[0] === 'send').map((c) => JSON.parse(c.args.at(-1))).filter((m) => m.type === 'prompt' || m.type === 'steer');
 // Nothing was sent from here yet: an idle agent has nothing to wait for.
 const idle = await call('wait', { id: 'peer', timeout: '5s' });
 assert(!idle.isError, JSON.stringify(idle));
 assert.match(text(idle), /Agent peer is idle/);
-assert.equal(meta('peer').owner, 'foreign');
+assert.equal(meta('peer').parent, null);
 
 const sent = await call('send', { id: 'peer', text: 'What is 2+2?' });
 assert(!sent.isError, JSON.stringify(sent));
@@ -332,13 +370,13 @@ assert(!steerAnswer.isError, JSON.stringify(steerAnswer));
 assert(text(steerAnswer).includes('And 3+3 is 6.'), text(steerAnswer));
 assert.doesNotMatch(text(steerAnswer), /It is 4|someone else/);
 
-// Own subagents get messages without a sender line.
+// An agent started here gets the sender line too.
 const mine = await call('run', { profile: 'subagent', name: 'mine', task: 'Work', timeout: '5m' });
 assert(!mine.isError, JSON.stringify(mine));
 const mineLogs = read().logs; mineLogs[meta('mine').babysitId] += ev({ type: 'agent_settled' }); set({ logs: mineLogs });
 const follow = await call('send', { id: 'mine', text: 'Next step', mode: 'task' });
 assert(!follow.isError, JSON.stringify(follow));
-assert(prompts().at(-1).message.startsWith('Next step'), prompts().at(-1).message);
+assert(prompts().at(-1).message.startsWith('Message from agent "Lead agent" (host local, session lead-pi):\\n\\nNext step'), prompts().at(-1).message);
 `, {
 		sessions: {
 			local: {
@@ -360,7 +398,8 @@ assert.equal(blocked?.block, true);
 assert.match(blocked.reason, /interactive \\(TUI\\) pi/);
 const nested = await guard({ toolName: 'babysit_run', input: { description: 'x', command: 'babysit run -d -- pi --mode rpc' } }, ctx);
 assert.equal(nested?.block, true);
-assert.match(nested.reason, /owner: "self" \\| "user"/);
+assert.match(nested.reason, /profile: "subagent", task, host\\? \\}/);
+assert.doesNotMatch(nested.reason, /owner/);
 assert.equal(await guard({ toolName: 'babysit_run', input: { description: 'x', command: 'pi --print hi' } }, ctx), undefined);
 assert.equal(await guard({ toolName: 'babysit_run', input: { description: 'x', profile: 'subagent', task: 'run pi' } }, ctx), undefined);
 `);
@@ -434,8 +473,9 @@ assert(!tracked.isError, JSON.stringify(tracked));
 const listed = await call('check', { scope: 'agents' });
 assert(!listed.isError, JSON.stringify(listed));
 const out = text(listed);
-assert(out.includes('local  lead-pi  "Lead agent"  owner=top-level  running  (this pi)'), out);
-assert(out.includes('ts://box  kid  "Kid"  owner=parent lead-pi  running  (tracked here as kid, owner foreign)'), out);
+assert(out.includes('local  lead-pi  "Lead agent"  parent=none  running  (this pi)'), out);
+// Adopted by host and id, it is still started here: its parent is this pi.
+assert(out.includes('ts://box  kid  "Kid"  parent=lead-pi  running  (tracked here as kid, started here)'), out);
 assert(!out.includes('build') && !out.includes('old-agent'), out);
 assert(out.includes('ts://gone'), out);
 assert.deepEqual(read().calls.find((c) => c.args.includes('--all-hosts')).args, ['list', '--all-hosts', '--json', '--recent', '1d']);
@@ -465,7 +505,7 @@ test("metadata written by the namespace releases is read and reconnected", () =>
 writeMeta('legacy', { kind: 'subagent', namespace: 'pi/old-session', babysitId: 'legacy-abc123', name: 'legacy', description: 'Old worker', task: 't', promptOffset: 0, reapAfter: '120s', timeoutMs: 900000, startedAt: Date.now() });
 writeMeta('ancient', { kind: 'process', registryDir: '/old/root', notified: false, startedAt: Date.now() });
 const listed = await call('check', { state: 'all' });
-assert(text(listed).includes('legacy  [subagent] running'), text(listed));
+assert(text(listed).includes('legacy  [subagent reference] running'), text(listed));
 assert(!text(listed).includes('ancient'), text(listed));
 const checked = await call('check', { id: 'legacy' });
 assert(!checked.isError, JSON.stringify(checked));

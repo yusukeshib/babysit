@@ -40,8 +40,10 @@ test("a zero reapAfter disables idle reaping everywhere instead of exiting at on
 		expect(subagentReuseHint(disabled ?? "none")).toBe("Session remains available until its absolute timeout.");
 	}
 	expect(reapGraceMs("2d")).toBe(172_800_000);
-	expect(terminatedOnQuit({ kind: "subagent", reapAfter: "0s" })).toBe(true);
-	expect(terminatedOnQuit({ kind: "subagent", reapAfter: "1d" })).toBe(false);
+	// No agent is terminated when Pi quits, reaping or not.
+	for (const reapAfter of ["0s", "1d"]) {
+		expect(terminatedOnQuit({ kind: "subagent", reapAfter, parent: "pi-self" } as never, "pi-self")).toBe(false);
+	}
 
 	const previous = process.env.PI_BABYSIT_REAP_AFTER;
 	try {

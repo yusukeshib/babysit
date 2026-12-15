@@ -124,7 +124,8 @@ process.exit(0);
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_BIN: fakePi, PI_BABYSIT_DIR: path.join(dir, "root"), PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" },
+			// This pi runs as a babysit session: it asks the agents it started for their status.
+env: { ...process.env, BABYSIT_SESSION_ID: "pi-status-test", PI_BABYSIT_BIN: fakePi, PI_BABYSIT_DIR: path.join(dir, "root") },
 			encoding: "utf8",
 			timeout: 90_000,
 		});

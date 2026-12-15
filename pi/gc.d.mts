@@ -19,6 +19,7 @@ export declare const GC_LOCK_FILE: string;
 export declare const GC_STAMP_FILE: string;
 export declare const AUTOMATIC_GC_INTERVAL_MS: number;
 export declare const ACTIVE_LEASE_PREFIX: string;
+export declare const ROOT_SESSION_FILE: string;
 export declare function isConfirmedTerminalState(state: string): boolean;
 export declare function processIsAlive(pid: number): boolean;
 export declare function gcBabysitRoots(options: BabysitGcOptions): BabysitGcResult;

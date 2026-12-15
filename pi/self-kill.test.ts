@@ -34,7 +34,7 @@ const ended = await call('kill', { id: 'self' });
 assert(!ended.isError, JSON.stringify(ended));
 assert.equal(shutdowns, 1);
 assert.match(text(ended), /Ending this pi session/);
-`);
+`, {}, { env: { BABYSIT_SESSION_ID: undefined } });
 expect(result.status, result.stdout + result.stderr).toBe(0);
 expect(result.stdout).toContain("scenario passed");
 });

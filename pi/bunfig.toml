@@ -1,0 +1,4 @@
+[test]
+# Every test process runs as a babysit session, as every pi in babysit-app
+# does (see test-support/babysit-session.ts).
+preload = ["./test-support/babysit-session.ts"]

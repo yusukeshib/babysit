@@ -1,5 +1,5 @@
 /**
- * self-limits.ts — runs INSIDE each subagent (`pi --mode rpc` started by
+ * self-limits.ts — runs INSIDE each agent (`pi --mode rpc` started by
  * pi-babysit), installed by that pi's own pi-babysit next to self-reap.ts.
  *
  * The agent enforces its own task budget and time warning, so the limits keep
@@ -13,13 +13,13 @@
  *     `agent_settled` that does not park on a background process.
  *   - Turns count `turn_start`, tool calls `tool_execution_start`, cost and
  *     usage tokens each assistant `message_end` with usage: the same events the
- *     parent counts in a subagent's log, so check/wait show the same numbers.
+ *     starter counts in an agent's log, so check/wait show the same numbers.
  *   - At 80 % of a limit the agent steers itself once to wrap up. Reaching a
  *     limit steers it to stop calling tools and answer, and starts the hard
  *     grace (SUBAGENT_BUDGET_GRACE_MS) at once, even if a wedged run never
  *     delivers the steering. If the task is still running when the grace ends,
  *     the agent reports the reason in its event stream (a `setStatus` UI
- *     request with key BUDGET_STATUS_KEY, which the parent shows as the task's
+ *     request with key BUDGET_STATUS_KEY, which the starter shows as the task's
  *     error) and exits.
  *
  * Time warning: babysit stops the worker at its absolute `--timeout`, measured

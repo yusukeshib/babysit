@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { isParked as selfReaperIsParked } from "./self-reap.ts";
+import { ROOT_SESSION_FILE as GC_ROOT_SESSION_FILE } from "./gc.mjs";
 import extension, {
 	subagentReuseHint,
 	activeToolsWithoutDirectBash,
@@ -44,10 +45,10 @@ import extension, {
 	LOCAL_HOST,
 	metadataRoot,
 	GC_MODULE_IMPORTS,
+	ROOT_SESSION_FILE,
 	processRuntime,
 	parseEvents,
 	parseRpcResponseBytes,
-	planSubagentSpawn,
 	prepareBabysitRunArguments,
 	persistedSession,
 	processSessionEnvironment,
@@ -69,13 +70,15 @@ import extension, {
 	subagentBudgetSoftViolation,
 	subagentBudgetViolation,
 	subagentDeadline,
-	subagentGuidance,
+	agentGuidance,
+	sessionTotalsOf,
+	usageChargeDue,
+	usageIncrease,
 	subagentTimeNote,
 	subagentTimeWarning,
 	subagentTimeWarningDue,
 	summarizeNotificationCommand,
 	transitionWaitReservation,
-	usageFromProgress,
 	validateKillResponse,
 	sessionPreview,
 	activeSessions,
@@ -562,35 +565,65 @@ test("subagent progress accumulates usage and captures extension errors", () => 
 		cacheWriteCost: 0.01,
 		errorMsg: "/tmp/broken-extension.ts: stale context",
 	});
-	expect(usageFromProgress(progress)).toEqual({
-		input: 150,
-		output: 30,
-		cacheRead: 700,
-		cacheWrite: 4,
-		totalTokens: 880,
-		cost: { input: 0.05, output: 0.1, cacheRead: 0.04, cacheWrite: 0.01, total: 0.2 },
-	});
 });
 
-test("nested usage remains valid when a provider omits price components", () => {
-	const progress = parseEvents(
-		JSON.stringify({
-			type: "message_end",
-			message: {
-				role: "assistant",
-				content: [],
-				usage: { input: 10, output: 2, totalTokens: 12 },
-			},
-		}),
-	);
-	expect(usageFromProgress(progress)).toEqual({
-		input: 10,
-		output: 2,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 12,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+test("the usage roll-up charges an agent's session totals taken at a settle, or at its end", () => {
+	const stats = (input: number, cost: number) => ({
+		type: "response",
+		id: "pi-babysit-status",
+		command: "get_session_stats",
+		success: true,
+		data: { tokens: { input, output: 10, cacheRead: 100, cacheWrite: 5, total: input + 115 }, cost, contextUsage: { tokens: 1 } },
 	});
+	const state = {
+		type: "response",
+		id: "pi-babysit-status",
+		command: "get_state",
+		success: true,
+		data: { model: { provider: "anthropic", id: "claude-opus-5-5" } },
+	};
+	const lines = (events: unknown[]) => events.map((event) => JSON.stringify(event)).join("\n");
+	// Taken while the agent works: due only once the agent has ended.
+	const working = parseEvents(lines([{ type: "agent_start" }, stats(50, 0.5), state]));
+	expect(working.sessionStats).toEqual({ totals: { input: 50, output: 10, cacheRead: 100, cacheWrite: 5, cost: 0.5 }, idle: false });
+	expect(working.sessionModel).toEqual({ provider: "anthropic", id: "claude-opus-5-5" });
+	expect(usageChargeDue(working, false, undefined)).toBeUndefined();
+	expect(usageChargeDue(working, true, undefined)?.usage).toEqual({
+		input: 50,
+		output: 10,
+		cacheRead: 100,
+		cacheWrite: 5,
+		totalTokens: 165,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.5 },
+	});
+	// Taken after a settle, also after the task settled (a later message from
+	// anyone): the increase since the last charge is due.
+	const settled = parseEvents(lines([
+		{ type: "agent_start" },
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled" },
+		stats(50, 0.5),
+		{ type: "agent_start" },
+		stats(70, 0.7),
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled" },
+		stats(90, 0.9),
+	]));
+	expect(settled.taskSettled).toBe(true);
+	const due = usageChargeDue(settled, false, { input: 50, output: 10, cacheRead: 100, cacheWrite: 5, cost: 0.5 });
+	expect(due?.totals).toEqual({ input: 90, output: 10, cacheRead: 100, cacheWrite: 5, cost: 0.9 });
+	expect(due?.usage.input).toBe(40);
+	expect(due?.usage.totalTokens).toBe(40);
+	expect(due?.usage.cost.total).toBeCloseTo(0.4);
+	// Nothing new, a failed or malformed answer: nothing is charged.
+	expect(usageChargeDue(settled, true, { input: 90, output: 10, cacheRead: 100, cacheWrite: 5, cost: 0.9 })).toBeUndefined();
+	expect(parseEvents(lines([{ ...stats(1, 1), success: false }])).sessionStats).toBeUndefined();
+	expect(sessionTotalsOf({ tokens: { input: 1, output: 1, cacheRead: 1 }, cost: 1 })).toBeUndefined();
+	// A total that went down (a replaced session) is no increase, never negative.
+	expect(usageIncrease(
+		{ input: 5, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0.1 },
+		{ input: 9, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0.05 },
+	)?.input).toBe(0);
 });
 
 test("subagent progress bounds rendered tool history while preserving the exact count", () => {
@@ -658,7 +691,7 @@ test("subagents see their absolute timeout and are warned once most of it has el
 	expect(subagentTimeWarning(deadline, deadline - 150_000)).toContain("about 2m30s remain");
 });
 
-test("a completed subagent task charges nested usage to the parent exactly once", async () => {
+test("babysit_wait returns an answer without nested usage: the poller rolls usage up", async () => {
 	const events = [
 		{ type: "agent_start" },
 		{ type: "turn_start" },
@@ -688,19 +721,12 @@ test("a completed subagent task charges nested usage to the parent exactly once"
 		tools.get("babysit_wait").execute("usage-first", { description: "Verify wait behavior", id: processResult.details.id }),
 		tools.get("babysit_wait").execute("usage-second", { description: "Verify wait behavior", id: processResult.details.id }),
 	]);
-	const charged = [first.usage, second.usage].filter(Boolean);
-	expect(charged).toEqual([{
-		input: 100,
-		output: 20,
-		cacheRead: 300,
-		cacheWrite: 4,
-		totalTokens: 424,
-		cost: { input: 0.1, output: 0.2, cacheRead: 0.03, cacheWrite: 0.01, total: 0.34 },
-	}]);
-	const repeated = await tools.get("babysit_wait").execute("usage-repeated", { description: "Verify wait behavior",
-		id: processResult.details.id,
-	});
-	expect(repeated.usage).toBeUndefined();
+	// Usage is charged by the poller's roll-up (pi.appendUsage), never on a
+	// tool result, so nothing is counted twice.
+	for (const result of [first, second]) {
+		expect(result.usage).toBeUndefined();
+		expect(result.content[0].text).toContain("accounted answer");
+	}
 });
 
 test("multi-wait output defaults to an 8 KB context cap", () => {
@@ -948,46 +974,19 @@ test("RPC logs track parked, resumed, and failed RPC state", () => {
 
 
 
-test("subagent guidance reflects shell availability and forbids nested subagents", () => {
-	const guidance = subagentGuidance();
+test("agent guidance describes an independent agent and reflects shell availability", () => {
+	const guidance = agentGuidance();
+	expect(guidance).toContain("independent pi agent session");
+	expect(guidance).toContain("sender line");
+	expect(guidance).toContain("final answer");
+	expect(guidance).toContain("babysit-app; their instructions take precedence");
+	expect(guidance).toContain("start agents of your own");
+	expect(guidance).toContain("Never start an interactive (TUI) pi");
 	expect(guidance).toContain("Direct bash is unavailable");
-	expect(guidance).toContain("cannot start subagents of your own");
+	expect(guidance).not.toContain("cannot start");
 
-	const noShell = subagentGuidance(false);
+	const noShell = agentGuidance(false);
 	expect(noShell).toContain("No shell execution tool is available");
-});
-
-test("only the top-level pi may start subagents", () => {
-	expect(planSubagentSpawn({})).toEqual({ allowed: true });
-	expect(planSubagentSpawn({ PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" })).toEqual({ allowed: true });
-	expect(planSubagentSpawn({ PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "invalid" }).allowed).toBe(false);
-	const denied = planSubagentSpawn({ PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "1" });
-	expect(denied.allowed).toBe(false);
-	if (!denied.allowed) expect(denied.error).toContain("Subagents cannot start subagents");
-});
-
-test("subagent depth limit blocks profile mode but leaves process mode available", async () => {
-	const depthKey = "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH";
-	const previousDepth = process.env[depthKey];
-	process.env[depthKey] = "1";
-	try {
-		const denied = await tools.get("babysit_run").execute(
-			"test",
-			{ description: "Check depth limit", profile: "subagent", task: "must not start" },
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(denied.isError).toBe(true);
-		expect(denied.content[0]?.text).toContain("Subagents cannot start subagents");
-
-		const processResult = await run("printf 'process-at-depth-limit\\n'");
-		expect(processResult.isError).toBe(false);
-		expect(processResult.content[0]?.text).toContain("process-at-depth-limit");
-	} finally {
-		if (previousDepth === undefined) delete process.env[depthKey];
-		else process.env[depthKey] = previousDepth;
-	}
 });
 
 test("new subagent tasks require a confirmed settled worker", () => {
@@ -1423,15 +1422,6 @@ test("completion notification eligibility separates process exits and uncollecte
 			kind: "subagent",
 			promptOffset: 7,
 			subagentNotifiedOffset: 7,
-		}),
-	).toBe(false);
-	// Metadata written by pre-reminder releases already proves an explicit wait
-	// returned both the answer and nested usage; do not notify those old tasks.
-	expect(
-		shouldDeliverSubagentCompletion({
-			kind: "subagent",
-			promptOffset: 7,
-			usageReportedOffset: 7,
 		}),
 	).toBe(false);
 	expect(shouldDeliverSubagentCompletion({ kind: "process" })).toBe(false);
@@ -2018,22 +2008,18 @@ test("unlimited run deadlines require explicit none and background execution", (
 	}
 });
 
-test("inline runs reject unbounded timeouts before starting a process or subagent", async () => {
-	for (const profile of [undefined, "subagent"]) {
-		for (const context of [ctx, interactiveCtx]) {
-			for (const foreground of [false, true]) {
-				if (context.hasUI && !foreground) continue;
-				await expect(tools.get("babysit_run").execute(
-					"reject-unbounded-run",
-					{
-						description: "Reject an unbounded inline run",
-						...(profile ? { profile, task: "Must not start a model" } : { command: "sleep 60" }),
-						foreground,
-						timeout: "none",
-					},
-					undefined, undefined, context,
-				)).rejects.toThrow("requires a background run");
-			}
+// An agent may take `timeout: "none"` even when its first answer is waited
+// for inline: the wait ends with the answer, not the session (fake scenarios
+// in peer-agents.test.ts start one).
+test("inline runs reject unbounded timeouts before starting a process", async () => {
+	for (const context of [ctx, interactiveCtx]) {
+		for (const foreground of [false, true]) {
+			if (context.hasUI && !foreground) continue;
+			await expect(tools.get("babysit_run").execute(
+				"reject-unbounded-run",
+				{ description: "Reject an unbounded inline run", command: "sleep 60", foreground, timeout: "none" },
+				undefined, undefined, context,
+			)).rejects.toThrow("requires a background run");
 		}
 	}
 });
@@ -2486,39 +2472,50 @@ test("babysit_wait returns early for queued steering, not follow-ups, and leaves
 	}
 }, 60_000);
 
-test("GC keeps roots with a live own session (current or old namespaced metadata) and ignores references", () => {
+test("GC keeps roots with a live session started there (current, owner or namespaced metadata) and ignores references", () => {
 	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
 	const rootBase = mkdtempSync(path.join(os.tmpdir(), "babysit-gc-live-"));
 	const name = `gc-live-${Date.now()}-${sequence++}`;
 	const env = babysitEnv();
 	const gc = () => gcBabysitRoots({ rootBase, currentRoot: "none", olderThanMs: 0, dryRun: false, now: Date.now() + 1e9, babysitBin: binary });
 	const job = `${name}-job`;
-	const writeRoot = (root: string, meta: Record<string, unknown>) => {
+	const writeRoot = (root: string, meta: Record<string, unknown>, babysitSessionId?: string) => {
 		mkdirSync(path.join(rootBase, root, "meta"), { recursive: true });
 		writeFileSync(path.join(rootBase, root, "meta", "job.json"), JSON.stringify(meta));
+		if (babysitSessionId) writeFileSync(path.join(rootBase, root, ROOT_SESSION_FILE), JSON.stringify({ babysitSessionId }));
 	};
 	try {
-		// The same live session: tracked by this pi (current metadata), by an older
-		// version (namespaced metadata), and as a reference that must not keep its root.
+		// The same live session: started by the root's pi (its recorded parent is
+		// the babysit session that pi ran as), by older versions (owner and
+		// namespaced metadata), and as references that must not keep their roots
+		// (another parent, none, or a pi that did not run under babysit).
+		writeRoot(`${name}-here`, { kind: "process", parent: "pi-a", babysitId: job }, "pi-a");
 		writeRoot(`${name}-own`, { kind: "process", owner: "self", babysitId: job });
 		writeRoot(`${name}-old`, { kind: "process", namespace: `pi/${name}-old`, babysitId: job });
-		writeRoot(`${name}-ref`, { kind: "subagent", owner: "foreign", babysitId: job });
+		writeRoot(`${name}-ref`, { kind: "subagent", parent: "pi-b", babysitId: job }, "pi-a");
+		writeRoot(`${name}-top`, { kind: "subagent", parent: null, babysitId: job }, "pi-a");
+		writeRoot(`${name}-outside`, { kind: "process", parent: null, babysitId: job });
+		writeRoot(`${name}-foreign`, { kind: "subagent", owner: "foreign", babysitId: job });
 		writeRoot(`${name}-user`, { kind: "subagent", owner: "user", babysitId: job });
 		const started = spawnSync(binary, ["run", "-d", "--json", "--no-tty", "--id", job, "--", "sleep", "60"], { encoding: "utf8", env });
 		expect(started.status, started.stderr).toBe(0);
 
 		const live = gc();
-		expect(live.skippedLive.sort()).toEqual([`${name}-old`, `${name}-own`]);
-		expect(live.deleted.sort()).toEqual([`${name}-ref`, `${name}-user`]);
+		expect(live.skippedLive.sort()).toEqual([`${name}-here`, `${name}-old`, `${name}-own`]);
+		expect(live.deleted.sort()).toEqual([`${name}-foreign`, `${name}-outside`, `${name}-ref`, `${name}-top`, `${name}-user`]);
 
 		expect(spawnSync(binary, ["kill", "-s", job, "--json"], { encoding: "utf8", env }).status).toBe(0);
 		const collected = gc();
-		expect(collected.deleted.sort()).toEqual([`${name}-old`, `${name}-own`]);
+		expect(collected.deleted.sort()).toEqual([`${name}-here`, `${name}-old`, `${name}-own`]);
 		expect(readdirSync(rootBase)).toEqual([]);
 	} finally {
 		spawnSync(binary, ["kill", "-s", job, "--json"], { env });
 		rmSync(rootBase, { recursive: true, force: true });
 	}
+});
+
+test("index.ts and gc.mjs name the same root session file", () => {
+	expect(GC_ROOT_SESSION_FILE).toBe(ROOT_SESSION_FILE);
 });
 
 test("GC treats an unreadable babysit registry as live for roots with unresolved local sessions", () => {

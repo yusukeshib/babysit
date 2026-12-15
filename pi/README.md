@@ -46,36 +46,51 @@ tracks. Two kinds:
 | kind | started by | completion | on completion |
 | ---- | ---------- | ---------- | ------------- |
 | **process** | `babysit_run { description, command }` | process **exit** | automatic notification message (`triggerTurn`), batched for all exits observed in the same poll — the agent may end its turn after starting and is resumed on exit, same contract as the old `process` tool |
-| **agent** (`profile: "subagent"`) | `babysit_run { description, profile: "subagent", task, owner? }` | `agent_settled` in the RPC event stream (worker remains reusable during its idle grace) | `foreground: true` returns the answer and nested usage in the same tool call; background subagents must be collected with `babysit_wait` before the parent finishes, and remain reusable until self-reap |
+| **agent** (`profile: "subagent"`) | `babysit_run { description, profile: "subagent", task, noParent? }` | `agent_settled` in the RPC event stream (the agent remains reusable during its idle grace) | `foreground: true` returns the answer in the same tool call; for a background agent the starter is told when it settles, and reading its answer with `babysit_wait` is optional. Its usage is rolled up into the starter's session |
 
-### Ownership: parent, owner and host
+### Agents, parent and host
 
-Ownership is babysit's `parent` link. babysit records as a session's parent
-the session it was started from (the inherited `$BABYSIT_SESSION_ID`, which
-babysit forwards to remote hosts too). A pi agent session without a parent is
-a **top-level agent** that the user owns: babysit-app gives the user full
-control of it. A session with a parent belongs to that parent. Host is an
-orthogonal attribute: a child or a top-level agent can run on any tailnet
-host.
+There is one kind of agent. Every agent is an independent pi agent session:
+it enforces its own limits, it is never terminated because another agent or
+pi ended, and anyone may message it (the agent that started it, other agents,
+a human in babysit-app). The agent that starts it only differs in being the
+first to talk to it.
 
-Every tracked session records an `owner`:
+babysit records as a session's `parent` the session it was started from (the
+inherited `$BABYSIT_SESSION_ID`, which babysit forwards to remote hosts too),
+so every agent or process started by an agent records that agent as its
+parent, and babysit-app shows it under that agent. `noParent: true` passes
+`babysit run --no-parent`: the agent has no parent and babysit-app shows it
+top-level. It changes nothing else. Host is an orthogonal attribute: an agent
+can run on any tailnet host.
 
-| owner | what it is | lifecycle |
-| ----- | ---------- | --------- |
-| `self` | a process, or a subagent (`owner: "self"`, the default), started for this pi's own work. Its parent is this pi's babysit session | collected, budgeted, reaped, terminated on quit by the [quit policy](#process-ownership-interruption-shutdown-and-reload), killed on attached interrupts |
-| `user` | a top-level agent started with `owner: "user"`: no parent, so babysit-app shows it as the user's own agent | a reference: never collected, budgeted, reaped or terminated on quit; default timeout `none` |
-| `foreign` | any other session addressed by host and babysit id (another pi's agent or child, a manual session) | a reference, like `user` |
+The recorded parent is also the only record of who started a session. pi
+records it in its metadata at launch (and reads it from the registry when it
+adopts a session by host and id): a session is **started here** when its
+parent is this pi's own babysit session. Everything else this pi tracks is a
+**reference** it messages, reads or kills explicitly: an agent started with
+`noParent`, a session addressed by host and babysit id (another pi's agent or
+child, a manual session), one started by an earlier babysit session of this
+pi session, and metadata from older versions (which recorded an `owner` or a
+babysit namespace instead of a parent). Being started here decides only two
+things: the [usage roll-up](#usage-roll-up) and the
+[process quit policy](#process-ownership-interruption-shutdown-and-reload).
+No agent's lifetime depends on it.
 
-References are tracked only so `babysit_check`, `babysit_send`,
-`babysit_wait` and completion notifications work the same way as for own
-sessions. Their babysit sessions are terminated only by an explicit
-`babysit_kill`. Metadata written by older versions (which recorded a babysit
-namespace instead of an owner) is read as `self`, so an upgraded pi
-reconnects to the workers the previous version started.
+A pi that does not itself run under babysit has no `BABYSIT_SESSION_ID`: what
+it starts has no parent, nothing counts as started there, and babysit-app
+shows its agents as top-level agents.
 
-Known limit: a pi that does not itself run under babysit has no
-`BABYSIT_SESSION_ID`, so even its `self` subagents have no parent, and
-babysit-app shows them as controllable top-level agents.
+Every agent gets the same defaults: a 15m absolute `timeout` and a 120s idle
+reap (`reapAfter`). Any agent may be given another `timeout`, `reapAfter` or
+a task budget; a long-lived agent such as a team lead is started with
+`timeout: "none"` and `reapAfter: "none"`, and is then the user's to stop
+(babysit-app shows it). Every agent gets the same system prompt: it is an
+independent agent; its first message says who asked; it finishes each task
+with a final answer, which that agent reads; a human may message it through
+babysit-app, and their instructions win; it may message or start other
+agents; it never starts an interactive pi. Agents may start agents of their
+own: there is no depth limit.
 
 Every agent session is `pi --mode rpc`. Starting an interactive (TUI) pi is
 forbidden: `babysit_run { command }` rejects a command that runs `pi` without
@@ -83,17 +98,12 @@ forbidden: `babysit_run { command }` rejects a command that runs `pi` without
 management (`--help`, `--version`, `--list-models`, `--export`, `install`,
 `remove`, `uninstall`, `update`, `list`, `config`, `auth`, `mcp`), and rejects
 `babysit run … pi …` inside a command: agents start only through
-`babysit_run { profile: "subagent", owner, host }`.
+`babysit_run { profile: "subagent", task, host }`.
 
 The **profile is a tool parameter, not a separate tool set**: domain knowledge
 (RPC bookkeeping, per-task byte offsets, parked-turn detection, inline
 message delivery, spawn validation) lives in code, while the LLM sees one small
 generic surface.
-
-Subagents cannot start agents of either owner: a top-level pi may create
-workers (depth 1), but those workers cannot create more workers. Normal
-`babysit_run { description, command }` process execution remains available to
-workers.
 
 Because process sessions are real PTYs (unless `pty: false`), the agent can also **drive interactive
 programs** (installers, wizards, REPLs): type with `babysit_send`
@@ -107,9 +117,9 @@ of that call.
 
 | Tool | What it does |
 | ---- | ------------ |
-| `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`/`host`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start an agent (`description`, `profile: "subagent"`, `task`, optional `owner`/`host`/`name`/`model`/`tools`): `owner: "self"` (default) is a background subagent with optional budget fields that you always collect with `babysit_wait`; `owner: "user"` is a top-level agent the user owns (no budgets or `reapAfter`). Subagent `continueAfterStart: true` is accepted as a compatibility alias for the default background behavior. Quick commands return inline; longer process runs notify in the background |
+| `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`/`host`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start an agent (`description`, `profile: "subagent"`, `task`, optional `host`/`name`/`model`/`tools`/`timeout`/`reapAfter`/budget fields/`noParent`): it records this pi as its parent unless `noParent: true`, and its answer is optional to read with `babysit_wait`. Subagent `continueAfterStart: true` is accepted as a compatibility alias for the default background behavior. Quick commands return inline; longer process runs notify in the background |
 | `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead, and `scope: "hosts"` lists this machine and every babysit host with its label, description and current usage. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
-| `babysit_send` | Process: type `text` / press `keys` into the PTY. Own subagent: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state. Any other agent (optional `host`): a message, as a prompt when it is idle or steering while it streams, after your sender line |
+| `babysit_send` | Process: type `text` / press `keys` into the PTY. Agent: every message starts with your sender line. An agent started here: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state. Any other agent (optional `host`): a prompt when it is idle or steering while it streams |
 | `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), agent task completion or answer. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
 | `babysit_kill` | Terminate a session (optional `host`), verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself |
 
@@ -120,12 +130,12 @@ optional `host` (`local` or `ts://<name>`). An id tracked by this pi session
 without `host` means that session, as always. Otherwise the id is a babysit
 id in that host's registry (this machine when `host` is omitted): the
 babysit id of a tracked session means that session, and any other session
-there (any namespace, any parent) is adopted as an `owner: "foreign"`
-reference whose tool id is its babysit id. An agent is a session that runs
+there (any namespace, any parent) is adopted, with its registry parent, as
+a reference whose tool id is its babysit id. An agent is a session that runs
 `pi` directly with `--mode rpc`; anything else is a process. An id found
 nowhere is an error naming the host. `babysit_check { scope: "agents" }`
 finds agent sessions to address: one line per running agent with host,
-babysit id, title, owner (`top-level`, or `parent <id>`) and state.
+babysit id, title, parent (`parent=<id>`, or `parent=none`) and state.
 `babysit_check { scope: "hosts" }` helps choose a `host`: it runs
 `babysit hosts --json --usage --include-self` and shows each host's status,
 its label and description (set by its owner with `babysit host-label` and
@@ -135,29 +145,29 @@ memory, disk, NVIDIA GPUs).
 
 ### Messages between agents
 
-A message to an agent that is not this pi's own subagent goes through the
-same RPC path as a subagent message: idle → `prompt`, streaming → `steer`
-(`mode: "task"` refuses a streaming agent). It starts with one sender line,
-followed by a blank line and the text:
+Every message to an agent goes through the same RPC path: idle → `prompt`,
+streaming → `steer` (`mode: "task"` refuses a streaming agent). The first task
+of an agent and every later message start with one sender line, followed by a
+blank line and the text:
 
 ```text
 Message from agent "<this pi's babysit title or pi session name, else its session id>" (host <this machine's ts:// name, or local>, session <BABYSIT_SESSION_ID or none>):
 ```
 
-The first task of an `owner: "user"` agent carries the same line. Own
-subagents get messages without it. The answer is the final assistant text
-between the message and the first `agent_settled` after it, so a later
-message from someone else does not replace it; `babysit_wait` returns it and
-a completion notification reports it as optional to read. Before anything was
-sent from here, `babysit_wait` on an idle agent returns at once.
+The answer is the final assistant text between the message and the first
+`agent_settled` after it, so a later message from someone else does not
+replace it; `babysit_wait` returns it and a notification reports that the
+agent settled, its answer optional to read. Before anything was sent from
+here, `babysit_wait` on an idle reference returns at once.
 
-Any client may write to any agent, an own subagent included (another pi, or
-the user in babysit-app). pi-babysit gives each RPC command it awaits a fresh
-id and reads only the response with that id, so another client's responses,
-failed ones included, never become its own or a task's error. A message to an
-own subagent whose task already settled opens a new answer window even when it
-joins someone else's run as steering, so `babysit_wait` returns the answer to
-it, not the previous task's.
+Any client may write to any agent, an agent started here included (another
+pi, or the user in babysit-app). pi-babysit gives each RPC command it awaits a
+fresh id and reads only the response with that id, so another client's
+responses, failed ones included, never become its own or a task's error. A
+message to an agent started here whose task already settled opens a new
+answer window even when it joins someone else's run as steering, so
+`babysit_wait` returns the answer to it, not the previous task's; any message
+to a reference does the same.
 
 The built-in `bash` tool is removed from the active tool set so the model does
 not waste a failed tool turn before choosing `babysit_run`. Process commands
@@ -239,16 +249,17 @@ Pi id.
 
 Agents use the same registries and commands, so `host` works for them too:
 
-- **Launch** has one path for both owners:
-  `babysit [--host H] run -d --no-tty --json --id ID [--cwd] [--env …] --timeout T -- pi --mode rpc [args]`.
+- **Launch** has one path for every agent:
+  `babysit [--host H] run -d --no-tty --json --id ID [--no-parent] [--cwd] [--env …] --timeout T -- pi --mode rpc [args]`.
   With plain pipes (no PTY), tasks and steering messages of any length
   travel inline through `babysit send`, and babysit-app recognizes the
-  session as a pi RPC agent. A subagent is marked with
+  session as a pi RPC agent. Every agent is marked with
   `PI_BABYSIT_SUBAGENT=1` (the host's own pi-babysit then installs the
-  self-reaper and enforces the subagent's limits, which arrive in the
-  environment too) and inherits this pi's session as its parent; a user's
-  agent gets neither (`BABYSIT_SESSION_ID` is removed from the launch's
-  environment).
+  self-reaper and enforces the agent's limits, which arrive in the
+  environment too) and inherits this pi's session as its parent, unless
+  `noParent` adds `--no-parent`. The marker, idle grace and limits a pi was
+  launched with are its own: babysit invocations drop them, so an agent or
+  process it starts never inherits them.
 - **Progress** comes from Pi's RPC event stream, read with
   `babysit log --raw --since N --json` once and then streamed by one resident
   `babysit log --raw --follow --since N` per running subagent. Results show
@@ -273,7 +284,7 @@ babysit_check { description: "Read the remote REPL screen", id: "remote-repl", s
 babysit_send { description: "Evaluate a value in the remote REPL", id: "remote-repl", text: "print(42)" }
 babysit_kill { description: "Close the remote REPL", id: "remote-repl" }
 babysit_run { description: "Review the Linux build", host: "ts://yusuke-t4", cwd: "/home/yusuke/project", profile: "subagent", task: "Find why the build fails", foreground: true }
-babysit_run { description: "Start an agent for the user", host: "ts://yusuke-t4", profile: "subagent", owner: "user", task: "Investigate the flaky deploy and report to the user" }
+babysit_run { description: "Start a top-level agent", host: "ts://yusuke-t4", profile: "subagent", noParent: true, timeout: "none", reapAfter: "none", task: "Investigate the flaky deploy and report to the user" }
 babysit_check { description: "Find agents on every host", scope: "agents" }
 babysit_check { description: "Choose an idle GPU host", scope: "hosts" }
 babysit_send { description: "Ask the release agent", host: "ts://mac", id: "3f9a1c2b", text: "Is the 0.38.0 release done?" }
@@ -289,7 +300,7 @@ remote host. Pi metadata environment values are passed as `--env` arguments
 from the host's `PATH` with that host's Pi configuration.
 
 Sessions this pi session does not track are never listed by the default
-`babysit_check`, and are adopted (as `owner: "foreign"` references) only when
+`babysit_check`, and are adopted (as references) only when
 a tool call addresses them by id. Resume the same Pi session to reconnect.
 Remote logs stay on the host and are never deleted by pi-babysit.
 
@@ -307,17 +318,18 @@ cleanup of tracked workers that would never end on their own (see
 [shutdown](#process-ownership-interruption-shutdown-and-reload)) and of
 untracked work its own processes' commands started (found by the babysit
 `parent` chain), reporting unverified cleanup to stderr. Local GC retains
-roots with live local or unresolved remote own sessions; references never
-keep a root.
+roots with live local or unresolved remote sessions started there (each root
+records the babysit session its pi last ran as); references never keep a
+root.
 
-Sessions recorded by pi-babysit 0.13 or older (metadata with neither an owner
-nor a babysit namespace) are ignored: they are not listed, polled, notified
+Sessions recorded by pi-babysit 0.13 or older (metadata with no parent, owner
+or babysit namespace) are ignored: they are not listed, polled, notified
 or killed.
 
 When a registry answers but does not list a tracked worker (for example a
 record removed on the host), the session is resolved as `dead` with a "not in
 the babysit registry" note: it sends one completion notification, leaves the
-session widget, and becomes collectable. A persisted terminal state (`exited`/`killed`,
+session widget, and its result becomes readable. A persisted terminal state (`exited`/`killed`,
 with its exit code, or `dead`) is final, so a finished session never reappears
 as running/unknown while its registry is unreachable. `babysit_kill` on a `dead`
 session succeeds without a live worker to signal and suppresses its notification.
@@ -428,17 +440,17 @@ way, so a client can link a long wait or a foreground run while it is still runn
 before a session starts). RPC clients may show these links; they are not part
 of the tool content the model sees.
 
-Subagents run in RPC mode with normal Pi session persistence enabled, using
-Pi's configured session storage (by default `~/.pi/agent/sessions/`). Each worker
-has its own Pi session, separate from the parent and from babysit's output log.
+Agents run in RPC mode with normal Pi session persistence enabled, using
+Pi's configured session storage (by default `~/.pi/agent/sessions/`). Each agent
+has its own Pi session, separate from its starter's and from babysit's output log.
 
 All shell commands, including `pwd` and Git, go through `babysit_run`. Bundle
 closely related tiny observations when doing so safely reduces tool turns. For
 parallel checks, do not issue sibling `foreground: true` calls: start them with
 `continueAfterStart: true` and collect them in one multi-session `babysit_wait`.
 During fix loops, prefer targeted checks after each edit and one full validation
-suite at the end. Background subagents must likewise be collected before the
-parent task finishes so their answer and nested usage are not lost.
+suite at the end. A background agent's answer is optional to read: its
+starter is told when it settles, and its usage is rolled up either way.
 
 ### Subagent log format
 
@@ -461,16 +473,16 @@ on every host:
 ## Execution timeouts
 
 Commands default to an absolute **60s execution timeout**, in both foreground
-and background mode, locally and on remote hosts. Subagents retain their **15m**
-default; an `owner: "user"` agent defaults to `none` (the user owns it, and a
-foreground wait for its first task ends with the task). The babysit supervisor terminates the process when its deadline is
+and background mode, locally and on remote hosts. Agents retain their **15m**
+default, and may take `timeout: "none"` even when their first answer is waited
+for inline (the wait ends with the answer, not the session). The babysit supervisor terminates the process when its deadline is
 reached; a foreground call then returns the terminal result to the agent rather
 than waiting forever. This is an execution limit, not an output-inactivity
 limit or the quick-command background grace period.
 
 Set a longer positive duration explicitly for slow work. Only an explicit
-`timeout: "none"` disables the deadline, and only for background runs in
-interactive/RPC mode. It is rejected with `foreground: true` or in non-interactive
+`timeout: "none"` disables the deadline, and for a process only in background
+runs in interactive/RPC mode. It is rejected with `foreground: true` or in non-interactive
 mode, which always waits inline. Empty strings, zero durations, `off`, and
 `never` are rejected rather than forwarded as babysit's infinite-timeout aliases.
 
@@ -514,24 +526,23 @@ sent to that subagent; only the steered agent's own waits return. Other
 long-running tool calls, including `babysit_run { foreground: true }`, are not
 interrupted and still deliver steering when they finish.
 
-A real Pi quit terminates only this Pi session's own workers that would
-otherwise never end, and leaves the rest to finish on their own:
+No agent is terminated because another agent or pi ended. A real Pi quit
+terminates only processes started here that would otherwise never end, and
+leaves the rest to finish on their own:
 
-| worker | on Pi quit |
-| ------ | ---------- |
-| process with an absolute timeout (the 60s default or any explicit duration) | keeps running until it exits or its timeout stops it |
-| subagent | keeps running: it finishes its current task, then self-reaps after its idle grace (`reapAfter`) or stops at its absolute `timeout` |
-| process started with `timeout: "none"` | terminated |
-| subagent with both `timeout: "none"` and `reapAfter: "none"` | terminated |
-| untracked session whose babysit `parent` chain leads to one of this Pi session's processes (started with `babysit run` by its command), or process metadata from a version that did not record its timeout | terminated |
-| `owner: "user"` agent (a top-level agent the user owns) | keeps running: never terminated, reaped or budgeted; only an explicit `babysit_kill` stops it |
-| `owner: "foreign"` reference (a session addressed by host and id) | keeps running: never terminated; only an explicit `babysit_kill` stops it |
+| session | on Pi quit |
+| ------- | ---------- |
+| process started here with an absolute timeout (the 60s default or any explicit duration) | keeps running until it exits or its timeout stops it |
+| process started here with `timeout: "none"` | terminated |
+| untracked session whose babysit `parent` chain leads to one of the processes started here (started with `babysit run` by its command) | terminated |
+| agent (any) | keeps running: it finishes its current task, then self-reaps after its idle grace (`reapAfter`), stops at its absolute `timeout` or at its budget; one with `timeout: "none"` and `reapAfter: "none"` is the user's to stop (babysit-app shows it) |
+| reference (a session not started here: addressed by host and id, started with `noParent`, or from older metadata) | keeps running: never terminated; only an explicit `babysit_kill` stops it |
 
-The decision uses the owner, timeout and `reapAfter` recorded in pi-babysit's
-own metadata when the worker was launched. Untracked work is looked for on
+The decision uses the parent and timeout recorded in pi-babysit's own
+metadata when the session was launched. Untracked work is looked for on
 this machine and on remote hosts that still have an unresolved tracked
-session; the parent chain stops at any other tracked session (a subagent
-cleans up after its own commands). Workers left running stay tracked;
+session; the parent chain stops at any other tracked session (an agent's
+own pi cleans up after its commands when it quits). Workers left running stay tracked;
 resuming the same Pi session reconnects to them and delivers their
 completions.
 
@@ -574,10 +585,10 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   notification. Kill results are reconciled with persisted terminal state, so
   a backend escalation warning that arrives after the child has already exited
   does not produce a false failure followed by a redundant notification.
-- **Subagent**: `foreground: true` or `babysit_wait` re-checks the worker's RPC
-  log for `agent_settled` every 100ms. A background task that settles or
-  exits before it is collected emits one ready-to-collect reminder; the parent
-  must still call `babysit_wait` so the answer and nested usage are persisted.
+- **Agent**: `foreground: true` or `babysit_wait` re-checks the agent's RPC
+  log for `agent_settled` every 100ms. A background task, or a message to an
+  agent, that settles or exits before its answer was read emits one notice
+  that the agent settled; reading the answer with `babysit_wait` is optional.
   Unlike `agent_end`, `agent_settled` cannot precede an automatic retry,
   compaction retry, or queued continuation. A settled run containing a
   **parked** toolResult — a `babysit_run { description, command }` result carrying the
@@ -588,23 +599,23 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   scope check/wait to the CURRENT task, and appended log bytes are parsed
   incrementally, which keeps follow-up tasks efficient.
 
-Subagents run `self-reap.ts` (installed by pi-babysit in the worker when
-`PI_BABYSIT_SUBAGENT=1`), which exits an idle finished subagent after a
-grace window using the same parked-turn rule, so a subagent waiting on a long
+Every agent runs `self-reap.ts` (installed by pi-babysit in the agent when
+`PI_BABYSIT_SUBAGENT=1`), which exits an idle finished agent after a
+grace window using the same parked-turn rule, so an agent waiting on a long
 build is never false-killed. Callers can set `reapAfter: "5m"` on
 `babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`; the
-default is 120s. The parent hands the value to the worker as
+default is 120s for every agent. The starter hands the value to the agent as
 `PI_BABYSIT_REAP_AFTER`.
 `reapAfter: "none"` (also `"off"`, `"0"`, or any zero duration such as `"0s"`)
 disables idle reaping; the absolute
-`timeout` still applies. Follow-up tasks cancel the idle timer. This differs
+`timeout` still applies. Any new message cancels the idle timer. This differs
 from `idleTimeout`, which kills based on lack of output, even during work. Give bounded
 recon/review tasks at least one cost, turn, tool-call, or token budget; omit
 budgets only for intentionally open-ended work.
 
-Subagents also run `self-limits.ts`, which enforces their optional task
-budgets and time warning inside the worker, so they keep working after the
-parent pi has ended. The parent hands the limits over in the environment
+Agents also run `self-limits.ts`, which enforces their optional task
+budgets and time warning inside the agent, so they keep working after the
+pi that started them has ended. The starter hands the limits over in the environment
 (`PI_BABYSIT_TIMEOUT`, `PI_BABYSIT_MAX_COST`, `PI_BABYSIT_MAX_TURNS`,
 `PI_BABYSIT_MAX_TOOL_CALLS`, `PI_BABYSIT_MAX_USAGE_TOKENS`); its poller no
 longer watches them. A task starts with each prompt (the first task, or a
@@ -619,10 +630,26 @@ a wedged run cannot take the steering. An in-flight model call or parallel
 tool batch can still overshoot. If the task is still running after a 90s
 grace, the worker records `Subagent budget exceeded: <reason>` in its event
 stream (check/wait show it as the task's error) and exits. Usage shown by
-check/wait is cumulative, and the first terminal wait for each task charges
-that nested usage exactly once to the parent Pi session totals.
+check/wait is the task's own.
 
-Every subagent task also states the worker's absolute `timeout`: its stop time
+### Usage roll-up
+
+While a pi runs, its poller charges each agent it started (its recorded
+parent is this pi) to this pi session whenever it sees the agent settle or
+end. After each settle the agent is asked for its status, which includes its
+session totals (`get_session_stats`: tokens and cost, the agents it started
+included, since they roll up the same way); the increase since the last
+charge is recorded with `pi.appendUsage` (kind `subagent`, noted with the
+agent's id), which pi counts in the footer, `/session` and RPC session totals.
+An agent that ended is charged its last reported totals. Tool results
+(`foreground: true`, `babysit_wait`) carry no usage, so nothing is counted
+twice. This is approximate by design: usage after the starter ended, or of an
+agent killed before it reported, is not charged to anyone, tasks other agents
+sent to the agent are charged to its starter, and references (no parent, or
+another parent) are never charged here. A pi without `pi.appendUsage` charges
+nothing.
+
+Every agent's task also states the agent's absolute `timeout`: its stop time
 in UTC and the time remaining, with `date -u` as the clock, so the worker can
 plan its work instead of being cut off without notice. When 80% of the timeout
 has elapsed (measured from the worker's start on its own host), the worker
