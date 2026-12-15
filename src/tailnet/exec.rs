@@ -784,18 +784,10 @@ where
     loop {
         tokio::select! {
             // Frames already received go first: the deadline below is about
-            // the server going quiet, not about frames waiting here.
+            // the server going quiet, not about frames waiting here, and an
+            // `EXIT` already received wins over a local stdin failure that
+            // came after it (the command may have stopped reading early).
             biased;
-            failed = stdin_failed.recv(), if stdin_watched => match failed {
-                Some(error) => {
-                    let message = format!(
-                        "reading local stdin failed: {error}; ending the connection without an end of input"
-                    );
-                    report(&mut stderr, &message).await;
-                    return TRANSPORT_FAILURE;
-                }
-                None => stdin_watched = false,
-            },
             frame = incoming.recv() => {
                 let frame = match frame {
                     Some(Ok(frame)) => frame,
@@ -874,6 +866,19 @@ where
                 // so that time is not silence.
                 last_seen = Instant::now();
             }
+            // While the command still runs, a failed local read ends the
+            // connection with no `STDIN_EOF`, so it never sees a clean end of
+            // input.
+            failed = stdin_failed.recv(), if stdin_watched => match failed {
+                Some(error) => {
+                    let message = format!(
+                        "reading local stdin failed: {error}; ending the connection without an end of input"
+                    );
+                    report(&mut stderr, &message).await;
+                    return TRANSPORT_FAILURE;
+                }
+                None => stdin_watched = false,
+            },
             _ = ticker.tick() => {
                 if last_seen.elapsed() > keepalive.timeout {
                     report(&mut stderr, "remote babysit stopped responding").await;
@@ -1758,6 +1763,95 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(!marker.exists(), "the command took a failed read for EOF");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pending until `fail` fires, then fails.
+    struct LateFailingReader {
+        fail: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    impl AsyncRead for LateFailingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::future::Future::poll(std::pin::Pin::new(&mut self.fail), cx)
+                .map(|_| Err(std::io::Error::other("disk on fire")))
+        }
+    }
+
+    /// Takes no bytes until `open` fires, then all of them.
+    struct GatedWriter {
+        open: tokio::sync::oneshot::Receiver<()>,
+        opened: bool,
+    }
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.opened {
+                let open = std::pin::Pin::new(&mut self.open);
+                std::task::ready!(std::future::Future::poll(open, cx)).ok();
+                self.opened = true;
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// An `EXIT` that has already arrived wins over a local stdin failure
+    /// that came after it (say a `head -c 5` that stopped reading early).
+    #[tokio::test]
+    async fn an_exit_already_received_wins_over_a_later_stdin_failure() {
+        let (mut server_end, client_end) = UnixStream::pair().unwrap();
+        let (fail_tx, fail) = tokio::sync::oneshot::channel();
+        let (open_tx, open) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            frame::read_line(&mut server_end).await.unwrap().unwrap();
+            for frame in [Frame::new(STDOUT, b"hello".to_vec()), Frame::exit(0)] {
+                frame::write_frame(&mut server_end, &frame).await.unwrap();
+            }
+            // The client is held writing `hello` while the EXIT arrives and
+            // its stdin then fails; both wait when it goes on.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            fail_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            open_tx.send(()).unwrap();
+            server_end
+        });
+        let mut err = Vec::new();
+        let code = client(
+            client_end,
+            &plain_header("ignored"),
+            Some(LateFailingReader { fail }),
+            GatedWriter {
+                open,
+                opened: false,
+            },
+            &mut err,
+            Keepalive::default(),
+        )
+        .await;
+        drop(server.await.unwrap());
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     }
 
     /// serve's own secrets and settings stay out of the commands it runs.
