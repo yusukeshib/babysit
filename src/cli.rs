@@ -399,8 +399,8 @@ pub enum Command {
             conflicts_with_all = ["follow", "grep", "tail"]
         )]
         until: Option<u64>,
-        /// Replace each complete JSONL line whose leading top-level members
-        /// have every K with exactly the string value V by a marker line
+        /// Replace each complete JSONL line whose leading members (dotted K
+        /// for nested objects) have every K with exactly the string value V by a marker line
         /// `ESC _ babysit-skip:N ESC \` + LF (N = original line length
         /// including its LF). Only members whose key and value are strings
         /// without escapes count; numbers, true, false and null are skipped
@@ -464,8 +464,8 @@ pub enum Command {
         json: bool,
         /// With `--since --raw --json`, add `timestamps`: capture rows
         /// `[start, length, unix_ms]` clipped to the returned raw-byte range
-        /// [--since, offset). With --until, only the rows of that range are
-        /// read
+        /// [--since, offset). Only the sidecar rows of that range are read;
+        /// pair with --until to time a single line.
         #[arg(long, requires_all = ["since", "raw", "json"], conflicts_with_all = ["grep", "follow"])]
         timestamps: bool,
     },

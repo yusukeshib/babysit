@@ -224,9 +224,12 @@ the returned bytes, and `done` that the session had finished (or its worker
 had died) before the read, so nothing follows. While the session runs, a
 trailing truncated UTF-8 char or unterminated ANSI escape is held back until it
 completes; once it has finished, nothing is held back. A CSI run ends at its
-final byte, an OSC at BEL or ST (`ESC \`), and DCS, SOS, PM and APC strings
-(`ESC P`, `ESC X`, `ESC ^`, `ESC _`: sixel, kitty graphics) only at ST; CAN or
-SUB ends any run. An escape run held back for more than 64 MiB (counted from
+final byte, an nF run such as `ESC ( B` at the first byte after its
+intermediates (`0x20`-`0x2f`) in `0x30`-`0x7e`, an OSC at BEL or at the next
+ESC (such as ST's, `ESC \`), and DCS, SOS, PM and APC strings (`ESC P`,
+`ESC X`, `ESC ^`, `ESC _`: sixel, kitty graphics) only at the next ESC (such
+as ST's), as in the terminal parser that decodes text; CAN or SUB ends any
+run. An escape run held back for more than 64 MiB (counted from
 its ESC, the same bound as `expect`'s largest window) is output as it is, so a
 stray escape start such as a program killed mid-write does not stall readers
 or fill their memory. With `--grep`, a line
@@ -248,7 +251,9 @@ clipped to it. Rows from bytes outside that range are never returned, and only
 the part of the sidecar that holds the range is read, so a reader that needs
 the capture time of one line passes `--since` its start and `--until` its end.
 Missing, malformed or non-UTF-8 sidecar rows are skipped; bytes no row covers
-have no capture time.
+have no capture time. The session writes rows in offset order and the read
+relies on it to find the range: a sidecar with out-of-order rows (corruption)
+can lose rows near them.
 
 `--skip-json K=V[,K=V...]` (repeatable, requires `--raw`) elides large JSONL
 lines, such as `agent_end` events or `get_messages` responses of
@@ -262,7 +267,8 @@ $ babysit log -s rpc --raw --since 0 --json \
 A complete line (ending in LF; a CR before it belongs to the line) is replaced
 by the marker line `ESC _ babysit-skip:N ESC \` + LF, where `N` is the byte
 length of the original line including its LF, when it begins (after optional
-whitespace) with `{` and its leading top-level members contain every `K` of one
+whitespace) with `{` and its leading members (dotted `K` for nested objects)
+contain every `K` of one
 flag with exactly the string value `V`. Only the first 1 KiB of a line is read;
 members whose key and value are strings without escapes count, numbers,
 `true`, `false` and `null` are skipped over, and the scan stops at the first

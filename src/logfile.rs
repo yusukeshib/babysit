@@ -17,13 +17,17 @@ const BLOCK: usize = 64 * 1024;
 /// Capture-time rows `[start, length, unix_ms]` of the sidecar at `path`
 /// (`output.timestamps.jsonl`) that overlap raw bytes `[from, to)`, clipped
 /// to that range. The sidecar is optional metadata: a missing or unreadable
-/// one has no rows, and lines that are partial, malformed, not UTF-8, or not
-/// monotonic (starting before the previous row ends) are skipped.
+/// one has no rows, and lines that are partial, malformed or not UTF-8 are
+/// skipped.
 ///
-/// Rows are appended in raw-offset order, so the first row that can overlap
-/// `from` is found by a binary search over the file, and the scan stops at
-/// the first row that starts at or after `to`: the cost depends on the rows
-/// in the range, not on the age of the session.
+/// The session's single writer appends rows in raw-offset order, and this
+/// relies on it: the first row that can overlap `from` is found by a binary
+/// search over the file, and the scan stops at the first row that starts at
+/// or after `to`, so the cost depends on the rows in the range, not on the
+/// age of the session. A sidecar with out-of-order rows (corruption) can lose
+/// rows near them: a probe can land on one and skip past rows that overlap
+/// the range. Within the scan, a row that starts before the previous row
+/// ends is skipped.
 pub(crate) async fn capture_rows(path: PathBuf, from: u64, to: u64) -> Vec<[u64; 3]> {
     tokio::task::spawn_blocking(move || {
         let file = File::open(&path).ok()?;
