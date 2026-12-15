@@ -531,7 +531,7 @@ impl Babysit {
         &self,
         id: &str,
         end: LoopEnd,
-        hub: &OutputHub,
+        hub: &Arc<OutputHub>,
         action_rx: &mut mpsc::UnboundedReceiver<LoopMessage>,
         exit_tx: &watch::Sender<Option<ExitInfo>>,
         attached: &AtomicUsize,
@@ -563,7 +563,7 @@ impl Babysit {
         // observe it (`wait`, `events`, remote clients) read the log next.
         drain_output(&pane, &mut false).await;
         // A log that could not be completed says so before the terminal state.
-        if let Some(problem) = hub.finish_capture() {
+        if let Some(problem) = hub.finish_capture().await {
             let _ = session::write_note(self, id, &format!("babysit: {problem}")).await;
         }
         let (state, exit_code) = if failure.is_some() {

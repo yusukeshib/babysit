@@ -1006,6 +1006,8 @@ async fn stream_raw(
                     Ok(subscription) => {
                         raw.output = subscription.output;
                         raw.replay_end = Some(subscription.snapshot_end);
+                        // Output not yet in the log when it subscribed.
+                        raw.pending = subscription.backlog;
                     }
                     Err(error) => {
                         out.error(&format!("{error:#}")).await;
