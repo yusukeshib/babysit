@@ -2363,11 +2363,31 @@ export interface Progress {
 	agentSettled: number;
 	lastEndWasProcessWait: boolean;
 	/**
-	 * The task's first completing `agent_settled` was seen. The task's answer
+	 * The task's first completing `agent_settled` was seen: one that neither
+	 * parks on a background process nor ends an aborted run. The task's answer
 	 * ends there: later events belong to later messages (for example another
 	 * agent's message to the same session) and are not folded in.
 	 */
 	taskSettled: boolean;
+	/**
+	 * Aborted runs in the task (`agent_settled` with `aborted: true`: an Esc in
+	 * babysit-app or pi, a compaction, another client's `abort`). An abort
+	 * interrupts the task; it does not end it. Whatever run starts next, whoever
+	 * started it, continues the same task.
+	 */
+	interruptions: number;
+	/** The latest run was aborted and no run has started since. */
+	interrupted: boolean;
+	/** A compaction is in progress (`compaction_start` without its end yet). */
+	compacting: boolean;
+	/**
+	 * What resumed the task after each interruption: the first line of the
+	 * first message after it (a user message's text, or a custom message's
+	 * type). The latest RESUMED_BY_MAX are kept.
+	 */
+	resumedBy: string[];
+	/** An interruption is waiting for its first message (see resumedBy). */
+	awaitingResume: boolean;
 	/**
 	 * Session-level observations, kept after the task settled too: whether the
 	 * agent is idle (no run started since its latest `agent_settled`), and its
@@ -2434,6 +2454,11 @@ function emptyProgress(): Progress {
 		agentSettled: 0,
 		lastEndWasProcessWait: false,
 		taskSettled: false,
+		interruptions: 0,
+		interrupted: false,
+		compacting: false,
+		resumedBy: [],
+		awaitingResume: false,
 		sessionIdle: false,
 		running: false,
 		waitingOnProcess: false,
@@ -2472,12 +2497,42 @@ function updateProgressState(progress: Progress): Progress {
 	progress.waitingOnProcess =
 		!progress.running && progress.agentEnds > 0 && progress.lastEndWasProcessWait;
 	// `agent_end` is not final: Pi may still retry, compact-and-retry, or process
-	// queued continuations. `agent_settled` is the authoritative completion event.
-	progress.done =
-		!progress.running &&
-		progress.agentSettled > 0 &&
-		!progress.lastEndWasProcessWait;
+	// queued continuations. `agent_settled` is the authoritative completion event,
+	// unless it parks on a process or ends an aborted run (see taskSettled).
+	progress.done = progress.taskSettled && !progress.running;
 	return progress;
+}
+
+const RESUMED_BY_MAX = 3;
+
+/** "after 2 interruptions; resumed by: "a"; "b"" for a task that was interrupted, else undefined. */
+export function interruptionNote(progress: Pick<Progress, "interruptions" | "resumedBy">): string | undefined {
+	if (progress.interruptions === 0) return undefined;
+	const count = `${progress.interruptions} interruption${progress.interruptions === 1 ? "" : "s"}`;
+	const by = progress.resumedBy.length
+		? progress.resumedBy.map((line) => JSON.stringify(line)).join("; ")
+		: "no new message";
+	return `after ${count}; resumed by: ${by}`;
+}
+
+/**
+ * What an unfinished task is doing, for wait timeouts and babysit_check:
+ * working, waiting on a process, or interrupted (idle or compacting after an
+ * aborted run, or working again after one).
+ */
+export function unfinishedTaskState(
+	progress: Pick<Progress, "running" | "waitingOnProcess" | "interrupted" | "compacting" | "interruptions">,
+): string {
+	if (progress.interrupted && progress.compacting) return "compacting after an interruption (its run was aborted for the compaction; the task is not finished)";
+	if (progress.interrupted) {
+		return "interrupted: its run was aborted (an Esc in babysit-app or pi, a compaction, or another client's abort) " +
+			"and nothing has resumed it yet; the task is not finished";
+	}
+	if (progress.waitingOnProcess) return progress.interruptions > 0 ? "waiting on a background process after an interruption" : "waiting on a background process";
+	if (progress.interruptions > 0) {
+		return `working after ${progress.interruptions} interruption${progress.interruptions === 1 ? "" : "s"}`;
+	}
+	return "working";
 }
 
 function appendProgressLog(progress: Progress, text: string, separate = false): void {
@@ -2580,11 +2635,21 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 				| undefined;
 			// Compact RPC logs omit successful tool_execution_end payloads, but
 			// retain the corresponding toolResult message once.
-			if (message?.role === "user" && progress.firstMessageLine === undefined) {
-				const text = typeof message.content === "string"
+			const firstLine = () => {
+				const text = typeof message?.content === "string"
 					? message.content
-					: (message.content ?? []).find((content) => content.type === "text" && content.text !== undefined)?.text ?? "";
-				progress.firstMessageLine = clip(text.split("\n", 1)[0].replace(/\r$/, ""), 1_000);
+					: (message?.content ?? []).find((content) => content.type === "text" && content.text !== undefined)?.text ?? "";
+				return text.split("\n", 1)[0].replace(/\r$/, "");
+			};
+			if (message?.role === "user" && progress.firstMessageLine === undefined) {
+				progress.firstMessageLine = clip(firstLine(), 1_000);
+			}
+			if (progress.awaitingResume && (message?.role === "user" || message?.role === "custom")) {
+				progress.awaitingResume = false;
+				const customType = (message as { customType?: unknown }).customType;
+				const line = message.role === "user" ? firstLine() : `(${typeof customType === "string" ? customType : "custom"} message)`;
+				progress.resumedBy.push(clip(line, 300));
+				if (progress.resumedBy.length > RESUMED_BY_MAX) progress.resumedBy.splice(0, progress.resumedBy.length - RESUMED_BY_MAX);
 			}
 			if (message?.role === "toolResult" && Array.isArray(message.content)) {
 				for (const block of message.content) {
@@ -2627,6 +2692,13 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 		}
 		case "agent_start":
 			progress.agentStarts++;
+			progress.interrupted = false;
+			break;
+		case "compaction_start":
+			progress.compacting = true;
+			break;
+		case "compaction_end":
+			progress.compacting = false;
 			break;
 		case "agent_end":
 			statusDue = true;
@@ -2638,6 +2710,13 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 		case "agent_settled":
 			statusDue = true;
 			progress.agentSettled++;
+			// An aborted run interrupts the task; whatever run starts next continues it.
+			if (event.aborted === true) {
+				progress.interruptions++;
+				progress.interrupted = true;
+				progress.awaitingResume = true;
+				break;
+			}
 			// A settle that only parks on a background process is not the end.
 			if (progress.agentStarts <= progress.agentEnds && !progress.lastEndWasProcessWait) progress.taskSettled = true;
 			break;
@@ -4064,14 +4143,20 @@ async function terminateAttachedProcessAfterInterrupt(id: string): Promise<WaitO
 	};
 }
 
+/**
+ * Wait for a foreground process. `signal` ends the wait; only `ownerSignal`
+ * (the owning tool call's abort) also ends an attached process. A wait ended
+ * for steering leaves the process running.
+ */
 async function waitForProcessWithLifecycle(
 	id: string,
 	signal: AbortSignal | undefined,
 	lifecycle: ProcessLifecycle,
 	outputSelection?: ProcessOutputSelection,
+	ownerSignal: AbortSignal | undefined = signal,
 ): Promise<WaitOutcome> {
 	const outcome = await waitForExit(id, null, signal, undefined, outputSelection);
-	if (lifecycle !== "attached" || !signal?.aborted || outcome.kind !== "interrupted") {
+	if (lifecycle !== "attached" || !ownerSignal?.aborted || outcome.kind !== "interrupted") {
 		return outcome;
 	}
 	return terminateAttachedProcessAfterInterrupt(id);
@@ -4191,11 +4276,16 @@ async function waitForTask(
 
 		if (prog.done) {
 			const completed = buildSubagentDoneResult(prog);
+			const interrupted = interruptionNote(prog);
 			return {
 				id,
 				kind: "done",
 				ok: completed.ok,
-				text: `Agent ${id} answered (${stats}).\n` +
+				text: `Agent ${id} answered${interrupted ? ` ${interrupted}` : ""} (${stats}).\n` +
+					(interrupted
+						? "Its task was interrupted, so this answer may reply to the message that resumed it rather than finish your task: " +
+							"read it, and resume the task with babysit_send if it is not finished.\n"
+						: "") +
 					// The idle grace is known for an agent this pi launched (with or without a parent).
 					`${startMeta?.reapAfter !== undefined ? `${subagentReuseHint(startMeta.reapAfter)} ` : ""}` +
 					`Follow up or reply with babysit_send { description: "Message the agent", id: "${id}", text }.\n\n${completed.body}`,
@@ -4241,8 +4331,10 @@ async function waitForTask(
 			kind: "timeout",
 			ok: false,
 			text:
-				`⏱ wait timed out; agent ${id} still ` +
-				`${prog.waitingOnProcess ? "waiting on a background process" : "working"} (${stats}).`,
+				`⏱ wait timed out; agent ${id} still ${unfinishedTaskState(prog)} (${stats}).` +
+				(prog.interrupted && !prog.compacting
+					? ` Resume it with babysit_send { description: "Resume the agent", id: "${id}", text } (it continues the same task), or stop it with babysit_kill.`
+					: ""),
 			status: st,
 			progress: prog,
 		});
@@ -5086,16 +5178,23 @@ export function prepareBabysitRunArguments(args: unknown): unknown {
 
 /**
  * How `babysit_send` delivers text to an agent. An agent started here gets a
- * new task only once its current task settled. A reference has no task of ours
- * to protect: idle means a new prompt, streaming means steering.
+ * new task only once its current task settled. Its interrupted task (an
+ * aborted run, the agent idle and not compacting) is resumed by `auto` with a
+ * prompt that continues the same task: steering would only queue on an idle
+ * agent. A reference has no task of ours to protect: idle means a new prompt,
+ * streaming means steering.
  */
 export function resolveSubagentSendMode(
 	requested: "auto" | "steer" | "task",
 	streaming?: boolean,
 	currentTaskDone?: boolean,
 	reference = false,
-): { mode: "steer" | "task" } | { error: "busy" | "unknown" | "unsettled" } {
+	currentTaskInterrupted = false,
+): { mode: "steer" | "task" | "resume" } | { error: "busy" | "unknown" | "unsettled" | "interrupted" } {
 	if (requested === "steer") return { mode: "steer" };
+	if (!reference && currentTaskInterrupted && streaming === false && currentTaskDone === false) {
+		return requested === "auto" ? { mode: "resume" } : { error: "interrupted" };
+	}
 	if (reference) {
 		if (requested === "auto") return { mode: streaming === false ? "task" : "steer" };
 		if (streaming === true) return { error: "busy" };
@@ -5393,8 +5492,9 @@ export default function (pi: ExtensionAPI) {
 			if (session.state === "running" && !progress.done) continue;
 
 			const offset = meta.promptOffset ?? 0;
+			const interrupted = interruptionNote(progress);
 			const summary = progress.done
-				? `task settled; ${progress.turns} turns, ${progress.toolCallCount} tools, $${progress.cost.toFixed(4)}`
+				? `task settled${interrupted ? ` ${interrupted} (the answer may reply to that message rather than finish your task)` : ""}; ${progress.turns} turns, ${progress.toolCallCount} tools, $${progress.cost.toFixed(4)}`
 				: `worker ${session.state} with exit code ${session.exit_code ?? "?"}; partial usage $${progress.cost.toFixed(4)}`;
 			ready.push({ id: session.id, offset, state: session.state, summary, description: meta.description });
 		}
@@ -5817,7 +5917,9 @@ export default function (pi: ExtensionAPI) {
 			),
 			foreground: Type.Optional(
 				Type.Boolean({
-					description: "Process or subagent: wait for completion and return the result in this tool call.",
+					description:
+						"Process or subagent: wait for completion and return the result in this tool call. " +
+						"A steering message queued meanwhile returns it early; the session keeps running and its end is notified.",
 				}),
 			),
 			lifecycle: Type.Optional(
@@ -6000,16 +6102,58 @@ export default function (pi: ExtensionAPI) {
 					// the same deadline here races its terminal-state write and can return a
 					// false "still running" result at the boundary, so wait for the
 					// supervisor's definitive exit instead.
-					let outcome = await waitForProcessWithLifecycle(res.id, _signal, lifecycle, outputSelection);
+					// Steering is delivered only after this call returns: like babysit_wait,
+					// return early when it is queued. The process keeps running in the
+					// background (the abandoned wait re-arms its exit notification).
+					const interruption = interruptOnSteering(_signal, () => steering.pending(ctx));
+					let outcome: WaitOutcome;
 					let retried = false;
-					if (params.retryOnWorkerDeath && outcome.status?.state === "dead" && outcome.status.exit_code == null) {
-						const retry = await spawnProcess(spawnOpts);
-						if (!("error" in retry)) {
-							res = retry;
-							retried = true;
-							announce(res.id, "process");
-							outcome = await waitForProcessWithLifecycle(res.id, _signal, lifecycle, outputSelection);
+					try {
+						outcome = await waitForProcessWithLifecycle(res.id, interruption.signal, lifecycle, outputSelection, _signal);
+						if (params.retryOnWorkerDeath && outcome.status?.state === "dead" && outcome.status.exit_code == null) {
+							const retry = await spawnProcess(spawnOpts);
+							if (!("error" in retry)) {
+								res = retry;
+								retried = true;
+								announce(res.id, "process");
+								outcome = await waitForProcessWithLifecycle(res.id, interruption.signal, lifecycle, outputSelection, _signal);
+							}
 						}
+					} finally {
+						interruption.dispose();
+					}
+					if (outcome.kind === "interrupted" && interruption.steered() && !_signal?.aborted) {
+						// It may have exited meanwhile: then report the exit as usual.
+						if ((await statusOf(res.id))?.state !== "running") {
+							const probed = await waitForExit(res.id, null, _signal, undefined, outputSelection);
+							if (probed.kind !== "interrupted") outcome = probed;
+						}
+					}
+					if (outcome.kind === "interrupted" && interruption.steered() && !_signal?.aborted) {
+						if (ctx.hasUI) await refreshStatus(ctx);
+						// A parked start (details.status "started" and the marker), so a run
+						// that ends now is not taken for the end of the task.
+						return {
+							content: [{
+								type: "text",
+								text:
+									`${retried ? "Retried once after external worker death.\n" : ""}` +
+									`Process ${res.id} keeps running in the background. ${NOTIFY_MARKER}\n` +
+									"The foreground wait ended early: a steering message is pending and will be delivered before your next model call. " +
+									"Read and follow it. You are told when the process exits; call babysit_wait only if the steering still needs its result.\n" +
+									`Log: ${logPath(res.id)}`,
+							}],
+							details: {
+								id: res.id,
+								kind: "process",
+								command: params.command,
+								logPath: logPath(res.id),
+								description,
+								retried,
+								steeringPending: true,
+								status: "started" satisfies DisplayStatus,
+							},
+						};
 					}
 					if (ctx.hasUI) await refreshStatus(ctx);
 					return {
@@ -6148,7 +6292,31 @@ export default function (pi: ExtensionAPI) {
 				description,
 			};
 			if (params.foreground || !ctx.hasUI) {
-				const outcome = await waitForTask(res.id, null, _signal);
+				const interruption = interruptOnSteering(_signal, () => steering.pending(ctx));
+				let outcome: WaitOutcome;
+				try {
+					outcome = await waitForTask(res.id, null, interruption.signal);
+				} finally {
+					interruption.dispose();
+				}
+				if (outcome.kind === "interrupted" && interruption.steered() && !_signal?.aborted) {
+					outcome = await probeAfterSteering(outcome, _signal);
+				}
+				if (outcome.kind === "interrupted" && interruption.steered() && !_signal?.aborted) {
+					// The agent works on; its settle is reported like a background start's.
+					if (ctx.hasUI) await refreshStatus(ctx);
+					return {
+						content: [{
+							type: "text",
+							text:
+								`Agent started (id: ${res.id})${host ? ` on ${host}` : ""} and keeps working on its own. ` +
+								"The foreground wait ended early: a steering message is pending and will be delivered before your next model call. " +
+								"Read and follow it. You are told when the agent settles; " +
+								`read its answer with babysit_wait { description: "Read the agent's answer", id: "${res.id}" } if you need it.`,
+						}],
+						details: { ...agentDetails, steeringPending: true, status: "started" satisfies DisplayStatus },
+					};
+				}
 				collectSubagentOutcome(outcome);
 				if (ctx.hasUI) await refreshStatus(ctx);
 				return {
@@ -6413,13 +6581,20 @@ export default function (pi: ExtensionAPI) {
 			if (st.state === "running") {
 				const el = elapsedOf(params.id);
 				if (el) header += ` elapsed=${el}`;
+				const interrupted = interruptionNote(prog);
 				header += prog.done
-					? " · task-complete (idle — follow-up via babysit_send, or babysit_kill)"
-					: prog.waitingOnProcess
-						? " · waiting-on-background-process"
-						: windowEmpty && latest?.idle
-							? " · idle (follow-up via babysit_send, or babysit_kill)"
-							: " · working";
+					? ` · task-complete${interrupted ? ` ${interrupted}` : ""} (idle — follow-up via babysit_send, or babysit_kill)`
+					: prog.interrupted && !prog.compacting
+						? " · interrupted (idle after an aborted run; the task is not finished — resume via babysit_send, or babysit_kill)"
+						: prog.interrupted
+							? " · compacting after an interruption"
+							: prog.waitingOnProcess
+								? " · waiting-on-background-process"
+								: windowEmpty && latest?.idle
+									? " · idle (follow-up via babysit_send, or babysit_kill)"
+									: prog.interruptions > 0
+										? ` · ${unfinishedTaskState(prog)}`
+										: " · working";
 			}
 			if (st.exit_code != null) header += ` exit_code=${st.exit_code}`;
 			header += ` turns=${prog.turns} calls=${prog.modelCalls} tools=${prog.toolCallCount}`;
@@ -6602,7 +6777,7 @@ export default function (pi: ExtensionAPI) {
 			// start) has no task of ours to protect or join (see below).
 			const reference = !startedHere(meta);
 			const text = withSenderLine(params.text, await senderIdentity(ctx));
-			let mode = params.mode ?? "auto";
+			let mode: "auto" | "steer" | "task" | "resume" = params.mode ?? "auto";
 			let currentTaskDone: boolean | undefined;
 			if (mode === "auto" || mode === "task") {
 				// A prompt sent while the current run is streaming can queue behind that
@@ -6611,21 +6786,28 @@ export default function (pi: ExtensionAPI) {
 				// steering when state is unknown, while an explicit task fails closed.
 				const gs = await sendRpc(params.id, { type: "get_state" });
 				let streaming: boolean | undefined;
+				let compacting = false;
 				let stateOffset: number | undefined;
 				if (!("error" in gs)) {
 					const r = await rpcResponse(params.id, gs, "get_state", "10s");
 					if (r.ok) {
-						streaming = Boolean((r.data as { isStreaming?: boolean })?.isStreaming);
+						const state = r.data as { isStreaming?: boolean; isCompacting?: boolean } | undefined;
+						streaming = Boolean(state?.isStreaming);
+						compacting = state?.isCompacting === true;
 						stateOffset = r.offset;
 					}
 				}
 				await ensureTaskProgress(params.id, "running", stateOffset);
+				let interrupted = false;
 				try {
-					currentTaskDone = taskProgressOf(params.id).progress.done;
+					const progress = taskProgressOf(params.id).progress;
+					currentTaskDone = progress.done;
+					// A compacting agent rejects prompts: steering waits for the run after it.
+					interrupted = progress.interrupted && !progress.compacting && !compacting;
 				} catch {
 					/* fail closed below rather than replacing unknown task state */
 				}
-				const resolved = resolveSubagentSendMode(mode, streaming, currentTaskDone, reference);
+				const resolved = resolveSubagentSendMode(mode, streaming, currentTaskDone, reference, interrupted);
 				if ("error" in resolved) {
 					return {
 						content: [{
@@ -6634,7 +6816,9 @@ export default function (pi: ExtensionAPI) {
 								? `Subagent ${params.id} is still streaming; use mode \"steer\" or wait for the current task to settle before starting another task.`
 								: resolved.error === "unsettled"
 									? `Subagent ${params.id} has not settled its current task (it may be parked on a background process); wait for completion before starting another task.`
-									: `Could not verify that subagent ${params.id} is idle and settled; retry with mode \"task\" after checking its state.`,
+									: resolved.error === "interrupted"
+										? `Subagent ${params.id}'s task was interrupted (its run was aborted) and is not finished; a message to it continues that task. Send it with mode "auto" to resume the task with your instructions, or babysit_kill the agent.`
+										: `Could not verify that subagent ${params.id} is idle and settled; retry with mode \"task\" after checking its state.`,
 						}],
 						isError: true,
 						details: { mode: "task" },
@@ -6649,6 +6833,7 @@ export default function (pi: ExtensionAPI) {
 			const taskStartedAt = Date.now();
 			const deadlineAt = subagentDeadline(meta);
 			const timeNote = mode === "task" ? subagentTimeNote(deadlineAt, meta.timeoutMs, taskStartedAt) : null;
+			// "resume" continues the interrupted task: a prompt that keeps the task window.
 			const cmd =
 				mode === "steer"
 					? { type: "steer", message: text }
@@ -6703,7 +6888,9 @@ export default function (pi: ExtensionAPI) {
 								? `Message ${mode === "steer" ? "queued as steering (the agent is busy)" : "sent"} to ${params.id} — you are told when it settles; read its answer with babysit_wait if you need it.`
 								: mode === "steer"
 									? `Steering queued for ${params.id} (delivered between turns; a babysit_wait it is blocked in returns early).`
-									: `New task started on ${params.id} — you are told when it settles; read its answer with babysit_wait if you need it.`,
+									: mode === "resume"
+										? `Message sent to ${params.id}: it resumes its interrupted task (the same task) — you are told when it settles; read its answer with babysit_wait if you need it.`
+										: `New task started on ${params.id} — you are told when it settles; read its answer with babysit_wait if you need it.`,
 					},
 				],
 				details: { mode, kind: "subagent" },

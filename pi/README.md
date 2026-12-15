@@ -119,7 +119,7 @@ of that call.
 | ---- | ------------ |
 | `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`/`host`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start an agent (`description`, `profile: "subagent"`, `task`, optional `host`/`name`/`model`/`tools`/`timeout`/`reapAfter`/budget fields/`noParent`): it records this pi as its parent unless `noParent: true`, and its answer is optional to read with `babysit_wait`. Subagent `continueAfterStart: true` is accepted as a compatibility alias for the default background behavior. Quick commands return inline; longer process runs notify in the background |
 | `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead, and `scope: "hosts"` lists this machine and every babysit host with its label, description and current usage. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; an agent shows the progress of this pi's task with it and the [latest answer](#an-agents-latest-answer) of its most recent settled task, whoever asked; `maxBytes` overrides the 4 KB default up to 24 KB |
-| `babysit_send` | Process: type `text` / press `keys` into the PTY. Agent: every message starts with your sender line. An agent started here: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state. Any other agent (optional `host`): a prompt when it is idle or steering while it streams |
+| `babysit_send` | Process: type `text` / press `keys` into the PTY. Agent: every message starts with your sender line. An agent started here: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); `auto` resumes an interrupted (aborted) task with a prompt that continues it; explicit task mode rejects busy, parked, interrupted, or unknown state. Any other agent (optional `host`): a prompt when it is idle or steering while it streams |
 | `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), agent task completion or answer; `latest: true` returns an agent's [latest answer](#an-agents-latest-answer), whoever asked. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
 | `babysit_kill` | Terminate a session (optional `host`), verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself |
 
@@ -561,9 +561,13 @@ keep running and their completion is still reported automatically; multi-waits
 still report sessions that finished before the steering arrived. Queued
 follow-up messages do not interrupt a wait because Pi delivers them only after
 the agent stops. A parent waiting on a subagent is not interrupted by steering
-sent to that subagent; only the steered agent's own waits return. Other
-long-running tool calls, including `babysit_run { foreground: true }`, are not
-interrupted and still deliver steering when they finish.
+sent to that subagent; only the steered agent's own waits return. A
+`babysit_run { foreground: true }` wait returns early the same way: the process
+(or agent) keeps running in the background and is not terminated, even with
+lifecycle `attached`; its exit (or settle) is notified once, as for a
+background start, and the result carries `[notify-on-exit]` so a run that ends
+now is parked, not taken for the end of the task. Other long-running tool calls
+are not interrupted and still deliver steering when they finish.
 
 No agent is terminated because another agent or pi ended. A real Pi quit
 terminates only processes started here that would otherwise never end, and
@@ -637,6 +641,22 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   assistant note without defeating parked detection. Per-task byte offsets
   scope check/wait to the CURRENT task, and appended log bytes are parsed
   incrementally, which keeps follow-up tasks efficient.
+- **Interrupted task**: an `agent_settled` with `aborted: true` (an Esc in
+  babysit-app or pi, which also clears queued steering; `compact_context`,
+  whose compaction aborts the run; any client's RPC `abort`) interrupts the
+  task without ending it. No settle notice is sent, `babysit_wait` keeps
+  waiting (a timeout says the agent is interrupted, compacting after an
+  interruption, or working after one), and `babysit_check` shows the state.
+  Whatever run starts next, whoever started it (the user's message after the
+  Esc, the compaction's continuation, this pi's message), continues the same
+  task; the task ends at its first settle that is not aborted. That answer is
+  labeled "answered after N interruption(s); resumed by: …" with the first
+  line of the message that resumed it, because it may reply to that message
+  rather than finish the task. `babysit_send` (mode `auto`) to an idle
+  interrupted agent sends a prompt that resumes the same task; `mode: "task"`
+  is refused until the task ends. An interrupted agent that nothing resumes
+  is reaped after its idle grace like a finished one (not while it
+  compacts), and its starter reports that it exited before completing.
 
 Every agent runs `self-reap.ts` (installed by pi-babysit in the agent when
 `PI_BABYSIT_SUBAGENT=1`), which exits an idle finished agent after a
@@ -659,7 +679,8 @@ pi that started them has ended. The starter hands the limits over in the environ
 `PI_BABYSIT_MAX_TOOL_CALLS`, `PI_BABYSIT_MAX_USAGE_TOKENS`); its poller no
 longer watches them. A task starts with each prompt (the first task, or a
 follow-up task from anyone) and ends when it settles without parking on a
-background process; budgets count its turns, tool calls, reported cost and
+background process and without being aborted (a run after an abort continues
+the task with the same counters); budgets count its turns, tool calls, reported cost and
 usage tokens, the same numbers check/wait show.
 `maxUsageTokens` counts cumulative input, output, and cache-token usage, so
 size it above the worker's initial context and expected calls. At 80% of a

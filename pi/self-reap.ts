@@ -157,18 +157,48 @@ export default function (pi: ExtensionAPI) {
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let lastEndWasParked = false;
+	/** Settled (not parked) and no run started since: the reap is due after the grace. */
+	let idle = false;
+	let compacting = false;
 	const cancel = () => {
 		if (timer) {
 			clearTimeout(timer);
 			timer = undefined;
 		}
 	};
+	const arm = () => {
+		cancel();
+		if (!idle || compacting) return;
+		timer = setTimeout(() => {
+			// In RPC mode ctx.shutdown() only sets a flag that is checked on the next
+			// command or agent_settled event. An already-idle worker receives neither,
+			// so it would remain alive indefinitely. At this point the grace elapsed,
+			// the agent is settled, and parked turns were excluded; exit cleanly.
+			process.exit(0);
+		}, graceMs);
+		timer.unref?.();
+	};
 
 	// A new task/turn is starting — the subagent is wanted again. Stand down.
 	pi.on("before_agent_start", () => {
 		cancel();
+		idle = false;
 		lastEndWasParked = false;
 	});
+
+	// A compaction (compact_context aborts the run first, then compacts and
+	// continues) is work: no reap while it runs. After it, an agent still idle
+	// gets a fresh grace.
+	pi.on("session_before_compact", () => {
+		compacting = true;
+		cancel();
+	});
+	const compactionOver = () => {
+		compacting = false;
+		arm();
+	};
+	pi.on("session_compact", compactionOver);
+	pi.on("session_compact_failed", compactionOver);
 
 	pi.on("agent_end", (event) => {
 		const messages = (event as { messages?: ParkedMessage[] }).messages;
@@ -176,17 +206,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// agent_end can precede automatic retries, compaction retries, and queued
-	// continuations. Start the grace timer only once Pi is truly settled.
+	// continuations. Start the grace timer only once Pi is truly settled. An
+	// aborted run that nothing resumes (an Esc left alone) is reaped like a
+	// finished one; its starter reports that the agent exited mid-task.
 	pi.on("agent_settled", () => {
-		cancel();
-		if (lastEndWasParked) return;
-		timer = setTimeout(() => {
-			// In RPC mode ctx.shutdown() only sets a flag that is checked on the next
-			// command or agent_settled event. An already-idle worker receives neither,
-			// so it would remain alive indefinitely. At this point the grace elapsed,
-			// the task is settled, and parked turns were excluded above; exit cleanly.
-			process.exit(0);
-		}, graceMs);
-		timer.unref?.();
+		idle = !lastEndWasParked;
+		arm();
 	});
 }
