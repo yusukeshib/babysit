@@ -483,7 +483,9 @@ impl Babysit {
                 return unwritten(error, false);
             }
         };
-        let response = exchange(stream, &id, &req).await?;
+        // A reply that does not come in time leaves the outcome unknown: no
+        // JSON, as for a lost connection.
+        let response = exchange(stream, &id, &req, req.reply_timeout()).await?;
         let report = keyed_report(&id, &key, response);
         if json {
             println!("{}", report.json);
@@ -1321,6 +1323,8 @@ async fn operate(bs: &Babysit, id: &str, req: &Request, action: &str) -> Result<
         Ok(r) => Err(anyhow!(
             r.error.unwrap_or_else(|| format!("{action} failed"))
         )),
+        // A worker that does not answer is not gone.
+        Err(e) if e.is::<NoReply>() => Err(e.context(format!("cannot {action}"))),
         Err(e) => Err(dead_worker_error(bs, id, action, e).await),
     }
 }
@@ -1445,7 +1449,10 @@ async fn expect_screen(
         // Checked before looking: the screen of a session that had already
         // finished is its final frame.
         let finished = finish_state(bs, id).await;
-        let text = current_screen_text(bs, id).await;
+        // A worker that does not answer must not hold the poll past the
+        // deadline: the screen is then rendered from the log.
+        let left = deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
+        let text = current_screen_text(bs, id, left).await;
         if let Some(m) = re.find(&text) {
             print_match(json, m.as_str(), None)?;
             return Ok(0);
@@ -1464,15 +1471,16 @@ async fn expect_screen(
     }
 }
 
-/// Fetch the current rendered screen as plain text. Prefers the live worker;
-/// falls back to replaying the on-disk log through a fresh parser when the
-/// worker is gone.
-async fn current_screen_text(bs: &Babysit, id: &str) -> String {
+/// Fetch the current rendered screen as plain text. Prefers the live worker,
+/// asked for at most `limit`; falls back to replaying the on-disk log through
+/// a fresh parser when the worker is gone or does not answer in time.
+async fn current_screen_text(bs: &Babysit, id: &str, limit: Option<Duration>) -> String {
     let req = Request::Screenshot {
         format: ShotFormat::Plain,
         trim: false,
     };
-    let data = match request(bs, id, &req).await {
+    let limit = limit.map_or(req.reply_timeout(), |limit| limit.min(req.reply_timeout()));
+    let data = match request_within(bs, id, &req, limit).await {
         Ok(r) if r.ok => r.data,
         _ => {
             let bytes = tokio::fs::read(bs.output_log_path(id))
@@ -1490,33 +1498,89 @@ async fn current_screen_text(bs: &Babysit, id: &str) -> String {
 }
 
 /// Open a short-lived connection to the session's control socket, send a single
-/// JSON request, and parse the JSON response.
+/// JSON request, and parse the JSON response. Bounded: a worker that does not
+/// answer within [`Request::reply_timeout`] fails it with [`NoReply`].
 pub(crate) async fn request(bs: &Babysit, id: &str, req: &Request) -> Result<Response> {
     // ~1s: covers fork+exec+tokio+PTY spawn before the worker binds, without
     // hanging on a truly absent worker.
     let stream = attach::connect_session(bs, id, Duration::from_secs(1))
         .await?
         .stream(id)?;
-    exchange(stream, id, req).await
+    exchange(stream, id, req, req.reply_timeout()).await
 }
 
-/// Send one request on a connected control socket and read its response.
-async fn exchange(mut stream: tokio::net::UnixStream, id: &str, req: &Request) -> Result<Response> {
-    let mut bytes = serde_json::to_vec(req)?;
-    bytes.push(b'\n');
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
-
-    let mut br = BufReader::new(stream);
-    let mut line = String::new();
-    if br.read_line(&mut line).await? == 0 {
-        return Err(anyhow!(
-            "session {id} closed the connection without a response"
-        ));
+/// [`request`], connection included, within `limit` (and its own bound).
+async fn request_within(
+    bs: &Babysit,
+    id: &str,
+    req: &Request,
+    limit: Duration,
+) -> Result<Response> {
+    match tokio::time::timeout(limit, request(bs, id, req)).await {
+        Ok(result) => result,
+        Err(_) => Err(NoReply {
+            id: id.to_string(),
+            after: limit,
+        }
+        .into()),
     }
-    let resp: Response = serde_json::from_str(line.trim())
-        .with_context(|| format!("invalid response from session {id}"))?;
-    Ok(resp)
+}
+
+/// A worker that took the request (or may have) did not answer in time: it
+/// may be stopped or wedged. Its outcome is unknown.
+#[derive(Debug)]
+pub(crate) struct NoReply {
+    id: String,
+    after: Duration,
+}
+
+impl std::fmt::Display for NoReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session {} did not answer within {:.1}s (its worker may be stopped or \
+             busy); the outcome is unknown",
+            self.id,
+            self.after.as_secs_f64()
+        )
+    }
+}
+
+impl std::error::Error for NoReply {}
+
+/// Send one request on a connected control socket and read its response,
+/// within `limit` for both.
+async fn exchange(
+    mut stream: tokio::net::UnixStream,
+    id: &str,
+    req: &Request,
+    limit: Duration,
+) -> Result<Response> {
+    let io = async {
+        let mut bytes = serde_json::to_vec(req)?;
+        bytes.push(b'\n');
+        stream.write_all(&bytes).await?;
+        stream.flush().await?;
+
+        let mut br = BufReader::new(stream);
+        let mut line = String::new();
+        if br.read_line(&mut line).await? == 0 {
+            return Err(anyhow!(
+                "session {id} closed the connection without a response"
+            ));
+        }
+        let resp: Response = serde_json::from_str(line.trim())
+            .with_context(|| format!("invalid response from session {id}"))?;
+        Ok(resp)
+    };
+    match tokio::time::timeout(limit, io).await {
+        Ok(result) => result,
+        Err(_) => Err(NoReply {
+            id: id.to_string(),
+            after: limit,
+        }
+        .into()),
+    }
 }
 
 /// Map a key name to the bytes a terminal sends for it. Names are
@@ -1630,6 +1694,21 @@ mod tests {
         keyed_report, last_visible_line, truncate_cols, worker_predates_send_keys,
     };
     use crate::control::{Request, Response};
+
+    /// A worker that accepts the request but never answers (stopped,
+    /// wedged) fails the exchange at its bound instead of hanging it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_request_times_out() {
+        let (client, _server) = tokio::net::UnixStream::pair().unwrap();
+        let limit = std::time::Duration::from_secs(3);
+        let started = tokio::time::Instant::now();
+        let error = super::exchange(client, "s", &Request::Status, limit)
+            .await
+            .unwrap_err();
+        assert!(error.is::<super::NoReply>(), "{error:#}");
+        assert!(error.to_string().contains("did not answer"), "{error:#}");
+        assert_eq!(started.elapsed(), limit);
+    }
 
     /// Every answer a worker gives a keyed send maps to one JSON object.
     #[test]

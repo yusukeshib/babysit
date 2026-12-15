@@ -608,6 +608,24 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The context of a failure to start the command itself (finding and
+/// executing the program), as opposed to babysit's own setup around it (the
+/// log, the PTY), so callers can tell them apart with `downcast_ref`.
+#[derive(Debug)]
+pub struct StartError(String);
+
+impl StartError {
+    fn new(cmd: &[String]) -> Self {
+        Self(format!("spawning {cmd:?}"))
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ExitInfo {
     pub code: Option<i32>,
@@ -676,7 +694,7 @@ impl Pane {
             let spawned = pair
                 .slave
                 .spawn_command(builder)
-                .with_context(|| format!("spawning {:?}", cmd))?;
+                .with_context(|| StartError::new(cmd))?;
             // Drop slave — the child has it. Keeping it open in the parent
             // prevents EOF on master read when the child exits.
             drop(pair.slave);
@@ -704,8 +722,9 @@ impl Pane {
             master = Some(Mutex::new(pair.master));
             child = spawned;
         } else {
-            use std::process::{Command, Stdio};
-            let mut c = Command::new(&cmd[0]);
+            use std::process::Stdio;
+            // Without the worker's private environment and stray descriptors.
+            let mut c = crate::run::child_command(&cmd[0]);
             c.args(&cmd[1..]);
             if let Ok(cwd) = std::env::current_dir() {
                 c.current_dir(cwd);
@@ -713,7 +732,6 @@ impl Pane {
             for (k, v) in extra_env {
                 c.env(k, v);
             }
-            c.env_remove(crate::run::WORKER_ENV_VAR);
             c.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -725,7 +743,7 @@ impl Pane {
                 use std::os::unix::process::CommandExt;
                 c.process_group(0);
             }
-            let mut spawned = c.spawn().with_context(|| format!("spawning {:?}", cmd))?;
+            let mut spawned = c.spawn().with_context(|| StartError::new(cmd))?;
             let stdio = (
                 spawned.stdin.take(),
                 spawned.stdout.take(),
