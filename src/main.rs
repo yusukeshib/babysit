@@ -38,52 +38,30 @@ async fn run() -> Result<()> {
         let _ = signal(Signal::SIGPIPE, SigHandler::SigDfl);
     }
 
-    // Short wrap forms: `babysit [-d] -- <cmd> [args…]`. Handled before clap
-    // so that `babysit listt` (a typo of `list`) goes through clap and gets a
-    // proper "did you mean 'list'?" error instead of silently being treated
-    // as a wrap of the non-existent command `listt`.
-    let raw: Vec<String> = std::env::args().collect();
-    let short = match raw.get(1).map(String::as_str) {
-        Some("--") => Some((false, 2)),
-        Some("-d") | Some("--detach") if raw.get(2).map(String::as_str) == Some("--") => {
-            Some((true, 3))
-        }
-        _ => None,
-    };
-    if let Some((detach, start)) = short {
-        let cmd: Vec<String> = raw[start..].to_vec();
-        if cmd.is_empty() {
-            eprintln!("babysit: empty command after `--`");
+    // Arguments are text: commands, ids and patterns are handled as UTF-8
+    // throughout, so anything else is a usage error rather than a panic in
+    // `std::env::args`.
+    let raw = match utf8_args(std::env::args_os()) {
+        Ok(raw) => raw,
+        Err(arg) => {
+            eprintln!("babysit: arguments must be valid UTF-8: {arg:?}");
             std::process::exit(2);
         }
-        if !detach {
-            // The foreground form attaches.
-            babysit::run::catch_sigpipe();
+    };
+    // Short wrap forms `babysit [-d] -- <cmd> [args…]` are rewritten to
+    // `run` and parsed like it, so they behave exactly the same. Recognized
+    // only by their exact prefix, so that `babysit listt` (a typo of `list`)
+    // still gets clap's "did you mean 'list'?" error instead of being treated
+    // as a wrap of the non-existent command `listt`.
+    let raw = match expand_shorthand(raw) {
+        Ok(raw) => raw,
+        Err(message) => {
+            eprintln!("babysit: {message}");
+            std::process::exit(2);
         }
-        let bs = Babysit::from_home()?;
-        let code = bs
-            .run_with_environment(
-                cmd,
-                None,
-                detach,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-                Vec::new(),
-                env_namespace(),
-                env_parent(),
-                None,
-            )
-            .await?;
-        std::process::exit(code);
-    }
+    };
 
-    let cli = cli::Cli::parse();
+    let cli = cli::Cli::parse_from(&raw);
 
     if matches!(cli.command, cli::Command::RemoteInfo) {
         return remote::print_info();
@@ -655,6 +633,33 @@ async fn run() -> Result<()> {
     }
 }
 
+/// The arguments as UTF-8, or the first one that is not.
+fn utf8_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Vec<String>, std::ffi::OsString> {
+    args.into_iter().map(|arg| arg.into_string()).collect()
+}
+
+/// Rewrite `babysit [-d|--detach] -- <cmd>…` to `babysit run [--detach] --
+/// <cmd>…`; other argument lists are returned as they are.
+fn expand_shorthand(raw: Vec<String>) -> Result<Vec<String>, &'static str> {
+    let (detach, start) = match raw.get(1).map(String::as_str) {
+        Some("--") => (false, 2),
+        Some("-d" | "--detach") if raw.get(2).map(String::as_str) == Some("--") => (true, 3),
+        _ => return Ok(raw),
+    };
+    if raw.len() <= start {
+        return Err("empty command after `--`");
+    }
+    let mut args = vec![raw[0].clone(), "run".to_string()];
+    if detach {
+        args.push("--detach".to_string());
+    }
+    args.push("--".to_string());
+    args.extend_from_slice(&raw[start..]);
+    Ok(args)
+}
+
 /// Whether a remote `run` failed because that babysit predates `--parent`
 /// (clap's error for an unknown flag).
 fn rejects_parent_flag(stderr: &[u8]) -> bool {
@@ -711,7 +716,51 @@ fn env_namespace() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_parent;
+    use super::{expand_shorthand, resolve_parent, utf8_args};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn the_shorthand_is_rewritten_to_run() {
+        assert_eq!(
+            expand_shorthand(args(&["babysit", "--", "sh", "-c", "tty"])),
+            Ok(args(&["babysit", "run", "--", "sh", "-c", "tty"]))
+        );
+        for detach in ["-d", "--detach"] {
+            assert_eq!(
+                expand_shorthand(args(&["babysit", detach, "--", "ls", "--"])),
+                Ok(args(&["babysit", "run", "--detach", "--", "ls", "--"]))
+            );
+        }
+        assert!(expand_shorthand(args(&["babysit", "--"])).is_err());
+        assert!(expand_shorthand(args(&["babysit", "-d", "--"])).is_err());
+        // Anything else is left to clap.
+        for other in [
+            &["babysit", "listt"][..],
+            &["babysit", "-d", "ls"],
+            &["babysit", "run", "--", "ls"],
+            &["babysit"],
+        ] {
+            assert_eq!(expand_shorthand(args(other)), Ok(args(other)));
+        }
+    }
+
+    #[test]
+    fn non_utf8_arguments_are_reported() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(b"a\xffb".to_vec());
+        assert_eq!(
+            utf8_args([OsString::from("babysit"), bad.clone()]),
+            Err(bad)
+        );
+        assert_eq!(
+            utf8_args([OsString::from("babysit"), OsString::from("ls")]),
+            Ok(args(&["babysit", "ls"]))
+        );
+    }
 
     #[test]
     fn no_parent_ignores_the_inherited_session() {
