@@ -112,6 +112,13 @@ dials the peer, so it must run on the client too.
   (`rebound it`). (Before 0.39.6, the node's direct UDP path stopped for
   good, usually right after a peer on the same LAN restarted: this Mac could
   no longer reach LAN peers until its serve restarted.)
+- **DERP relay drops:** when a relay region's connection fails (for
+  example `Connection reset by peer` after a network change), the node logs
+  `derp connection failed; reconnecting` and reconnects after a backoff of
+  1 second doubling up to 30 seconds. (Before 0.44.1, the region stayed
+  disconnected until serve restarted. Peers whose home relay was in that
+  region stayed reachable only while a direct path to them lasted, so
+  hosts that other nodes could still reach timed out from this node.)
 - **Compression:** command output is sent zstd-compressed (flushed per
   chunk, so streamed output such as `attach` and `log --follow` arrives
   without delay) when both ends run 0.24 or later; older peers on either
