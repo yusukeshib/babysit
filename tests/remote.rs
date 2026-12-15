@@ -284,8 +284,13 @@ async fn foreground_run_reconnects_without_duplicate_output_or_process_restart()
     .await;
 }
 
+/// The detach hotkey is read from a terminal only, so this attach runs in a
+/// PTY.
 #[tokio::test(flavor = "multi_thread")]
 async fn detach_sequence_works_while_waiting_to_reconnect() {
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
     let serve = FakeServe::start("rdet", Fault::CutFirstBridgeAfterOutput);
     blocking(move || {
         let id = started_id(&serve.cli(&[
@@ -299,38 +304,53 @@ async fn detach_sequence_works_while_waiting_to_reconnect() {
             "-c",
             "printf A; sleep 2",
         ]));
-        let mut child = serve
-            .command()
-            .args(["--host", HOST, "attach", "-s", &id])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let pair = NativePtySystem::default()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .unwrap();
-        let stderr_pipe = child.stderr.take().unwrap();
-        let (notice_tx, notice_rx) = std::sync::mpsc::channel();
-        let stderr_reader = std::thread::spawn(move || {
-            let mut text = String::new();
-            for line in BufReader::new(stderr_pipe).lines() {
-                let line = line.unwrap();
-                if line.contains("reconnecting") {
-                    let _ = notice_tx.send(());
+        let mut command = CommandBuilder::new(common::bin());
+        command.args(["--host", HOST, "attach", "-s", &id]);
+        command.env("HOME", &serve.home);
+        command.env_remove("BABYSIT_SESSION_ID");
+        command.env_remove("BABYSIT_NAMESPACE");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        {
+            let screen = screen.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    screen.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
-                text.push_str(&line);
-                text.push('\n');
+            });
+        }
+        let text = || String::from_utf8_lossy(&screen.lock().unwrap()).into_owned();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !text().contains("econnecting") {
+            assert!(std::time::Instant::now() < deadline, "{}", text());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut keys = pair.master.take_writer().unwrap();
+        keys.write_all(&[0x1c, 0x1c]).unwrap();
+        keys.flush().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
             }
-            text
-        });
-        notice_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&[0x1c, 0x1c])
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        let text = stderr_reader.join().unwrap();
-        assert!(output.status.success(), "{text}");
+            assert!(std::time::Instant::now() < deadline, "{}", text());
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{}", text());
         let status = serve.cli(&["--host", HOST, "status", "-s", &id, "--json"]);
         let status: Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(
@@ -400,6 +420,75 @@ async fn no_reconnect_returns_on_transport_loss_and_leaves_session_running() {
             "transport loss must not kill the worker"
         );
         let _ = serve.cli(&["--host", HOST, "wait", "-s", &id]);
+    })
+    .await;
+}
+
+/// Piped input handed to a connection that is then lost may or may not have
+/// arrived: the attach fails instead of reconnecting, and the session keeps
+/// running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_after_piped_input_fails_instead_of_reconnecting() {
+    let serve = FakeServe::start("rpipe", Fault::CutFirstBridgeAfterOutput);
+    blocking(move || {
+        let id = started_id(&serve.cli(&[
+            "--host",
+            HOST,
+            "run",
+            "-d",
+            "--json",
+            "--no-tty",
+            "--",
+            "sh",
+            "-c",
+            "read line; printf got-$line; sleep 3",
+        ]));
+        let mut child = serve
+            .command()
+            .args(["--host", HOST, "attach", "-s", &id, "--since", "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Kept open: the end of input is not what ends the attach.
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"ping\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        drop(input);
+        assert!(!output.status.success());
+        assert!(output.stdout.starts_with(b"got-ping"), "{output:?}");
+        assert!(
+            stderr(&output).contains("how much of it arrived is unknown"),
+            "{}",
+            stderr(&output)
+        );
+        let status = serve.cli(&["--host", HOST, "status", "-s", &id, "--json"]);
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(status["status"]["state"], "running");
+        let _ = serve.cli(&["--host", HOST, "kill", "-s", &id]);
+    })
+    .await;
+}
+
+/// Remote `attach` names its session with `-s`: `$BABYSIT_SESSION_ID` is a
+/// local session's id.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_attach_requires_a_session() {
+    let serve = FakeServe::start("rattsid", Fault::None);
+    blocking(move || {
+        let output = serve
+            .command()
+            .env("BABYSIT_SESSION_ID", "local-session")
+            .args(["--host", HOST, "attach"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains("remote attach requires --session"),
+            "{}",
+            stderr(&output)
+        );
     })
     .await;
 }

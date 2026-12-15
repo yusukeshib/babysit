@@ -191,17 +191,21 @@ where it stopped. A client that falls more than 4 MiB behind the session
 catches up from `output.log` without a gap; a `--view-cmd` attach (or a
 client older than protocol 1) is disconnected with an error instead. `detach`
 removes clients even when they stopped reading. Piped stdin is kept across
-reconnects: input written before the connection is ready, while
-reconnecting, or whose send failed when the connection broke is delivered
-once connected. Input that a dying connection had already accepted before the
-loss was detected (up to about 10 seconds) can be lost,
-so a protocol that must not lose requests needs its own acknowledgement and
-retry; `send --key` (see [Idempotent send](#idempotent-send)) delivers one
-request without duplicating it when it has to be retried. A local `attach` forwards piped stdin byte for byte (the Ctrl-\
-Ctrl-\ detach hotkey is read only from a terminal) and writes only session
-output to piped stdout (no terminal cleanup sequences). The child's stderr
-shares the stream with stdout, and closing stdin does not close the child's
-stdin.
+remote reconnects while none of it was sent yet: input written before the
+connection is ready, while reconnecting, or whose send failed when the
+connection broke is delivered once connected. Once a connection has taken
+piped input, nothing tells how much of it arrived, so losing that connection
+ends the attach with an error instead of reconnecting (the session keeps
+running). A protocol that must not lose requests needs its own
+acknowledgement and retry; `send --key` (see
+[Idempotent send](#idempotent-send)) delivers one request without
+duplicating it when it has to be retried. `attach`, local or remote, forwards
+piped stdin byte for byte (the Ctrl-\ Ctrl-\ detach hotkey is read only from
+a terminal) and writes only session output to piped stdout (no terminal
+cleanup sequences). Only a client whose stdout is a terminal gives the
+session its size: a pipe client leaves the PTY at the size another terminal
+or `--size` set. The child's stderr shares the stream with stdout, and
+closing stdin does not close the child's stdin.
 
 A foreground `run` is different: its stdin is the command's. When piped
 stdin (not a terminal) reaches EOF, the command's input ends after the bytes

@@ -202,6 +202,7 @@ pub fn exit_payload(info: Option<ExitInfo>) -> Vec<u8> {
     p
 }
 
+#[cfg(test)]
 pub(crate) fn parse_exit(payload: &[u8]) -> i32 {
     parse_exit_status(payload).1
 }
@@ -309,112 +310,54 @@ async fn attach_since(
     since: Option<u64>,
     end_input: bool,
 ) -> Result<i32> {
-    let mut stream = match connect_session(bs, &id, ATTACH_CONNECT_PATIENCE).await? {
+    let stream = match connect_session(bs, &id, ATTACH_CONNECT_PATIENCE).await? {
         Connection::Connected(stream) => stream,
         // Session already finished before we could attach: print whatever the
         // log captured and report the recorded exit code.
         Connection::Finished => return fallback_finished(bs, &id, since).await,
         Connection::SupervisorGone => return Err(supervisor_gone(&id)),
     };
+    let session_tty = session::read_tty(bs, &id).await.unwrap_or(true);
+    let mut terminal = Terminal::enter()?;
+    terminal.output.set_session_tty(session_tty);
+    // Dropping `terminal` restores the terminal after an error (see
+    // [`Terminal`]).
+    attach_stream(bs, &id, since, end_input, stream, &mut terminal).await
+}
 
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+/// The attach hello: the client's size (`0x0` for none, see
+/// [`Terminal::size`]), the protocol and the start offset.
+fn attach_hello(size: (u16, u16), since: Option<u64>) -> String {
+    let (cols, rows) = size;
     let mut hello = serde_json::json!({"op": "attach", "cols": cols, "rows": rows, "protocol": 1});
     if let Some(since) = since {
         hello["since"] = since.into();
     }
-    let hello = format!("{hello}\n");
+    format!("{hello}\n")
+}
+
+/// The local attach loop on a connected control socket.
+async fn attach_stream(
+    bs: &Babysit,
+    id: &str,
+    since: Option<u64>,
+    end_input: bool,
+    mut stream: UnixStream,
+    terminal: &mut Terminal,
+) -> Result<i32> {
+    let hello = attach_hello(terminal.size(), since);
     stream.write_all(hello.as_bytes()).await?;
     stream.flush().await?;
-
-    let stdin_is_terminal = std::io::stdin().is_terminal();
-    let end_input = end_input && !stdin_is_terminal;
-    let stdout_is_terminal = std::io::stdout().is_terminal();
-    let session_tty = session::read_tty(bs, &id).await.unwrap_or(true);
-
-    // Registered before raw mode is entered: from here on these signals end
-    // the attach through the normal path, which restores the terminal.
-    let mut winch = signal(SignalKind::window_change())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sighup = signal(SignalKind::hangup())?;
-
-    // Raw mode only when stdin is a real terminal (skipped under pipes/tests).
-    let raw = if stdin_is_terminal {
-        RawGuard::enter().ok()
-    } else {
-        None
-    };
-    // A `--no-tty` session's output has bare `\n` line ends. In raw mode the
-    // terminal no longer turns them into `\r\n` (output processing is off),
-    // so translate them as a PTY would have, like the worker does for its
-    // virtual screen. Piped stdout gets the bytes unchanged.
-    let translate_newlines = raw.is_some() && stdout_is_terminal && !session_tty;
-    // Terminal cleanup is written only to a terminal: piped stdout carries
-    // the session's output and nothing else.
-    let clean_terminal = stdout_is_terminal;
-    // The terminal must not answer the session's status queries: the worker
-    // answers them for a PTY session, and a pipe session has no terminal to
-    // ask (see `termquery`). Piped stdout gets the bytes unchanged.
-    let mut queries = stdout_is_terminal.then(QueryScanner::default);
-    let mut show = |bytes: &[u8]| -> bool {
-        let stripped;
-        let bytes = match queries.as_mut() {
-            Some(queries) => {
-                stripped = queries.strip(bytes);
-                stripped.as_slice()
-            }
-            None => bytes,
-        };
-        if translate_newlines {
-            stdout_closed(&crate::render::onlcr(bytes))
-        } else {
-            stdout_closed(bytes)
-        }
-    };
+    let end_input = end_input && !terminal.stdin_is_terminal();
 
     let (rd, mut wr) = stream.into_split();
     // Cancel-safe: input and timers win the select below mid-frame.
     let mut frames = FrameReader::new(rd);
-    let mut stdin_open = true;
     // False once a write to the session failed: the worker closed the
     // connection (it sent EXIT or DETACHED, which may still be unread). Input
     // and resizes are then dropped, and frames are read until EXIT, DETACHED
     // or EOF, so the exit code is not lost.
     let mut input_open = true;
-
-    // Blocking stdin lives on a std thread; it streams chunks to the async
-    // side over a channel.
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
-        let mut buf = [0u8; 4096];
-        loop {
-            match lock.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if stdin_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    // Carries a first Ctrl-\ and partial enhanced-key escape sequences across
-    // stdin chunks. A short timeout keeps a lone Escape responsive. Only for a
-    // terminal: piped stdin is data, forwarded byte for byte, and the hotkey
-    // and escape handling would swallow or regroup it.
-    let mut detach_filter = stdin_is_terminal.then(DetachFilter::default);
-    let escape_timeout = tokio::time::sleep(Duration::from_secs(24 * 60 * 60));
-    tokio::pin!(escape_timeout);
-    let exit_code: i32;
-    // Whether the wrapped program may still hold terminal modes (alt-screen,
-    // enhanced keyboard, …) that it never tore down for us: we left it
-    // running (detached, worker vanished, the client got SIGTERM or SIGHUP)
-    // or a signal killed it (`kill`, `--timeout`, `--idle-timeout`). Then we
-    // clean the terminal ourselves afterwards.
-    let mut restore_terminal = false;
     // Nothing is sent until the session has read the hello line. The client
     // writes the hello and then input as separate frames; a session that is
     // slow to read can receive both in one read, and supervisors before 0.24.7
@@ -425,41 +368,44 @@ async fn attach_since(
     let handshake_deadline = tokio::time::sleep(ATTACH_HANDSHAKE_TIMEOUT);
     tokio::pin!(handshake_deadline);
 
-    loop {
+    // The exit code, and whether the wrapped program may still hold terminal
+    // modes (alt-screen, enhanced keyboard, …) that it never tore down for
+    // us: we left it running (detached, worker vanished, the client got
+    // SIGTERM or SIGHUP) or a signal killed it (`kill`, `--timeout`,
+    // `--idle-timeout`). Then we clean the terminal ourselves afterwards.
+    let (exit_code, restore) = loop {
         tokio::select! {
             frame = frames.next() => match frame {
                 Ok(Some((S_READY, _))) => ready = true,
                 Ok(Some((S_OUTPUT, payload))) => {
                     ready = true;
-                    if show(&payload) { exit_code = STDOUT_CLOSED_EXIT; break; }
+                    if stdout_gone(terminal.output.show(&payload)) { break (STDOUT_CLOSED_EXIT, false); }
                 }
                 Ok(Some((S_OUTPUT_OFFSET, payload))) if payload.len() >= 8 => {
                     ready = true;
-                    if show(&payload[8..]) { exit_code = STDOUT_CLOSED_EXIT; break; }
+                    if stdout_gone(terminal.output.show(&payload[8..])) { break (STDOUT_CLOSED_EXIT, false); }
                 }
                 Ok(Some((S_ERROR, payload))) => {
+                    // Once output was shown, the caller's `Terminal` cleans
+                    // up as it is dropped.
                     return Err(anyhow!("attach failed: {}", String::from_utf8_lossy(&payload)));
                 }
                 Ok(Some((S_EXIT, payload))) => {
                     let (signaled, code) = parse_exit_status(&payload);
-                    exit_code = code;
-                    restore_terminal = signaled;
-                    break;
+                    break (code, signaled);
                 }
-                Ok(Some((S_DETACHED, _))) => { exit_code = 0; restore_terminal = true; break; }
+                Ok(Some((S_DETACHED, _))) => break (0, true),
                 Ok(Some(_)) => ready = true,
                 Ok(None) | Err(_) if !ready => {
                     // Closed during the handshake: nothing was sent yet.
-                    if session_finished(bs, &id).await {
-                        return fallback_finished(bs, &id, since).await;
+                    if session_finished(bs, id).await {
+                        return fallback_finished(bs, id, since).await;
                     }
                     return Err(anyhow!("session {id} closed the attach before it was ready"));
                 }
                 Ok(None) | Err(_) => {
                     // Worker closed unexpectedly; fall back to the recorded code.
-                    exit_code = recorded_exit_code(bs, &id).await;
-                    restore_terminal = true;
-                    break;
+                    break (recorded_exit_code(bs, id).await, true);
                 }
             },
             _ = &mut handshake_deadline, if !ready => {
@@ -470,62 +416,31 @@ async fn attach_since(
             },
             // Read even after the input side closed, so the detach hotkey
             // keeps working; the bytes are dropped then.
-            chunk = stdin_rx.recv(), if stdin_open && ready => match chunk {
-                Some(bytes) => {
-                    let Some(filter) = detach_filter.as_mut() else {
-                        send_input(&mut wr, &mut input_open, C_INPUT, &bytes).await;
-                        continue;
-                    };
-                    let (forward, do_detach) = filter.push(&bytes);
-                    send_input(&mut wr, &mut input_open, C_INPUT, &forward).await;
-                    if do_detach { exit_code = 0; restore_terminal = true; break; }
-                    if filter.has_partial_escape() {
-                        escape_timeout.as_mut().reset(
-                            tokio::time::Instant::now() + ESCAPE_SEQUENCE_TIMEOUT,
-                        );
-                    }
+            event = terminal.input.next(), if ready => match event {
+                InputEvent::Data(bytes) => {
+                    send_input(&mut wr, &mut input_open, C_INPUT, &bytes).await;
                 }
-                // stdin closed; keep streaming output. A held-back first
-                // Ctrl-\ or escape prefix is input too: send it.
-                None => {
-                    stdin_open = false;
-                    if let Some(filter) = detach_filter.as_mut() {
-                        let rest = filter.flush_partial_escape();
-                        send_input(&mut wr, &mut input_open, C_INPUT, &rest).await;
-                    }
+                InputEvent::Detach(bytes) => {
+                    send_input(&mut wr, &mut input_open, C_INPUT, &bytes).await;
+                    break (0, true);
+                }
+                // stdin closed; keep streaming output.
+                InputEvent::End(rest) => {
+                    send_input(&mut wr, &mut input_open, C_INPUT, &rest).await;
                     if end_input && input_open && write_frame(&mut wr, C_END_INPUT, &[]).await.is_err() {
                         input_open = false;
                     }
                 }
             },
-            _ = &mut escape_timeout, if detach_filter.as_ref().is_some_and(DetachFilter::has_partial_escape) => {
-                if let Some(filter) = detach_filter.as_mut() {
-                    let forward = filter.flush_partial_escape();
-                    send_input(&mut wr, &mut input_open, C_INPUT, &forward).await;
+            signal = terminal.signals.next(ready) => match signal {
+                TerminalSignal::Resize(cols, rows) => {
+                    send_input(&mut wr, &mut input_open, C_RESIZE, &resize_payload(cols, rows)).await;
                 }
+                TerminalSignal::Exit(code) => break (code, true),
             },
-            _ = winch.recv(), if ready => {
-                if let Ok((c, r)) = crossterm::terminal::size() {
-                    send_input(&mut wr, &mut input_open, C_RESIZE, &resize_payload(c, r)).await;
-                }
-            }
-            _ = sigterm.recv() => {
-                exit_code = SIGNAL_EXIT_BASE + SignalKind::terminate().as_raw_value();
-                restore_terminal = true;
-                break;
-            }
-            _ = sighup.recv() => {
-                exit_code = SIGNAL_EXIT_BASE + SignalKind::hangup().as_raw_value();
-                restore_terminal = true;
-                break;
-            }
         }
-    }
-
-    if restore_terminal && clean_terminal {
-        restore_terminal_modes();
-    }
-    drop(raw);
+    };
+    terminal.finish(restore);
     Ok(exit_code)
 }
 
@@ -549,34 +464,25 @@ const SIGNAL_EXIT_BASE: i32 = 128;
 
 /// Exit code when stdout's reader went away: what a shell reports for a
 /// process killed by SIGPIPE (128 + 13).
-const STDOUT_CLOSED_EXIT: i32 = 141;
+pub(crate) const STDOUT_CLOSED_EXIT: i32 = 141;
 
-/// Write session output to stdout. True when stdout's reader is gone (the
-/// attach client catches SIGPIPE, so the write fails with EPIPE): the client
-/// then stops, leaving the session running; dropping the raw-mode guard
-/// restores the terminal.
-fn stdout_closed(bytes: &[u8]) -> bool {
-    use std::io::Write as _;
-    let mut out = std::io::stdout();
-    let result = out.write_all(bytes).and_then(|()| out.flush());
+/// Whether writing session output failed because stdout's reader is gone
+/// (the attach client catches SIGPIPE, so the write fails with EPIPE). The
+/// client then stops with [`STDOUT_CLOSED_EXIT`], leaving the session
+/// running.
+pub(crate) fn stdout_gone(result: std::io::Result<()>) -> bool {
     matches!(result, Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
-/// After detaching (or the worker vanishing), the wrapped program is still
-/// running and never reset the terminal modes it had enabled, so the shell we
-/// return to would be left in alt-screen / mouse / bracketed-paste /
-/// enhanced-keyboard mode. Emit a best-effort cleanup, like tmux does on
-/// detach. Harmless if the program hadn't enabled these.
-pub(crate) fn restore_terminal_modes() {
-    use std::io::Write as _;
-    // exit alt screens; show cursor; disable mouse (1000/1002/1003/1006/1015);
-    // disable bracketed paste (2004) and focus reporting (1004); pop the kitty
-    // keyboard protocol stack; reset SGR; carriage return.
-    const CLEANUP: &[u8] = b"\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[0m\r";
-    let mut out = std::io::stdout();
-    let _ = out.write_all(CLEANUP);
-    let _ = out.flush();
-}
+/// The cleanup written after detaching (or the worker vanishing, or a signal
+/// killing the program): the wrapped program never reset the terminal modes
+/// it had enabled, so the shell we return to would be left in alt-screen /
+/// mouse / bracketed-paste / enhanced-keyboard mode. Best effort, like tmux
+/// on detach; harmless if the program hadn't enabled these. Exit alt screens;
+/// show cursor; disable mouse (1000/1002/1003/1006/1015); disable bracketed
+/// paste (2004) and focus reporting (1004); pop the kitty keyboard protocol
+/// stack; reset SGR; carriage return.
+pub(crate) const TERMINAL_CLEANUP: &[u8] = b"\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[0m\r";
 
 /// How long an attach waits for a session's worker to bind its socket.
 pub(crate) const ATTACH_CONNECT_PATIENCE: Duration = Duration::from_secs(3);
@@ -891,6 +797,573 @@ impl RawGuard {
 impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
+    }
+}
+
+/// The client's terminal side of an attach, shared by the local
+/// ([`attach_stream`]) and the remote ([`crate::remote::attach_in`]) attach
+/// loops, which differ only in how they reach the session:
+///
+/// - [`TerminalInput`]: stdin read on a thread, through the detach hotkey
+///   filter only when stdin is a terminal;
+/// - [`OutputSink`]: session output to stdout, without status queries and
+///   with newline translation for a terminal in raw mode;
+/// - [`TerminalSignals`]: window size changes, and SIGTERM and SIGHUP, which
+///   end the attach through the normal path;
+/// - raw mode while stdin is a terminal, and the terminal cleanup.
+///
+/// End an attach with [`Terminal::finish`]. Dropped without it (an error),
+/// the terminal is cleaned up if session output was shown, since the program
+/// may have left modes on; raw mode always ends on drop.
+pub(crate) struct Terminal {
+    pub(crate) input: TerminalInput,
+    pub(crate) signals: TerminalSignals,
+    pub(crate) output: OutputSink,
+    finished: bool,
+    // Last: raw mode ends after the cleanup in `drop` was written.
+    _raw: Option<RawGuard>,
+}
+
+impl Terminal {
+    /// Take over this process's terminal for an attach. The signal handlers
+    /// are registered before raw mode is entered: from then on SIGTERM and
+    /// SIGHUP are reported by [`TerminalSignals::next`], so every wait of an
+    /// attach loop must also wait for them.
+    pub(crate) fn enter() -> Result<Self> {
+        let stdin_is_terminal = std::io::stdin().is_terminal();
+        let stdout_is_terminal = std::io::stdout().is_terminal();
+        let signals = TerminalSignals::register(stdout_is_terminal)?;
+        // Raw mode only when stdin is a real terminal (skipped under
+        // pipes/tests).
+        let raw = if stdin_is_terminal {
+            RawGuard::enter().ok()
+        } else {
+            None
+        };
+        // Blocking stdin lives on a std thread; it streams chunks to the
+        // async side over a channel.
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut input = std::io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            loop {
+                match input.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) if stdin_tx.send(buf[..n].to_vec()).is_err() => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let output = OutputSink::new(
+            Box::new(std::io::stdout()),
+            stdout_is_terminal,
+            raw.is_some(),
+        );
+        Ok(Self {
+            input: TerminalInput::new(stdin_rx, stdin_is_terminal),
+            signals,
+            output,
+            finished: false,
+            _raw: raw,
+        })
+    }
+
+    /// A terminal for tests: input from `stdin`, output to `out`, no signal
+    /// handlers, and raw mode only pretended (for newline translation).
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stdin: mpsc::UnboundedReceiver<Vec<u8>>,
+        stdin_is_terminal: bool,
+        stdout_is_terminal: bool,
+        out: Box<dyn std::io::Write + Send>,
+    ) -> Self {
+        Self {
+            input: TerminalInput::new(stdin, stdin_is_terminal),
+            signals: TerminalSignals::none(),
+            output: OutputSink::new(out, stdout_is_terminal, stdin_is_terminal),
+            finished: false,
+            _raw: None,
+        }
+    }
+
+    pub(crate) fn stdin_is_terminal(&self) -> bool {
+        self.input.is_terminal()
+    }
+
+    pub(crate) fn stdout_is_terminal(&self) -> bool {
+        self.output.terminal
+    }
+
+    /// The size to give the session: the terminal's when the client renders
+    /// to one (stdout is a terminal), else `(0, 0)`, which the worker takes
+    /// as no size. A pipe client must not resize a session that a terminal
+    /// may be showing.
+    pub(crate) fn size(&self) -> (u16, u16) {
+        if !self.stdout_is_terminal() {
+            return (0, 0);
+        }
+        crossterm::terminal::size()
+            .ok()
+            .filter(|&(cols, rows)| cols > 0 && rows > 0)
+            .unwrap_or((0, 0))
+    }
+
+    /// End the attach: write the terminal cleanup when `restore` (the
+    /// program may still hold terminal modes: it was left running or a
+    /// signal killed it) and stdout is a terminal.
+    pub(crate) fn finish(&mut self, restore: bool) {
+        if restore {
+            self.output.restore_modes();
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if !self.finished && self.output.shown {
+            self.output.restore_modes();
+        }
+    }
+}
+
+/// Session output on its way to stdout.
+pub(crate) struct OutputSink {
+    out: Box<dyn std::io::Write + Send>,
+    /// stdout is a terminal. Piped stdout gets the session's bytes unchanged
+    /// and nothing else (no cleanup sequences).
+    terminal: bool,
+    /// stdin is in raw mode.
+    raw: bool,
+    /// The terminal must not answer the session's status queries: the worker
+    /// answers them for a PTY session, and a pipe session has no terminal to
+    /// ask (see `termquery`).
+    queries: Option<QueryScanner>,
+    /// See [`OutputSink::set_session_tty`].
+    translate_newlines: bool,
+    /// Session output reached the terminal.
+    shown: bool,
+}
+
+impl OutputSink {
+    fn new(out: Box<dyn std::io::Write + Send>, terminal: bool, raw: bool) -> Self {
+        Self {
+            out,
+            terminal,
+            raw,
+            queries: terminal.then(QueryScanner::default),
+            translate_newlines: false,
+            shown: false,
+        }
+    }
+
+    /// Whether the session runs in a PTY. A `--no-tty` session's output has
+    /// bare `\n` line ends. In raw mode the terminal no longer turns them
+    /// into `\r\n` (output processing is off), so they are translated as a
+    /// PTY would have, like the worker does for its virtual screen.
+    pub(crate) fn set_session_tty(&mut self, tty: bool) {
+        self.translate_newlines = self.raw && self.terminal && !tty;
+    }
+
+    /// The output stream starts over (a replay after a reconnect): forget a
+    /// query prefix held back from the previous stream.
+    pub(crate) fn restart(&mut self) {
+        self.queries = self.terminal.then(QueryScanner::default);
+    }
+
+    /// What `bytes` of session output look like on stdout.
+    fn filter<'a>(&mut self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        use std::borrow::Cow;
+        let bytes = match self.queries.as_mut() {
+            Some(queries) => Cow::Owned(queries.strip(bytes)),
+            None => Cow::Borrowed(bytes),
+        };
+        if self.translate_newlines && bytes.contains(&b'\n') {
+            Cow::Owned(crate::render::onlcr(&bytes).into_owned())
+        } else {
+            bytes
+        }
+    }
+
+    /// Write session output (see [`stdout_gone`] for the error that ends
+    /// an attach).
+    pub(crate) fn show(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let bytes = self.filter(bytes);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.shown = true;
+        std::io::Write::write_all(&mut self.out, &bytes)?;
+        std::io::Write::flush(&mut self.out)
+    }
+
+    /// Write babysit's own display (not session output), best effort.
+    pub(crate) fn display(&mut self, text: &[u8]) {
+        let _ = std::io::Write::write_all(&mut self.out, text);
+        let _ = std::io::Write::flush(&mut self.out);
+    }
+
+    /// Write [`TERMINAL_CLEANUP`], only to a terminal.
+    fn restore_modes(&mut self) {
+        if self.terminal {
+            self.display(TERMINAL_CLEANUP);
+        }
+    }
+}
+
+/// What the attach client read from stdin, after the input policy.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InputEvent {
+    /// Bytes to forward; empty while the filter holds a first detach press
+    /// or an escape prefix back.
+    Data(Vec<u8>),
+    /// The detach hotkey: forward these bytes, then detach.
+    Detach(Vec<u8>),
+    /// stdin reached EOF: forward these held-back bytes (a first Ctrl-\ or
+    /// an escape prefix is input too) before ending the input.
+    End(Vec<u8>),
+}
+
+/// stdin of an attach client. A terminal's input goes through
+/// [`DetachFilter`], which carries a first Ctrl-\ and partial enhanced-key
+/// escape sequences across reads; a short timeout keeps a lone Escape
+/// responsive. Piped stdin is data, forwarded byte for byte: the hotkey and
+/// escape handling would swallow or regroup it.
+pub(crate) struct TerminalInput {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    filter: Option<DetachFilter>,
+    /// stdin has not reached EOF yet.
+    open: bool,
+    escape_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl TerminalInput {
+    pub(crate) fn new(rx: mpsc::UnboundedReceiver<Vec<u8>>, terminal: bool) -> Self {
+        Self {
+            rx,
+            filter: terminal.then(DetachFilter::default),
+            open: true,
+            escape_deadline: Box::pin(tokio::time::sleep(Duration::from_secs(24 * 60 * 60))),
+        }
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// The next input event. Never ready again after [`InputEvent::End`]
+    /// (a closed channel would always be ready). Cancel-safe.
+    pub(crate) async fn next(&mut self) -> InputEvent {
+        let partial = self
+            .filter
+            .as_ref()
+            .is_some_and(DetachFilter::has_partial_escape);
+        tokio::select! {
+            chunk = self.rx.recv(), if self.open => match (chunk, self.filter.as_mut()) {
+                (Some(bytes), None) => InputEvent::Data(bytes),
+                (Some(bytes), Some(filter)) => {
+                    let (forward, detach) = filter.push(&bytes);
+                    if detach {
+                        return InputEvent::Detach(forward);
+                    }
+                    if filter.has_partial_escape() {
+                        self.escape_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + ESCAPE_SEQUENCE_TIMEOUT);
+                    }
+                    InputEvent::Data(forward)
+                }
+                (None, filter) => {
+                    self.open = false;
+                    InputEvent::End(filter.map(DetachFilter::flush_partial_escape).unwrap_or_default())
+                }
+            },
+            _ = self.escape_deadline.as_mut(), if partial => {
+                InputEvent::Data(self.filter.as_mut().map(DetachFilter::flush_partial_escape).unwrap_or_default())
+            },
+            else => std::future::pending().await,
+        }
+    }
+
+    /// Drop a terminal's input queued so far (typed while no connection was
+    /// ready); true if it held the detach hotkey. Piped input stays queued.
+    pub(crate) fn discard_queued(&mut self) -> bool {
+        let Some(filter) = self.filter.as_mut() else {
+            return false;
+        };
+        while let Ok(bytes) = self.rx.try_recv() {
+            if filter.push(&bytes).1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forget a held-back first detach press or escape prefix.
+    pub(crate) fn discard_pending(&mut self) {
+        if let Some(filter) = self.filter.as_mut() {
+            filter.discard_pending();
+        }
+    }
+}
+
+/// A signal for an attach client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TerminalSignal {
+    /// The terminal's new size (only when stdout is a terminal).
+    Resize(u16, u16),
+    /// SIGTERM or SIGHUP: end with this exit code (the shell's 128 +
+    /// signal), cleaning up the terminal.
+    Exit(i32),
+}
+
+pub(crate) struct TerminalSignals {
+    /// SIGWINCH, SIGTERM and SIGHUP; none in tests.
+    streams: Option<[tokio::signal::unix::Signal; 3]>,
+    /// stdout is a terminal, so its size is the session's.
+    resize: bool,
+}
+
+impl TerminalSignals {
+    fn register(stdout_is_terminal: bool) -> Result<Self> {
+        Ok(Self {
+            streams: Some([
+                signal(SignalKind::window_change())?,
+                signal(SignalKind::terminate())?,
+                signal(SignalKind::hangup())?,
+            ]),
+            resize: stdout_is_terminal,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self {
+            streams: None,
+            resize: false,
+        }
+    }
+
+    /// The next signal. Size changes are reported only with `resize` (a
+    /// change before then stays pending) and only when stdout is a
+    /// terminal. Cancel-safe.
+    pub(crate) async fn next(&mut self, resize: bool) -> TerminalSignal {
+        let Some([winch, term, hup]) = self.streams.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::select! {
+                _ = winch.recv(), if resize => {
+                    if self.resize
+                        && let Ok((cols, rows)) = crossterm::terminal::size()
+                    {
+                        return TerminalSignal::Resize(cols, rows);
+                    }
+                }
+                _ = term.recv() => {
+                    return TerminalSignal::Exit(SIGNAL_EXIT_BASE + SignalKind::terminate().as_raw_value());
+                }
+                _ = hup.recv() => {
+                    return TerminalSignal::Exit(SIGNAL_EXIT_BASE + SignalKind::hangup().as_raw_value());
+                }
+            }
+        }
+    }
+}
+
+/// A `Write` into a shared buffer, standing in for stdout in tests.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct SharedOutput(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl SharedOutput {
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl std::io::Write for SharedOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    #[test]
+    fn terminal_output_drops_status_queries_and_translates_pipe_line_ends() {
+        let out = SharedOutput::default();
+        let mut sink = OutputSink::new(Box::new(out.clone()), true, true);
+        sink.set_session_tty(false);
+        sink.show(b"a\x1b[").unwrap();
+        sink.show(b"6nb\n").unwrap();
+        assert_eq!(out.bytes(), b"ab\r\n");
+
+        // A PTY session's line ends are its own.
+        let out = SharedOutput::default();
+        let mut sink = OutputSink::new(Box::new(out.clone()), true, true);
+        sink.set_session_tty(true);
+        sink.show(b"a\x1b[5n\n").unwrap();
+        assert_eq!(out.bytes(), b"a\n");
+
+        // Piped stdout gets the bytes unchanged, and no cleanup.
+        let out = SharedOutput::default();
+        let mut sink = OutputSink::new(Box::new(out.clone()), false, true);
+        sink.set_session_tty(false);
+        sink.show(b"a\x1b[6n\n").unwrap();
+        sink.restore_modes();
+        assert_eq!(out.bytes(), b"a\x1b[6n\n");
+    }
+
+    #[test]
+    fn a_restarted_stream_forgets_a_held_query_prefix() {
+        let out = SharedOutput::default();
+        let mut sink = OutputSink::new(Box::new(out.clone()), true, false);
+        sink.show(b"a\x1b[").unwrap();
+        sink.restart();
+        sink.show(b"6nb").unwrap();
+        assert_eq!(out.bytes(), b"a6nb");
+    }
+
+    /// Piped stdin is data: a doubled Ctrl-\ is no detach, and nothing is
+    /// held back at its end.
+    #[tokio::test]
+    async fn piped_input_is_forwarded_unchanged() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut input = TerminalInput::new(rx, false);
+        tx.send(vec![b'a', DETACH_KEY, DETACH_KEY, b'b']).unwrap();
+        tx.send(vec![0x1b, DETACH_KEY]).unwrap();
+        drop(tx);
+        assert_eq!(
+            input.next().await,
+            InputEvent::Data(vec![b'a', DETACH_KEY, DETACH_KEY, b'b'])
+        );
+        assert_eq!(input.next().await, InputEvent::Data(vec![0x1b, DETACH_KEY]));
+        assert_eq!(input.next().await, InputEvent::End(vec![]));
+        // Never ready again.
+        let again = tokio::time::timeout(Duration::from_millis(50), input.next()).await;
+        assert!(again.is_err());
+    }
+
+    /// A terminal's input goes through the detach filter; what it holds back
+    /// is flushed at the end of input and after the escape timeout.
+    #[tokio::test]
+    async fn terminal_input_detaches_and_flushes_held_bytes() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut input = TerminalInput::new(rx, true);
+        tx.send(vec![b'a', DETACH_KEY, DETACH_KEY]).unwrap();
+        assert_eq!(input.next().await, InputEvent::Detach(vec![b'a']));
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut input = TerminalInput::new(rx, true);
+        tx.send(vec![0x1b]).unwrap();
+        assert_eq!(input.next().await, InputEvent::Data(vec![]));
+        assert_eq!(input.next().await, InputEvent::Data(vec![0x1b]));
+        tx.send(vec![b'a', DETACH_KEY]).unwrap();
+        assert_eq!(input.next().await, InputEvent::Data(vec![b'a']));
+        drop(tx);
+        assert_eq!(input.next().await, InputEvent::End(vec![DETACH_KEY]));
+    }
+
+    fn test_babysit() -> (Babysit, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "babysit-attach-test-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Babysit::new(&dir), dir)
+    }
+
+    /// Serve one attach on `server`: the hello, then `frames`.
+    fn fake_worker(
+        server: UnixStream,
+        frames: Vec<(u8, Vec<u8>)>,
+    ) -> tokio::task::JoinHandle<serde_json::Value> {
+        tokio::spawn(async move {
+            let mut server = tokio::io::BufReader::new(server);
+            let mut hello = String::new();
+            server.read_line(&mut hello).await.unwrap();
+            let mut server = server.into_inner();
+            for (tag, payload) in frames {
+                write_frame(&mut server, tag, &payload).await.unwrap();
+            }
+            serde_json::from_str(&hello).unwrap()
+        })
+    }
+
+    /// An error after output was shown cleans up the terminal (the program
+    /// may have left modes on); before any output it writes nothing.
+    #[tokio::test]
+    async fn an_error_after_output_cleans_up_the_terminal() {
+        let (bs, dir) = test_babysit();
+        for (frames, expected) in [
+            (
+                vec![
+                    (S_READY, vec![]),
+                    (S_OUTPUT, b"\x1b[?1049hx".to_vec()),
+                    (S_ERROR, b"lagged".to_vec()),
+                ],
+                [&b"\x1b[?1049hx"[..], TERMINAL_CLEANUP].concat(),
+            ),
+            (
+                vec![(S_READY, vec![]), (S_ERROR, b"lagged".to_vec())],
+                vec![],
+            ),
+        ] {
+            let (client, server) = UnixStream::pair().unwrap();
+            let worker = fake_worker(server, frames);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let out = SharedOutput::default();
+            let mut terminal = Terminal::for_test(rx, false, true, Box::new(out.clone()));
+            let error = attach_stream(&bs, "s1", None, false, client, &mut terminal)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("lagged"), "{error}");
+            drop(terminal);
+            worker.await.unwrap();
+            assert_eq!(out.bytes(), expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that does not render to a terminal gives the session no
+    /// size; a normal exit writes no cleanup.
+    #[tokio::test]
+    async fn a_pipe_client_sends_no_size() {
+        let (bs, dir) = test_babysit();
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = fake_worker(
+            server,
+            vec![(S_READY, vec![]), (S_EXIT, exit_payload(None))],
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let out = SharedOutput::default();
+        let mut terminal = Terminal::for_test(rx, false, false, Box::new(out.clone()));
+        let code = attach_stream(&bs, "s1", Some(5), false, client, &mut terminal)
+            .await
+            .unwrap();
+        assert_eq!(code, 130);
+        let hello = worker.await.unwrap();
+        assert_eq!(
+            (hello["cols"].as_u64(), hello["rows"].as_u64()),
+            (Some(0), Some(0))
+        );
+        assert_eq!(hello["since"], 5);
+        drop(terminal);
+        assert!(out.bytes().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

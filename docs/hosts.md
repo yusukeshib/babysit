@@ -25,9 +25,17 @@ local display and shows the host, session, disconnect reason, offline duration,
 raw-log offset, retry attempt, and backoff while reconnecting. The same process
 and PTY continue remotely. Once connected, babysit replays the bounded raw
 backlog to rebuild the terminal display, then resumes offset-based live output.
-Input typed while offline is discarded. Detach at any time with
-`Ctrl-\ Ctrl-\`, including while reconnecting; pass `attach --no-reconnect` to
-make a transport loss fatal.
+Keys typed while offline are discarded (piped stdin: see
+[Line protocols over attach](concepts.md#line-protocols-over-attach)). Detach
+at any time with `Ctrl-\ Ctrl-\`, including while reconnecting; pass
+`attach --no-reconnect` to make a transport loss fatal. Only transport
+failures are retried: when the remote side answers that the attach cannot
+work (the session is unknown there, or its supervisor is no longer running),
+the attach fails at once. A remote `attach` takes its session from `-s`; it
+does not fall back to `$BABYSIT_SESSION_ID`, which names a local session.
+The terminal is handled as for a local attach: the session's status queries
+are not passed to your terminal, a `--no-tty` session's lines start at column
+0, and SIGTERM or SIGHUP restores the terminal.
 Sessions using `run --view-cmd` have a transformed stream without stable raw
 byte offsets, so their remote attach returns an error after transport loss
 instead of replaying duplicate output. `run -d` starts the remote worker without

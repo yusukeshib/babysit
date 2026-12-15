@@ -734,6 +734,11 @@ pub enum Command {
         json: bool,
     },
     /// Attach your terminal to a session (detach with Ctrl-\ Ctrl-\)
+    ///
+    /// The detach hotkey is read only from a terminal: piped stdin is
+    /// forwarded byte for byte. Only a client whose stdout is a terminal
+    /// gives the session its size. With `--host`, `-s` is required
+    /// (`$BABYSIT_SESSION_ID` names a local session).
     #[command(alias = "a")]
     Attach {
         #[command(flatten)]
