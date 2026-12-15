@@ -60,33 +60,43 @@ pub async fn cat(bs: &Babysit, session: Option<String>, path: &str) -> Result<()
     Ok(())
 }
 
-/// Opens `file` for reading if it is a regular file. The open does not wait
-/// (`O_NONBLOCK`: a FIFO without a writer would block it forever), and the
-/// type is checked on the descriptor that was opened, so the file cannot be
-/// swapped in between; a FIFO, socket or device (which never ends, like
-/// `/dev/zero`, or waits for input, like a tty) is refused.
+/// Opens `file` for reading if it is a regular file; a FIFO, socket or
+/// device (which never ends, like `/dev/zero`, or waits for input, like a
+/// tty) is refused. Its type is checked before the open, so such a file is
+/// not even opened (opening a device can have effects of its own), and
+/// again on the descriptor that was opened, so the file cannot be swapped
+/// in between. The open does not wait either (`O_NONBLOCK`: a FIFO without
+/// a writer would block it forever).
 async fn open_regular(file: &Path) -> Result<tokio::fs::File> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use std::os::fd::AsRawFd;
+    let named = tokio::fs::metadata(file)
+        .await
+        .with_context(|| format!("opening {}", file.display()))?;
+    ensure_regular(file, named.file_type())?;
     let f = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(OFlag::O_NONBLOCK.bits())
         .open(file)
         .await
         .with_context(|| format!("opening {}", file.display()))?;
-    let kind = f.metadata().await?.file_type();
-    if kind.is_dir() {
-        bail!("{} is a directory", file.display());
-    }
-    if !kind.is_file() {
-        bail!("{} is not a regular file", file.display());
-    }
+    ensure_regular(file, f.metadata().await?.file_type())?;
     // Reads of a regular file never wait anyway; clear the flag so nothing
     // downstream sees it.
     let flags = fcntl(f.as_raw_fd(), FcntlArg::F_GETFL)?;
     let flags = OFlag::from_bits_truncate(flags) - OFlag::O_NONBLOCK;
     fcntl(f.as_raw_fd(), FcntlArg::F_SETFL(flags))?;
     Ok(f)
+}
+
+fn ensure_regular(file: &Path, kind: std::fs::FileType) -> Result<()> {
+    if kind.is_dir() {
+        bail!("{} is a directory", file.display());
+    }
+    if !kind.is_file() {
+        bail!("{} is not a regular file", file.display());
+    }
+    Ok(())
 }
 
 /// Whether `path` is relative after `~` expansion (`~` paths are not).
