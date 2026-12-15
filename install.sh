@@ -30,10 +30,13 @@ asset="babysit-${arch}-${os}"
 version="${BABYSIT_VERSION:-}"
 if [ -z "$version" ]; then
   echo "Fetching latest release..."
-  version=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' \
-    | head -n 1)
-  if [ -z "$version" ]; then
+  # The latest release page redirects to its tag. Not the REST API: its
+  # unauthenticated limit (60 requests an hour per IP) runs out on shared
+  # IPs such as CI runners.
+  latest_url=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${REPO}/releases/latest")
+  version=${latest_url##*/releases/tag/}
+  if [ -z "$version" ] || [ "$version" = "$latest_url" ]; then
     echo "babysit: could not determine latest version" >&2
     exit 1
   fi
