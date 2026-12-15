@@ -5494,6 +5494,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Run supervised commands or start pi agents (own subagents or user-owned top-level agents, any host); never a TUI pi",
 		promptGuidelines: [
 			"Use babysit_run for shell commands and give meaningful sessions a stable name; bundle tiny related read-only observations into one command.",
+			"Before work that takes more than a few minutes or needs a GPU (builds, test suites, renders, evaluations, subagents), run babysit_check { scope: \"hosts\" } and pick the host whose label and description fit the work and whose usage has room (load against CPU count, free memory and disk, GPU memory); respect descriptions such as \"Do not use\". If you stay local, say why in one sentence.",
 			"babysit_run commands default to a 60s execution timeout (subagents: 15m). Set a longer timeout for long-running work; timeout: none is allowed only for explicit background runs, never foreground or non-interactive runs.",
 			"Use babysit_run foreground mode for one process or subagent whose result is needed now; never issue sibling foreground runs in parallel. For parallel process checks, start background runs with continueAfterStart and collect them with one multi-session babysit_wait.",
 			"Use returnPattern/returnLines for noisy commands. During edit/fix loops run targeted checks first and one full validation suite at the end instead of repeating every full gate.",
