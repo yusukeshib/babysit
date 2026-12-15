@@ -66,7 +66,6 @@ import extension, {
 	shouldKeepPolling,
 	shouldKeepPollingAfterList,
 	shouldTerminateSessionsOnShutdown,
-	subagentBudgetAction,
 	subagentBudgetSoftViolation,
 	subagentBudgetViolation,
 	subagentDeadline,
@@ -633,15 +632,6 @@ test("subagent budgets report the first reached limit", () => {
 	expect(subagentBudgetViolation(progress, { maxCost: 1 })).toBeNull();
 	expect(subagentBudgetSoftViolation(progress, { maxCost: 0.3 })).toContain("80%");
 	expect(subagentBudgetSoftViolation(progress, { maxTurns: 2 })).toBeNull();
-	expect(subagentBudgetAction(progress, { maxCost: 0.2 }, undefined, 1_000, 30_000)).toMatchObject({
-		action: "steer",
-	});
-	expect(subagentBudgetAction(progress, { maxCost: 0.2 }, 1_000, 30_999, 30_000)).toMatchObject({
-		action: "none",
-	});
-	expect(subagentBudgetAction(progress, { maxCost: 0.2 }, 1_000, 31_000, 30_000)).toMatchObject({
-		action: "kill",
-	});
 });
 
 test("subagents see their absolute timeout and are warned once most of it has elapsed", () => {
@@ -2320,6 +2310,26 @@ test("steering tracker reports only queued steering, never follow-ups or cleared
 	tracker.onMessageStart({ message: { role: "user" } });
 	tracker.onInput({ streamingBehavior: "steer" });
 	expect(tracker.pending(session)).toBe(true);
+});
+
+test("steering tracker counts this pi's own custom steering until that message is delivered", () => {
+	const tracker = createSteeringTracker();
+	const session = { hasPendingMessages: () => true };
+	tracker.onCustomSteer("pi-babysit-limit");
+	expect(tracker.pending(session)).toBe(true);
+	// Other custom messages (process notifications) do not release it.
+	tracker.onMessageStart({ message: { role: "custom", customType: "babysit-notification" } });
+	expect(tracker.pending(session)).toBe(true);
+	tracker.onMessageStart({ message: { role: "custom", customType: "pi-babysit-limit" } });
+	expect(tracker.pending(session)).toBe(false);
+	// A delivered custom message without a pending count changes nothing.
+	tracker.onInput({ streamingBehavior: "steer" });
+	tracker.onMessageStart({ message: { role: "custom", customType: "pi-babysit-limit" } });
+	expect(tracker.pending(session)).toBe(true);
+	tracker.onSettled();
+	tracker.onCustomSteer("pi-babysit-limit");
+	tracker.onSettled();
+	expect(tracker.pending(session)).toBe(false);
 });
 
 test("steering interruption derives a wait signal without masking caller aborts", async () => {

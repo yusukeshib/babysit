@@ -245,8 +245,9 @@ Agents use the same registries and commands, so `host` works for them too:
   travel inline through `babysit send`, and babysit-app recognizes the
   session as a pi RPC agent. A subagent is marked with
   `PI_BABYSIT_SUBAGENT=1` (the host's own pi-babysit then installs the
-  self-reaper) and inherits this pi's session as its parent; a user's agent
-  gets neither (`BABYSIT_SESSION_ID` is removed from the launch's
+  self-reaper and enforces the subagent's limits, which arrive in the
+  environment too) and inherits this pi's session as its parent; a user's
+  agent gets neither (`BABYSIT_SESSION_ID` is removed from the launch's
   environment).
 - **Progress** comes from Pi's RPC event stream, read with
   `babysit log --raw --since N --json` once and then streamed by one resident
@@ -258,9 +259,11 @@ Agents use the same registries and commands, so `host` works for them too:
 Install `babysit` 0.37.0 or newer on both machines and run `babysit serve` on
 each, logged in to the same tailnet (see babysit's
 [docs/hosts.md](../docs/hosts.md)). A remote host is `ts://<name>`. Remote subagents also need `pi` on the host's
-`PATH` (with its own model credentials) and pi-babysit 0.12.0 or newer installed
-there; an older remote pi-babysit still runs the subagent, but it is not
-self-reaped (the absolute `timeout` still applies). An older remote babysit is reported as such.
+`PATH` (with its own model credentials) and babysit 0.43.0 or newer there,
+whose pi-babysit enforces the agent's budget and time warning inside the
+agent; pi-babysit refuses to start an agent on a host whose registry announces
+an older babysit (`babysit upgrade` there also updates its pi-babysit). An
+older remote babysit is reported as such.
 pi-babysit does not install remote software or copy credentials.
 
 ```text
@@ -597,24 +600,35 @@ disables idle reaping; the absolute
 `timeout` still applies. Follow-up tasks cancel the idle timer. This differs
 from `idleTimeout`, which kills based on lack of output, even during work. Give bounded
 recon/review tasks at least one cost, turn, tool-call, or token budget; omit
-budgets only for intentionally open-ended work. Optional task budgets are
-observed by the parent poller. `maxUsageTokens` counts cumulative input, output,
-and cache-token usage, so size it above the worker's initial context and
-expected calls. At 80% of a limit the worker is steered to wrap up; reaching the
-configured limit starts the hard grace immediately, even if a wedged worker
-cannot accept steering. An in-flight model call or parallel tool batch can
-still overshoot before the next poll. If the worker remains active
-after a 90s grace, termination is verified before it is marked
-budget-killed. Usage shown by check/wait is cumulative, and the first terminal
-wait for each task charges that nested usage exactly once to the parent Pi
-session totals.
+budgets only for intentionally open-ended work.
+
+Subagents also run `self-limits.ts`, which enforces their optional task
+budgets and time warning inside the worker, so they keep working after the
+parent pi has ended. The parent hands the limits over in the environment
+(`PI_BABYSIT_TIMEOUT`, `PI_BABYSIT_MAX_COST`, `PI_BABYSIT_MAX_TURNS`,
+`PI_BABYSIT_MAX_TOOL_CALLS`, `PI_BABYSIT_MAX_USAGE_TOKENS`); its poller no
+longer watches them. A task starts with each prompt (the first task, or a
+follow-up task from anyone) and ends when it settles without parking on a
+background process; budgets count its turns, tool calls, reported cost and
+usage tokens, the same numbers check/wait show.
+`maxUsageTokens` counts cumulative input, output, and cache-token usage, so
+size it above the worker's initial context and expected calls. At 80% of a
+limit the worker steers itself to wrap up; reaching the configured limit
+steers it to stop calling tools and starts the hard grace immediately, even if
+a wedged run cannot take the steering. An in-flight model call or parallel
+tool batch can still overshoot. If the task is still running after a 90s
+grace, the worker records `Subagent budget exceeded: <reason>` in its event
+stream (check/wait show it as the task's error) and exits. Usage shown by
+check/wait is cumulative, and the first terminal wait for each task charges
+that nested usage exactly once to the parent Pi session totals.
 
 Every subagent task also states the worker's absolute `timeout`: its stop time
 in UTC and the time remaining, with `date -u` as the clock, so the worker can
 plan its work instead of being cut off without notice. When 80% of the timeout
-has elapsed, the parent poller steers the running task once to finish or return
-its best result. A follow-up task that starts inside that window already gets
-the remaining time in its prompt instead. `timeout: "none"` adds neither.
+has elapsed (measured from the worker's start on its own host), the worker
+steers its running task once to finish or return its best result. A follow-up
+task that starts inside that window already gets the remaining time in its
+prompt instead. `timeout: "none"` adds neither.
 
 ## Environment overrides
 

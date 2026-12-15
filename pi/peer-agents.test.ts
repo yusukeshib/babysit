@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	agentHostVersionError,
 	agentLaunchArguments,
 	formatAgentListing,
 	formatHostListing,
@@ -20,11 +21,19 @@ import { runFakeScenario } from "./test-support/fake-babysit.ts";
 
 test("both owners share one agent launch path: --no-tty, no namespace, no wrapper", () => {
 	const common = { babysitId: "a-123456", piBin: "pi", piArgs: ["--mode", "rpc"], timeout: "15m", remote: false };
-	const self = agentLaunchArguments({ ...common, owner: "self", reapAfter: "120s", cwd: "/w" });
+	const self = agentLaunchArguments({ ...common, owner: "self", reapAfter: "120s", cwd: "/w", budget: { maxCost: 0.5, maxTurns: 3 } });
 	expect(self.args).toEqual([
 		"run", "-d", "--no-tty", "--json", "--id", "a-123456", "--cwd", "/w",
-		"--env", "PI_BABYSIT_REAP_AFTER=120s", "--env", "PI_BABYSIT_SUBAGENT=1", "--env", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH=1",
+		"--env", "PI_BABYSIT_REAP_AFTER=120s",
+		// The limits the subagent enforces itself (self-limits.ts).
+		"--env", "PI_BABYSIT_TIMEOUT=900000ms", "--env", "PI_BABYSIT_MAX_COST=0.5", "--env", "PI_BABYSIT_MAX_TURNS=3",
+		"--env", "PI_BABYSIT_SUBAGENT=1", "--env", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH=1",
 		"--timeout", "15m", "--", "pi", "--mode", "rpc",
+	]);
+	// An unbounded subagent gets no timeout to warn about.
+	const endless = agentLaunchArguments({ ...common, owner: "self", timeout: "none", reapAfter: "none" });
+	expect(endless.args.filter((arg) => arg.startsWith("PI_BABYSIT_"))).toEqual([
+		"PI_BABYSIT_REAP_AFTER=none", "PI_BABYSIT_SUBAGENT=1", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH=1",
 	]);
 	// A subagent keeps the inherited parent (this pi's babysit session).
 	expect(self.env).toEqual({});
@@ -204,6 +213,7 @@ assert.equal(selfRun.host, 'local');
 assert.equal(selfRun.env.BABYSIT_SESSION_ID, 'lead-pi');
 assert(selfRun.args.includes('PI_BABYSIT_SUBAGENT=1') && selfRun.args.includes('--append-system-prompt'));
 assert.equal(selfRun.args[selfRun.args.indexOf('--timeout') + 1], '5m');
+assert(selfRun.args.includes('PI_BABYSIT_TIMEOUT=300000ms'), JSON.stringify(selfRun.args));
 assert.equal(userRun.host, 'ts://alpha');
 assert.equal(userRun.env.BABYSIT_SESSION_ID, null, 'a user agent has no parent');
 assert(!userRun.args.some((arg) => arg.startsWith('PI_BABYSIT_')) && !userRun.args.includes('--append-system-prompt'), JSON.stringify(userRun.args));
@@ -235,6 +245,30 @@ assert.equal(read().calls.filter((c) => c.args[0] === 'run').length, 2);
 `, {
 		sessions: { local: { "lead-pi": { id: "lead-pi", state: "running", alive: true, parent: null, cmd: ["pi", "--mode", "rpc"], title: "Lead agent" } } },
 	}, { env: { BABYSIT_SESSION_ID: "lead-pi", BABYSIT_NAMESPACE: "pi-rpc" } });
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+});
+
+test("agents start only on remote hosts whose babysit enforces the agent's limits", () => {
+	expect(agentHostVersionError("ts://a", "0.43.0")).toBeUndefined();
+	expect(agentHostVersionError("ts://a", "1.0.0")).toBeUndefined();
+	expect(agentHostVersionError("ts://a", "0.43.0-rc.1")).toContain("found babysit 0.43.0-rc.1");
+	expect(agentHostVersionError("ts://a", "0.42.1")).toContain("need babysit 0.43.0 or newer");
+	expect(agentHostVersionError("ts://a", undefined)).toContain("found an older babysit");
+	const result = runFakeScenario(`
+for (const [host, found] of [['ts://old', /found babysit 0\.42\.1/], ['ts://older', /found an older babysit/]]) {
+  for (const owner of ['self', 'user']) {
+    const refused = await call('run', { profile: 'subagent', owner, task: 't', host });
+    assert(refused.isError && found.test(text(refused)) && text(refused).includes('babysit upgrade'), JSON.stringify(refused));
+  }
+}
+// Processes do not depend on the extension there.
+const job = await call('run', { command: 'true', host: 'ts://old', continueAfterStart: true });
+assert(!job.isError, text(job));
+const agent = await call('run', { profile: 'subagent', task: 't', host: 'ts://new' });
+assert(!agent.isError, text(agent));
+assert.deepEqual(read().calls.filter((c) => c.args[0] === 'run').map((c) => c.host), ['ts://old', 'ts://new']);
+`, { versions: { "ts://old": "0.42.1", "ts://older": null } });
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });

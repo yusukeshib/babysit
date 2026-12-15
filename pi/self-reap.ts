@@ -23,8 +23,9 @@
  * (or any zero duration) disables it (falls back to the absolute --timeout).
  *
  * index.ts imports this module and installs the reaper when
- * PI_BABYSIT_SUBAGENT=1. It is also the dependency-free leaf both share, so the
- * duration grammar lives here.
+ * PI_BABYSIT_SUBAGENT=1, next to self-limits.ts (the worker's own budget and
+ * time warning). It is also the dependency-free leaf they all share, so the
+ * duration grammar and formatting live here.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -47,6 +48,16 @@ export function parseDuration(value: string | undefined): { amount: number; unit
 	const unit = (match[2]?.toLowerCase() ?? "s") as DurationUnit;
 	const ms = amount * DURATION_UNIT_MS[unit];
 	return Number.isSafeInteger(ms) ? { amount, unit, ms } : null;
+}
+
+/** Compact duration formatting: "42s", "3m12s", "1h04m". */
+export function fmtDuration(ms: number): string {
+	const s = Math.max(0, Math.round(ms / 1000));
+	if (s < 60) return `${s}s`;
+	const m = Math.floor(s / 60);
+	if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
+	const h = Math.floor(m / 60);
+	return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
 
 /** `parseDuration` in milliseconds. */

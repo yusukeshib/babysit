@@ -19,6 +19,7 @@ export class RegistryChannel<T extends { id: string }> {
 	private sequence = 0;
 	private phase: "hello" | "snapshot" | "ready" | "closed" = "hello";
 	private failure = "registry connection closed";
+	private babysitVersion: string | undefined;
 
 	constructor(command: string, args: string[], env: NodeJS.ProcessEnv) {
 		// Own a process group so closing also stops any transport grandchild.
@@ -42,6 +43,11 @@ export class RegistryChannel<T extends { id: string }> {
 
 	get closed(): boolean {
 		return this.phase === "closed";
+	}
+
+	/** The babysit version the host announced in its hello; undefined before it, or from versions that did not send one. */
+	get version(): string | undefined {
+		return this.babysitVersion;
 	}
 
 	close(reason = "registry connection closed"): void {
@@ -84,13 +90,14 @@ export class RegistryChannel<T extends { id: string }> {
 		return this.phase === "ready" ? { sessions: [...this.entries.values()] } : { sessions: [], error: this.failure };
 	}
 
-	private receive(event: { type?: unknown; protocol?: unknown; sessions?: T[]; session?: T; id?: unknown; sync?: unknown; message?: unknown }): void {
+	private receive(event: { type?: unknown; protocol?: unknown; version?: unknown; sessions?: T[]; session?: T; id?: unknown; sync?: unknown; message?: unknown }): void {
 		if (this.closed) return;
 		if (event.type === "error") throw new Error(String(event.message ?? "unspecified error"));
 		if (this.phase === "hello" && event.type === "hello") {
 			if (event.protocol !== EVENTS_PROTOCOL) {
 				throw new Error(`babysit events protocol ${String(event.protocol)} is unsupported (expected ${EVENTS_PROTOCOL})`);
 			}
+			if (typeof event.version === "string") this.babysitVersion = event.version;
 			this.phase = "snapshot";
 			return;
 		}

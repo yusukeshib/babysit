@@ -40,6 +40,12 @@ pi. A pi that does not run under babysit has no `BABYSIT_SESSION_ID`, so its
 subagents have no parent and babysit-app shows them as top-level agents. See
 [pi/README.md](pi/README.md#ownership-parent-owner-and-host).
 
+Limits: a subagent enforces its own task budget (`maxCost`, `maxTurns`,
+`maxToolCalls`, `maxUsageTokens`) and its time warning inside its own pi,
+from limits handed over in its environment at launch, so they hold after the
+pi that started it has ended; babysit still enforces the absolute timeout.
+Agents start on a remote host only when it runs babysit 0.43.0 or newer.
+
 Quitting pi: a real pi quit terminates only that pi session's own workers
 that would never end on their own: processes started with `timeout: "none"`,
 subagents with neither a timeout nor idle reaping, and untracked sessions

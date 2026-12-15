@@ -32,32 +32,6 @@ assert.deepEqual(read().calls.filter((c) => c.host === 'gone').map((c) => c.args
 	expect(result.stdout).toContain("scenario passed");
 }, 70_000);
 
-test("subagent budget enforcement does not hold back process notifications", () => {
-	// The poll tick awaited budget enforcement before notifying: a steer whose
-	// acknowledgement takes seconds delayed every unrelated completion.
-	const result = runFakeScenario(`
-metaRoot = process.env.PI_BABYSIT_DIR + '/fake';
-writeMeta('agent', { kind: 'subagent', namespace: 'pi/fake', babysitId: 'agent-1', name: 'agent', task: 't', promptOffset: 0, budget: { maxTurns: 1 }, startedAt: Date.now() });
-writeMeta('job', { kind: 'process', namespace: 'pi/fake', babysitId: 'job-1', name: 'job', command: 'true', notified: false, startedAt: Date.now() });
-set({
-	sessions: { local: { 'agent-1': { id: 'agent-1', state: 'running', alive: true }, 'job-1': { id: 'job-1', state: 'exited', alive: false, exit_code: 0 } } },
-	logs: { 'agent-1': '{"type":"turn_start"}\\n{"type":"turn_start"}\\n' },
-	expectDelayMs: 4000,
-});
-const started = Date.now();
-await startSession();
-for (const until = Date.now() + 10_000; messages.length === 0 && Date.now() < until; ) await new Promise((resolve) => setTimeout(resolve, 50));
-assert.equal(messages.length, 1, 'no notification');
-const elapsed = Date.now() - started;
-assert(elapsed < 3_000, 'notification waited for budget enforcement: ' + elapsed + 'ms');
-for (const until = Date.now() + 6_000; !meta('agent').budgetExceededAt && Date.now() < until; ) await new Promise((resolve) => setTimeout(resolve, 50));
-assert(meta('agent').budgetExceededAt, 'the budget was not enforced');
-assert(read().calls.some((c) => c.args[0] === 'send' && c.args.at(-1).includes('Hard budget reached')), 'no steer sent');
-`);
-	expect(result.status, result.stdout + result.stderr).toBe(0);
-	expect(result.stdout).toContain("scenario passed");
-});
-
 test("quit kills sessions started by own commands concurrently and accepts a dead tracked worker", () => {
 	const result = runFakeScenario(`
 await startSession();

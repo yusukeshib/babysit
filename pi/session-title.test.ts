@@ -25,7 +25,7 @@ if(command==='events'){
  save();
  const emit = value => console.log(JSON.stringify(value));
  const snapshot = () => Object.values(JSON.parse(fs.readFileSync(file,'utf8')).sessions[host] ?? {});
- emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:snapshot()});
+ emit({type:'hello',protocol:1,version:'0.43.0'}); emit({type:'snapshot',sessions:snapshot()});
  const rl=(await import('node:readline')).createInterface({input:process.stdin});
  rl.on('line',line=>{for(const session of snapshot()) emit({type:'changed',session}); emit({type:'synced',sync:JSON.parse(line).sync});});
  await new Promise(resolve=>rl.on('close',resolve)); process.exit(0);
