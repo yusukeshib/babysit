@@ -853,13 +853,15 @@ async function adoptSession(host: string, row: BsSession): Promise<{ id: string 
 		name: id,
 		description: row.title?.trim() || undefined,
 		...(kind === "process" ? { command: commandLine } : { launchCommand: commandLine }),
-		// Nothing it did before it was addressed here is reported.
+		// Nothing it did before it was addressed here is notified.
 		notified: true,
 		startedAt: Number.isFinite(startedAt) ? startedAt : undefined,
 	};
 	if (kind === "subagent") {
-		// Answers are read from the log after this point only, so an earlier task
-		// (someone else's) is never reported as an answer here.
+		// This pi's answer window starts here, so an earlier task (someone else's)
+		// is never reported as the reply to a message from here. The agent's latest
+		// answer, whoever asked, is read from the whole log on request
+		// (latestTaskOf: babysit_check, babysit_wait `latest`).
 		const status = await bs(["status", "-s", id, "--json"], { host, rawId: true });
 		let end: number | undefined;
 		try {
@@ -1770,12 +1772,19 @@ export function rpcResponsePattern(rpcId: string): string {
 
 /**
  * Raw log bytes of a session from byte `since`, through babysit on the
- * session's host. `end` is the log offset just past `bytes`.
+ * session's host. `end` is the log offset just past `bytes`. `until` ends the
+ * read after the line holding byte `until - 1`; `skipJson` (babysit
+ * `--skip-json` rules) replaces matching complete lines by length markers.
  */
-async function readLogFrom(id: string, since: number): Promise<{ bytes: Buffer; end: number; done: boolean }> {
-	const r = await bs(["log", "-s", id, "--since", String(Math.max(0, since)), "--raw", "--json"], {
-		unboundedStdout: true,
-	});
+async function readLogFrom(
+	id: string,
+	since: number,
+	opts: { until?: number; skipJson?: readonly string[] } = {},
+): Promise<{ bytes: Buffer; end: number; done: boolean }> {
+	const args = ["log", "-s", id, "--since", String(Math.max(0, since)), "--raw", "--json"];
+	if (opts.until !== undefined) args.push("--until", String(opts.until));
+	for (const rule of opts.skipJson ?? []) args.push("--skip-json", rule);
+	const r = await bs(args, { unboundedStdout: true });
 	if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `babysit log failed (exit ${r.code})`);
 	const parsed = JSON.parse(r.stdout) as { text?: string; offset?: number; done?: boolean };
 	const bytes = Buffer.from(parsed.text ?? "", "utf8");
@@ -2322,6 +2331,12 @@ export interface Progress {
 	/** Exact count, independent of the bounded recent-call ring. */
 	toolCallCount: number;
 	finalText: string;
+	/**
+	 * First line of the slice's first user message: for a slice that starts at a
+	 * task's accepted prompt, the sender line when the message has one (see
+	 * senderLineOf).
+	 */
+	firstMessageLine?: string;
 	/** Best-effort text from the currently streaming assistant message. */
 	streamingText: string;
 	/** Recent readable RPC output, independent of the latest assistant message. */
@@ -2543,7 +2558,7 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 			const message = event.message as
 				| {
 						role?: string;
-						content?: { type: string; text?: string }[];
+						content?: { type: string; text?: string }[] | string;
 						stopReason?: string;
 						errorMessage?: string;
 						usage?: {
@@ -2565,14 +2580,20 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 				| undefined;
 			// Compact RPC logs omit successful tool_execution_end payloads, but
 			// retain the corresponding toolResult message once.
-			if (message?.role === "toolResult") {
-				for (const block of message.content ?? []) {
+			if (message?.role === "user" && progress.firstMessageLine === undefined) {
+				const text = typeof message.content === "string"
+					? message.content
+					: (message.content ?? []).find((content) => content.type === "text" && content.text !== undefined)?.text ?? "";
+				progress.firstMessageLine = clip(text.split("\n", 1)[0].replace(/\r$/, ""), 1_000);
+			}
+			if (message?.role === "toolResult" && Array.isArray(message.content)) {
+				for (const block of message.content) {
 					if (block.type === "text" && block.text) appendProgressLog(progress, block.text, true);
 				}
 			}
 			if (message?.role === "assistant") {
 				statusDue = true;
-				const text = (message.content ?? [])
+				const text = (Array.isArray(message.content) ? message.content : [])
 					.filter((content) => content.type === "text" && content.text)
 					.map((content) => content.text)
 					.join("");
@@ -2721,11 +2742,13 @@ function dropTaskProgress(id: string): void {
 	const cached = taskProgressCache.get(id);
 	if (cached) stopProgressFollower(cached);
 	taskProgressCache.delete(id);
+	latestTaskCache.delete(id);
 }
 
 function clearTaskProgress(): void {
 	for (const cached of taskProgressCache.values()) stopProgressFollower(cached);
 	taskProgressCache.clear();
+	latestTaskCache.clear();
 }
 
 /** `--host` arguments naming a tracked session's host. */
@@ -2882,6 +2905,245 @@ function taskProgressOf(id: string): { progress: Progress; offset: number } {
 		progress: cached.progress,
 		offset: cached.offset - cached.pending.length,
 	};
+}
+
+// ---------------------------------------------------------------------------
+// an agent's latest answer, whoever asked
+// ---------------------------------------------------------------------------
+
+// The first line of every message pi-babysit sends an agent (senderLine).
+const SENDER_LINE_PATTERN = /^Message from agent ".*" \(host [^,]*, session [^)]*\):$/;
+
+/** `line` when it is a sender line (see senderLine), else undefined. */
+export function senderLineOf(line: string | undefined): string | undefined {
+	return line !== undefined && SENDER_LINE_PATTERN.test(line) ? line : undefined;
+}
+
+/**
+ * Lines the task-boundary scan never needs, which babysit replaces by length
+ * markers that keep offsets exact (`log --skip-json`): message streams, tool
+ * executions, turn and run ends, and message-history responses. What is left
+ * is small: responses, run starts and settles.
+ */
+export const TASK_SCAN_SKIP_JSON: readonly string[] = [
+	"type=message_update",
+	"type=message_start",
+	"type=message_end",
+	"type=tool_execution_start",
+	"type=tool_execution_update",
+	"type=tool_execution_end",
+	"type=turn_end",
+	"type=agent_end",
+	"type=response,command=get_messages",
+];
+
+/** Where an agent's tasks start in its RPC log, as scanned so far. */
+export interface TaskScan {
+	/** Log offset of the next line to scan (a line start). */
+	offset: number;
+	/**
+	 * The latest two task starts, oldest first: log offsets just past an
+	 * accepted prompt (a successful `prompt` response whose disposition is
+	 * `started`, or absent from older pi). The initial 0 stands for the log
+	 * start, before any prompt.
+	 */
+	starts: number[];
+	/** Offset just past the latest `agent_settled` line; -1 before any. */
+	lastSettle: number;
+	/** No run has started since the latest `agent_settled`. */
+	idle: boolean;
+}
+
+export function emptyTaskScan(): TaskScan {
+	return { offset: 0, starts: [0], lastSettle: -1, idle: false };
+}
+
+const SKIP_MARKER = /^\x1b_babysit-skip:(\d+)\x1b\\$/;
+
+/**
+ * Fold log text read from `scan.offset` with TASK_SCAN_SKIP_JSON into `scan`.
+ * Only complete lines count: the next read starts at the first incomplete one.
+ */
+export function scanTaskBoundaries(scan: TaskScan, text: string): void {
+	let offset = scan.offset;
+	let start = 0;
+	for (let newline = text.indexOf("\n"); newline >= 0; newline = text.indexOf("\n", start)) {
+		const line = text.slice(start, newline);
+		start = newline + 1;
+		const marker = SKIP_MARKER.exec(line);
+		if (marker) {
+			offset += Number(marker[1]);
+			continue;
+		}
+		offset += Buffer.byteLength(line) + 1;
+		const trimmed = line.replace(/\r$/, "").trim();
+		if (!trimmed.startsWith("{")) continue;
+		let event: { type?: unknown; command?: unknown; success?: unknown; data?: { disposition?: unknown } | null };
+		try {
+			event = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (event.type === "agent_start") {
+			scan.idle = false;
+		} else if (event.type === "agent_settled") {
+			scan.idle = true;
+			scan.lastSettle = offset;
+		} else if (event.type === "response" && event.command === "prompt" && event.success === true) {
+			// A queued prompt joins the running task; a handled one (an extension
+			// command) starts none.
+			const disposition = event.data?.disposition;
+			if (disposition === undefined || disposition === "started") scan.starts = [scan.starts[scan.starts.length - 1], offset];
+		}
+	}
+	scan.offset = offset;
+}
+
+/** Parse one task's log bytes (read from offset `start`), with the line where it settled. */
+export function parseTaskSlice(
+	bytes: Buffer,
+	start: number,
+): { progress: Progress; settle?: { start: number; end: number } } {
+	const progress = emptyProgress();
+	let settle: { start: number; end: number } | undefined;
+	let lineStart = 0;
+	while (lineStart < bytes.length) {
+		const newline = bytes.indexOf(0x0a, lineStart);
+		const end = newline < 0 ? bytes.length : newline + 1;
+		const wasSettled = progress.taskSettled;
+		parseEventLine(progress, bytes.subarray(lineStart, newline < 0 ? end : newline).toString("utf8"));
+		if (!wasSettled && progress.taskSettled) settle = { start: start + lineStart, end: start + end };
+		lineStart = end;
+	}
+	return { progress: updateProgressState(progress), settle };
+}
+
+/** Capture time (epoch ms) of log byte `offset` among babysit `log --timestamps` rows `[start, length, ms]`. */
+export function captureTimeAt(rows: unknown, offset: number): number | undefined {
+	if (!Array.isArray(rows)) return undefined;
+	for (const row of rows) {
+		if (!Array.isArray(row) || row.length !== 3 || !row.every((value) => typeof value === "number" && Number.isFinite(value))) continue;
+		if (row[0] <= offset && offset < row[0] + row[1]) return row[2];
+	}
+	return undefined;
+}
+
+/** An agent's settled task, found from its RPC log. */
+export interface LatestTask {
+	/** Log offset where the task starts (see TaskScan.starts). */
+	start: number;
+	/** Sender line of the task's first message, when it has one. */
+	sender?: string;
+	/** When it settled (capture time of its `agent_settled` line), when known. */
+	settledAt?: number;
+	/** The final answer (with an error, if any), bounded like every answer. */
+	body: string;
+	ok: boolean;
+}
+
+/** A latest answer with its label: who asked (the sender line) and when it settled. */
+export function formatLatestAnswer(task: LatestTask, now = Date.now()): string {
+	const settled = task.settledAt === undefined
+		? "at an unknown time"
+		: `${isoSeconds(task.settledAt)} (${fmtDuration(now - task.settledAt)} ago)`;
+	return `asked by: ${task.sender ?? "no sender line"}\nsettled: ${settled}\n\n${task.body}`;
+}
+
+interface LatestTaskState {
+	/** The most recent settled task, if any. */
+	task?: LatestTask;
+	/** The last prompt's task has settled and no run has started since. */
+	idle: boolean;
+	/** The log holds an `agent_settled` at all. */
+	everSettled: boolean;
+}
+
+interface LatestTaskCache {
+	scan: TaskScan;
+	/** Settled tasks by start; only the scan's current starts are kept. */
+	settled: Map<number, LatestTask>;
+	/**
+	 * Starts parsed without a settle: the latest one with the scan's lastSettle
+	 * at the time (parsed again only after a later settle), an earlier one with
+	 * UNSETTLED_FINAL (its slice is complete).
+	 */
+	unsettled: Map<number, number>;
+	/** Serializes reads of one agent, so no scanned text is folded in twice. */
+	tail: Promise<unknown>;
+}
+const UNSETTLED_FINAL = -2;
+const latestTaskCache = new Map<string, LatestTaskCache>();
+
+/** When log byte range `line` was captured, or undefined when babysit has no capture time for it. */
+async function captureTimeOf(id: string, line: { start: number; end: number }): Promise<number | undefined> {
+	const r = await bs(["log", "-s", id, "--since", String(line.start), "--raw", "--json", "--timestamps"], {
+		unboundedStdout: true,
+	});
+	if (r.code !== 0) return undefined;
+	try {
+		return captureTimeAt(JSON.parse(r.stdout).timestamps, line.end - 1);
+	} catch {
+		return undefined;
+	}
+}
+
+/** The task starting at `start` (ending before `until`) once settled, else undefined. */
+async function settledTaskAt(id: string, cached: LatestTaskCache, start: number, until?: number): Promise<LatestTask | undefined> {
+	const known = cached.settled.get(start);
+	if (known) return known;
+	const checked = cached.unsettled.get(start);
+	if (checked === UNSETTLED_FINAL) return undefined;
+	// The latest task cannot have settled without a settle after its start.
+	if (until === undefined && (cached.scan.lastSettle <= start || checked === cached.scan.lastSettle)) return undefined;
+	const read = await readLogFrom(id, start, until === undefined ? {} : { until });
+	const { progress, settle } = parseTaskSlice(read.bytes, start);
+	if (!settle) {
+		cached.unsettled.set(start, until === undefined ? cached.scan.lastSettle : UNSETTLED_FINAL);
+		return undefined;
+	}
+	const task: LatestTask = {
+		start,
+		sender: senderLineOf(progress.firstMessageLine),
+		settledAt: await captureTimeOf(id, settle),
+		...buildSubagentDoneResult(progress),
+	};
+	cached.settled.set(start, task);
+	return task;
+}
+
+/**
+ * An agent's most recent settled task, whoever asked, found from its RPC log
+ * alone (not from this pi's metadata): the task of its last accepted prompt
+ * once that settled, else the one before it. The scan is incremental; a
+ * settled task is parsed once.
+ */
+function latestTaskOf(id: string): Promise<LatestTaskState> {
+	let cached = latestTaskCache.get(id);
+	if (!cached) {
+		cached = { scan: emptyTaskScan(), settled: new Map(), unsettled: new Map(), tail: Promise.resolve() };
+		latestTaskCache.set(id, cached);
+	}
+	const entry = cached;
+	const result = entry.tail.then(async () => {
+		const read = await readLogFrom(id, entry.scan.offset, { skipJson: TASK_SCAN_SKIP_JSON });
+		if (read.end < entry.scan.offset) {
+			// The log is shorter than what was scanned: it was replaced; start over.
+			if (latestTaskCache.get(id) === entry) latestTaskCache.delete(id);
+			return latestTaskOf(id);
+		}
+		scanTaskBoundaries(entry.scan, read.bytes.toString("utf8"));
+		const starts = entry.scan.starts;
+		for (const start of entry.settled.keys()) if (!starts.includes(start)) entry.settled.delete(start);
+		for (const start of entry.unsettled.keys()) if (!starts.includes(start)) entry.unsettled.delete(start);
+		const latest = starts[starts.length - 1];
+		const previous = starts.length > 1 ? starts[0] : undefined;
+		const everSettled = entry.scan.lastSettle >= 0;
+		const current = await settledTaskAt(id, entry, latest);
+		if (current) return { task: current, idle: entry.scan.idle, everSettled };
+		return { task: previous === undefined ? undefined : await settledTaskAt(id, entry, previous, latest), idle: false, everSettled };
+	});
+	entry.tail = result.catch(() => undefined);
+	return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -3754,6 +4016,8 @@ interface WaitOutcome {
 	status?: BsSession | null;
 	progress?: Progress;
 	runtime?: string;
+	/** An agent's latest answer (`latest: true`), which collects nothing of this pi's own. */
+	latest?: LatestTask;
 }
 
 export type ProcessLifecycle = "attached" | "detached";
@@ -4007,6 +4271,85 @@ async function waitForTask(
 	}
 }
 
+const LATEST_WAIT_POLL_MS = 1_000;
+
+/**
+ * `babysit_wait { latest: true }` on one agent. While this pi owes itself an
+ * answer (the first task of an agent it started, or a message it sent, not
+ * collected yet), the usual wait for that answer: someone else's task is never
+ * reported as the reply to this pi's own message. Otherwise the agent's latest
+ * answer, whoever asked (latestTaskOf): at once when the agent is settled,
+ * else once it settles. It collects nothing.
+ */
+async function waitForLatest(id: string, limitMs: number | null, signal?: AbortSignal): Promise<WaitOutcome> {
+	const meta = readMeta(id);
+	if (meta?.subagentCollectedOffset !== meta?.promptOffset) return waitForTask(id, limitMs, signal);
+	const t0 = Date.now();
+	let idleChecked = false;
+	for (;;) {
+		const st = await statusOf(id);
+		let latest: LatestTaskState;
+		try {
+			latest = await latestTaskOf(id);
+		} catch (error) {
+			return {
+				id,
+				kind: "error",
+				ok: false,
+				text: `Cannot read the latest answer of agent ${id}: ${error instanceof Error ? error.message : String(error)}`,
+				status: st,
+			};
+		}
+		const running = st?.state === "running";
+		if (latest.task && (latest.idle || !running)) {
+			return {
+				id,
+				kind: "done",
+				ok: latest.task.ok,
+				text:
+					`Latest answer of agent ${id}${running ? "" : ` (state=${st?.state ?? "missing"}; a later task, if any, did not settle)`}.` +
+					(running ? ` Message it with babysit_send { description: "Message the agent", id: "${id}", text }.` : "") +
+					`\n${formatLatestAnswer(latest.task)}`,
+				status: st,
+				latest: latest.task,
+			};
+		}
+		if (!running) {
+			return {
+				id,
+				kind: "exited",
+				ok: false,
+				text: `Agent ${id} has no settled task in its log (state=${st?.state ?? "missing"}, exit_code=${st?.exit_code ?? "?"}).\nFull log: ${logPath(id)}`,
+				status: st,
+			};
+		}
+		// An agent that never settled may also have no task to settle.
+		if (!latest.task && !latest.everSettled && !idleChecked) {
+			idleChecked = true;
+			if ((await agentStreaming(id))?.streaming === false) {
+				return {
+					id,
+					kind: "done",
+					ok: true,
+					text: `Agent ${id} is idle and has no settled task in its log. Send it one with babysit_send { description: "Message the agent", id: "${id}", text }.`,
+					status: st,
+				};
+			}
+		}
+		let delay = LATEST_WAIT_POLL_MS;
+		if (limitMs != null) {
+			const remaining = limitMs - (Date.now() - t0);
+			if (remaining <= 0) {
+				return { id, kind: "timeout", ok: false, text: `⏱ wait timed out; agent ${id} is still working on a task.`, status: st };
+			}
+			delay = Math.min(delay, remaining);
+		}
+		if (await sleepUnlessAborted(delay, signal)) {
+			return { id, kind: "interrupted", ok: false, text: `wait for ${id} was interrupted.`, status: st };
+		}
+	}
+}
+
 /** Whether an agent session is streaming (RPC `get_state`), or undefined when unknown. */
 async function agentStreaming(id: string, timeout = "10s"): Promise<{ streaming: boolean; offset: number } | undefined> {
 	const gs = await sendRpc(id, { type: "get_state" });
@@ -4031,7 +4374,7 @@ function suppressNotify(id: string, reason: "observed" | "kill" = "observed"): v
 }
 
 function collectSubagentOutcome(outcome: WaitOutcome): void {
-	if (outcome.kind !== "done" && outcome.kind !== "exited") return;
+	if (outcome.latest || (outcome.kind !== "done" && outcome.kind !== "exited")) return;
 	const meta = readMeta(outcome.id);
 	if (!meta || meta.kind !== "subagent") return;
 	meta.subagentCollectedOffset = meta.promptOffset ?? 0;
@@ -4419,9 +4762,10 @@ const waitFor = (
 	limitMs: number | null,
 	signal?: AbortSignal,
 	expectPattern?: string,
+	latest = false,
 ): Promise<WaitOutcome> =>
 	kindOf(id) === "subagent"
-		? waitForTask(id, limitMs, signal)
+		? (latest ? waitForLatest(id, limitMs, signal) : waitForTask(id, limitMs, signal))
 		: waitForExit(id, limitMs, signal, expectPattern);
 
 /**
@@ -4436,9 +4780,10 @@ async function probeAfterSteering(
 	outcome: WaitOutcome,
 	signal?: AbortSignal,
 	expectPattern?: string,
+	latest = false,
 ): Promise<WaitOutcome> {
 	if (kindOf(outcome.id) === "subagent") {
-		const probed = await waitForTask(outcome.id, 0, signal);
+		const probed = await waitFor(outcome.id, 0, signal, undefined, latest);
 		return probed.kind === "timeout" || probed.kind === "interrupted" ? outcome : probed;
 	}
 	if (expectPattern) return outcome;
@@ -5288,6 +5633,7 @@ export default function (pi: ExtensionAPI) {
 			// Keep parsed progress for finished subagents whose result is still
 			// pending; otherwise each tick would re-parse their whole log.
 			pruneTerminalSessionCache(taskProgressCache, snapshot, pendingTerminal, stopProgressFollower);
+			pruneTerminalSessionCache(latestTaskCache, snapshot);
 			if (generation !== pollGeneration) return;
 			pollNeeded = shouldKeepPolling(snapshot, readMeta);
 			pollDeferredUntilMs = pollNeeded ? pollDeferredUntil(snapshot, readMeta, hostBackoffUntil) : 0;
@@ -5844,7 +6190,8 @@ export default function (pi: ExtensionAPI) {
 			"Inspect babysit session(s). Without an id: lists running sessions by default; use `state: \"all\"` " +
 			"for history, or filter by terminal state/kind. With an id: a process shows state + recent " +
 			"output, searches its log with `pattern`, " +
-			"or captures the rendered screen with `screen: true`; a subagent shows live progress " +
+			"or captures the rendered screen with `screen: true`; an agent shows live progress of your task with it " +
+			"and the latest answer of its most recent settled task, whoever asked, labeled with that task's sender line and settle time " +
 			"(or raw log matches with `pattern`). Results are bounded by `lines` and clipped. " +
 			"`scope: \"agents\"` lists running pi agent sessions on every tailnet host (host, babysit id, title, parent, state); " +
 			"`scope: \"hosts\"` lists this machine and every babysit host with its owner's label and description and current usage (CPU, memory, disk, GPU), to choose where to run. " +
@@ -6044,11 +6391,22 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			// --- subagent: analyze only bytes appended for the current task ---
+			// --- subagent: this pi's task window (the bytes appended since its
+			// launch, its last message or its adoption), then the latest answer of
+			// the agent's most recent settled task, whoever asked ---
 			await ensureTaskProgress(params.id, st.state);
 			const prog = taskProgressOf(params.id).progress;
 			const nTools = Math.min(Math.max(1, params.tools ?? 8), 50);
 			const recent = prog.toolCalls.slice(-nTools);
+			let latest: LatestTaskState | undefined;
+			let latestError: string | undefined;
+			try {
+				latest = await latestTaskOf(params.id);
+			} catch (error) {
+				latestError = error instanceof Error ? error.message : String(error);
+			}
+			// Nothing happened in this pi's window (a reference it has not messaged).
+			const windowEmpty = prog.agentStarts === 0 && prog.agentSettled === 0 && prog.toolCallCount === 0 && !prog.finalText.trim();
 
 			const parts: string[] = [];
 			let header = `[subagent${meta.host ? ` host=${meta.host}` : ""}] state=${st.state}`;
@@ -6059,7 +6417,9 @@ export default function (pi: ExtensionAPI) {
 					? " · task-complete (idle — follow-up via babysit_send, or babysit_kill)"
 					: prog.waitingOnProcess
 						? " · waiting-on-background-process"
-						: " · working";
+						: windowEmpty && latest?.idle
+							? " · idle (follow-up via babysit_send, or babysit_kill)"
+							: " · working";
 			}
 			if (st.exit_code != null) header += ` exit_code=${st.exit_code}`;
 			header += ` turns=${prog.turns} calls=${prog.modelCalls} tools=${prog.toolCallCount}`;
@@ -6080,8 +6440,15 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 
-			if (prog.finalText.trim()) {
+			// This pi's own settled task, when it is also the latest, is shown once,
+			// as the latest answer.
+			const windowIsLatest = prog.done && latest?.task !== undefined && latest.task.start === meta.promptOffset;
+			if (windowIsLatest) {
+				/* shown below */
+			} else if (prog.finalText.trim()) {
 				parts.push(`--- answer so far ---\n${clip(prog.finalText.trim(), ANSWER_MAX_BYTES)}`);
+			} else if (windowEmpty && !startedHere(meta)) {
+				parts.push("(nothing since this Pi session last messaged or adopted it)");
 			} else if (prog.toolCallCount === 0 && st.state !== "running") {
 				parts.push(buildSubagentExitDiagnostic(prog, logPath(params.id)));
 			} else if (prog.toolCallCount === 0) {
@@ -6089,10 +6456,23 @@ export default function (pi: ExtensionAPI) {
 			} else {
 				parts.push("(working… no answer text yet)");
 			}
+			if (latest?.task) {
+				parts.push(`--- latest answer (its most recent settled task, whoever asked) ---\n${formatLatestAnswer(latest.task)}`);
+			} else if (latestError) {
+				parts.push(`(latest answer unavailable: ${clip(latestError, 1_000)})`);
+			} else {
+				parts.push("(no settled task in its log yet)");
+			}
 
 			return {
 				content: [{ type: "text", text: clip(parts.join("\n"), checkMaxBytes) }],
-				details: { status: st, progress: prog, kind: "subagent", logPath: logPath(params.id) },
+				details: {
+					status: st,
+					progress: prog,
+					kind: "subagent",
+					logPath: logPath(params.id),
+					...(latest?.task ? { latest: { start: latest.task.start, sender: latest.task.sender ?? null, settledAt: latest.task.settledAt ?? null, ok: latest.task.ok } } : {}),
+				},
 			};
 		},
 	});
@@ -6348,8 +6728,11 @@ export default function (pi: ExtensionAPI) {
 			"is delivered; the waited-on sessions keep running. " +
 			"Prefer ending your turn over babysit_wait when a process result is not needed this turn — " +
 			"the exit notification will resume you. For an agent you messaged, the answer is the agent's reply to your message. " +
+			"With `latest: true`, an agent that owes you no answer (nothing you sent or started is uncollected) returns its latest answer, " +
+			"whoever asked, labeled with that task's sender line and settle time: at once when it is settled, else once it settles; " +
+			"use it to take over agents whose starter is gone. " +
 			"`host` addresses sessions on another host by babysit id.",
-		promptSnippet: "Block until session(s) finish — process exit / output pattern / agent task or answer done",
+		promptSnippet: "Block until session(s) finish — process exit / output pattern / agent task or answer done — or read any agent's latest answer",
 		parameters: Type.Object({
 			description: descriptionSchema,
 			id: Type.Optional(Type.String({ description: "Session id (single wait)." })),
@@ -6372,6 +6755,14 @@ export default function (pi: ExtensionAPI) {
 				Type.String({
 					description:
 						"Process only: return as soon as this regex appears in the output (readiness marker) instead of waiting for exit.",
+				}),
+			),
+			latest: Type.Optional(
+				Type.Boolean({
+					description:
+						"Agent only: return the agent's latest answer, whoever asked (labeled with the task's sender line and settle time), " +
+						"at once when it is settled, else once it settles. While it owes you an answer (your uncollected message or task), " +
+						"you get that answer as without it.",
 				}),
 			),
 			maxBytes: Type.Optional(
@@ -6433,11 +6824,12 @@ export default function (pi: ExtensionAPI) {
 				const waitSignal = interruption.signal;
 				const steeringInterrupted = (outcome: WaitOutcome) =>
 					outcome.kind === "interrupted" && interruption.steered() && !signal?.aborted;
+				const latest = params.latest === true;
 				const settleSteered = async (outcome: WaitOutcome) =>
-					steeringInterrupted(outcome) ? probeAfterSteering(outcome, signal, params.expect) : outcome;
+					steeringInterrupted(outcome) ? probeAfterSteering(outcome, signal, params.expect, latest) : outcome;
 
 				if (ids.length === 1) {
-					const r = await settleSteered(await waitFor(ids[0], limitMs, waitSignal, params.expect));
+					const r = await settleSteered(await waitFor(ids[0], limitMs, waitSignal, params.expect, latest));
 					if (steeringInterrupted(r)) {
 						return {
 							content: [{ type: "text" as const, text: steeringInterruptedWaitText([r.id]) }],
@@ -6462,6 +6854,7 @@ export default function (pi: ExtensionAPI) {
 							timedOut: r.kind === "timeout",
 							interrupted: r.kind === "interrupted",
 							completions: timedWaitCompletions([r]),
+							...(r.latest ? { latest: { start: r.latest.start, sender: r.latest.sender ?? null, settledAt: r.latest.settledAt ?? null } } : {}),
 						},
 					};
 				}
@@ -6469,7 +6862,7 @@ export default function (pi: ExtensionAPI) {
 				if ((params.mode ?? "all") === "all") {
 					// Parallel waits; report every result in input order.
 					const results = await Promise.all(
-						ids.map(async (i) => settleSteered(await waitFor(i, limitMs, waitSignal, params.expect))),
+						ids.map(async (i) => settleSteered(await waitFor(i, limitMs, waitSignal, params.expect, latest))),
 					);
 					// Sessions that finished before the steering arrived are still reported
 					// and collected; only the unfinished ones are left to keep running.
@@ -6509,7 +6902,7 @@ export default function (pi: ExtensionAPI) {
 				if (waitSignal.aborted) ctrl.abort();
 				else waitSignal.addEventListener("abort", onOuterAbort, { once: true });
 				try {
-					const waits = ids.map((i) => waitFor(i, limitMs, ctrl.signal, params.expect));
+					const waits = ids.map((i) => waitFor(i, limitMs, ctrl.signal, params.expect, latest));
 					const winner = await Promise.race(waits);
 					// Cancel the other waiters and collect what each returns: one that was
 					// already past its wait when cancelled reports a finished session (its

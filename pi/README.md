@@ -118,9 +118,9 @@ of that call.
 | Tool | What it does |
 | ---- | ------------ |
 | `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`/`host`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start an agent (`description`, `profile: "subagent"`, `task`, optional `host`/`name`/`model`/`tools`/`timeout`/`reapAfter`/budget fields/`noParent`): it records this pi as its parent unless `noParent: true`, and its answer is optional to read with `babysit_wait`. Subagent `continueAfterStart: true` is accepted as a compatibility alias for the default background behavior. Quick commands return inline; longer process runs notify in the background |
-| `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead, and `scope: "hosts"` lists this machine and every babysit host with its label, description and current usage. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
+| `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead, and `scope: "hosts"` lists this machine and every babysit host with its label, description and current usage. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; an agent shows the progress of this pi's task with it and the [latest answer](#an-agents-latest-answer) of its most recent settled task, whoever asked; `maxBytes` overrides the 4 KB default up to 24 KB |
 | `babysit_send` | Process: type `text` / press `keys` into the PTY. Agent: every message starts with your sender line. An agent started here: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state. Any other agent (optional `host`): a prompt when it is idle or steering while it streams |
-| `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), agent task completion or answer. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
+| `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), agent task completion or answer; `latest: true` returns an agent's [latest answer](#an-agents-latest-answer), whoever asked. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
 | `babysit_kill` | Terminate a session (optional `host`), verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself |
 
 ### Addressing any session
@@ -158,7 +158,8 @@ The answer is the final assistant text between the message and the first
 `agent_settled` after it, so a later message from someone else does not
 replace it; `babysit_wait` returns it and a notification reports that the
 agent settled, its answer optional to read. Before anything was sent from
-here, `babysit_wait` on an idle reference returns at once.
+here, `babysit_wait` on an idle reference returns at once (with
+`latest: true`, with its latest answer).
 
 Any client may write to any agent, an agent started here included (another
 pi, or the user in babysit-app). pi-babysit gives each RPC command it awaits a
@@ -168,6 +169,43 @@ message to an agent started here whose task already settled opens a new
 answer window even when it joins someone else's run as steering, so
 `babysit_wait` returns the answer to it, not the previous task's; any message
 to a reference does the same.
+
+### An agent's latest answer
+
+Any agent can read another agent's latest answer, whoever asked, so a
+replacement lead can take over workers whose starter is gone. The answer is
+found from the agent's RPC log alone, not from this pi's metadata: a task
+starts just after an accepted `prompt` (a successful response whose
+disposition is `started`, or absent from older pi; a queued prompt joins the
+running task, a handled one starts none), and its answer ends at its first
+completing `agent_settled`, as for this pi's own tasks. The most recent
+settled task is the last prompt's once it settled, else the one before it.
+The answer is labeled with the first line of the task's first message when it
+is a sender line (else "no sender line") and the time its `agent_settled`
+line was captured (babysit's capture timestamps; "unknown" without them):
+
+```text
+asked by: Message from agent "Release lead" (host ts://mac, session 3f9a1c2b):
+settled: 2026-12-15T13:00:00Z (4m10s ago)
+
+<final answer>
+```
+
+- `babysit_check` on an agent shows it after the progress of this pi's task
+  window (bounded like other check output). This pi's own settled task, when
+  it is also the latest, is shown once.
+- `babysit_wait { latest: true }` returns it at once when the agent is
+  settled (the last prompt's task settled and no run started since), or
+  waits until it is; on an agent that has exited it returns the last settled
+  task. While the agent owes this pi an answer (the first task of an agent
+  started here, or a message sent from here, not yet collected), the wait is
+  the usual one for that answer: someone else's task is never reported as the
+  reply to this pi's own message. It collects nothing. Processes ignore it.
+
+The log is scanned incrementally with `babysit log --skip-json`, which
+replaces message streams, tool executions, turn and run ends and
+`get_messages` responses by length markers, so only small lines are read;
+each settled task is parsed once.
 
 The built-in `bash` tool is removed from the active tool set so the model does
 not waste a failed tool turn before choosing `babysit_run`. Process commands
@@ -289,6 +327,7 @@ babysit_check { description: "Find agents on every host", scope: "agents" }
 babysit_check { description: "Choose an idle GPU host", scope: "hosts" }
 babysit_send { description: "Ask the release agent", host: "ts://mac", id: "3f9a1c2b", text: "Is the 0.38.0 release done?" }
 babysit_wait { description: "Read the release agent's answer", host: "ts://mac", id: "3f9a1c2b", timeout: "10m" }
+babysit_wait { description: "Take over a worker: read its latest answer", host: "ts://mac", id: "7c2e9d10", latest: true }
 ```
 
 What differs between hosts are facts of the host, not code paths. `cwd`

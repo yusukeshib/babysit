@@ -30,7 +30,13 @@ nothing else. An agent's first task and every message to an agent start with
 a sender line naming the sending agent, and a human may message any agent
 through babysit-app. Agents may start agents of their own (there is no depth
 limit). An agent's answer is optional to read: its starter is told when it
-settles, and `babysit_wait` returns the answer. `babysit_check`,
+settles, and `babysit_wait` returns the answer. Any agent can read another
+agent's latest answer, whoever asked, so a replacement lead can take over
+workers whose starter is gone: `babysit_check` on an agent shows the final
+answer of its most recent settled task, labeled with that task's sender line
+and settle time, and `babysit_wait { latest: true }` returns it (at once
+when the agent is settled, else once it settles) unless the agent still owes
+this pi the answer to its own message. `babysit_check`,
 `babysit_send`, `babysit_wait` and `babysit_kill` address any session on any
 host by `host` and babysit id (another pi's agents included), and
 `babysit_check { scope: "agents" }` lists the agent sessions on every host;
