@@ -873,7 +873,9 @@ async fn handle_attach(
 /// The output source of a raw (not view-filtered) attach.
 struct RawStream {
     output: OutputReceiver,
-    /// A chunk to send before the queue: the fresh client's backlog.
+    /// A chunk to send before the queue (after any replay): the fresh
+    /// client's backlog, or for a resume (also after lagging) the output not
+    /// yet in the log when it subscribed.
     pending: Option<OutputChunk>,
     /// Offset frames (protocol v1) rather than plain output frames.
     resumable: bool,
@@ -1766,6 +1768,98 @@ mod tests {
         let (_client, (received_end, code)) = reader.await.unwrap();
         assert_eq!(received_end, end);
         assert_eq!(code, 3);
+        finished(task).await;
+    }
+
+    /// A protocol-v1 client that lags while a log write is in flight (a
+    /// stalled disk) catches up from the log up to where the log ends, then
+    /// gets the output still being written from memory: nothing is skipped.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_lags_during_a_stuck_log_write_misses_nothing() {
+        let session = TestSession::new("attach-lag-stuck", None);
+        session.hub.broadcast(&pattern(0, 1000));
+        let (mut client, task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
+        // Not reading: the handler blocks on the socket and its queue lags.
+        let mut offset = 1000;
+        while offset < 1000 + 3 * CLIENT_QUEUE_CAP as u64 {
+            session.hub.broadcast(&pattern(offset, 8192));
+            offset += 8192;
+        }
+        // The log is now a pipe nobody reads: the next write blocks, so the
+        // log ends at `on_disk` while the chunk after it is only in memory.
+        let on_disk = offset;
+        let stuck = 256 * 1024;
+        let (mut pipe_reader, pipe_writer) = std::io::pipe().unwrap();
+        session
+            .hub
+            .replace_log_for_test(Some(std::fs::File::from(std::os::fd::OwnedFd::from(
+                pipe_writer,
+            ))));
+        let writer = {
+            let hub = session.hub.clone();
+            std::thread::spawn(move || hub.broadcast(&pattern(on_disk, stuck)))
+        };
+        // Wait until the stuck chunk has its offset (it is past the end).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let probe = session.hub.subscribe_resumable(Some(on_disk)).unwrap();
+            if let Some(tail) = probe.backlog {
+                assert_eq!(probe.snapshot_end, on_disk);
+                assert_eq!((tail.offset, tail.data.len()), (on_disk, stuck));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!writer.is_finished(), "the log write did not block");
+
+        // The client reads again: it replays `[next, on_disk)` from the log,
+        // then gets the stuck chunk from memory while the write still blocks.
+        let end = on_disk + stuck as u64;
+        let mut next = 0;
+        while next < end {
+            let (tag, payload) = next_frame(&mut client).await;
+            assert_eq!(tag, attach::S_OUTPUT_OFFSET);
+            let offset = u64::from_be_bytes(payload[..8].try_into().unwrap());
+            assert_eq!(offset, next, "gap or duplicate in the offset stream");
+            assert!(payload[8..] == pattern(offset, payload.len() - 8));
+            next += (payload.len() - 8) as u64;
+        }
+        assert!(!writer.is_finished(), "the log write did not block");
+
+        // The disk catches up: what the pipe got goes to the log file.
+        let log_path = session.handle.bs.output_log_path("s");
+        let hub = session.hub.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            let drained = std::thread::spawn(move || {
+                std::io::copy(&mut pipe_reader, &mut log).unwrap();
+            });
+            writer.join().unwrap();
+            hub.replace_log_for_test(Some(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_path)
+                    .unwrap(),
+            ));
+            drained.join().unwrap();
+        })
+        .await
+        .unwrap();
+        session.hub.broadcast(&pattern(end, 100));
+        session.exit(0);
+        assert_eq!(
+            read_resumable_until_exit(&mut client, end).await,
+            (end + 100, 0)
+        );
         finished(task).await;
     }
 

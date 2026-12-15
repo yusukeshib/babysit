@@ -186,20 +186,21 @@ impl HubInner {
         files.timestamps = None;
     }
 
-    /// Record the outcome of a log write that ended at `end`. Returns whether
-    /// the capture state changed, and whether the write was the plain write
-    /// of one chunk (no recovery), which gets a timestamp row.
+    /// Record the outcome of a log write that ended at `end`.
     fn log_written(
         &mut self,
         files: &mut CaptureFiles,
         end: u64,
         result: std::io::Result<()>,
-    ) -> (bool, bool) {
+    ) -> LogWritten {
         self.log_end = end;
         match result {
             Ok(()) => {
                 let recovered = self.capture_problem.take().is_some();
-                (recovered, !recovered)
+                LogWritten {
+                    changed: recovered,
+                    record_row: !recovered,
+                }
             }
             Err(error) => {
                 // Timestamps are optional metadata; rows for the missing
@@ -210,10 +211,22 @@ impl HubInner {
                     offset: end,
                     error: error.to_string(),
                 });
-                (first, false)
+                LogWritten {
+                    changed: first,
+                    record_row: false,
+                }
             }
         }
     }
+}
+
+/// The outcome of a log write, as [`HubInner::log_written`] records it.
+struct LogWritten {
+    /// The capture state changed (a write failed first, or recovered).
+    changed: bool,
+    /// The write was the plain write of one chunk (no recovery), which gets
+    /// a timestamp row.
+    record_row: bool,
 }
 
 /// Write all of `data`, advancing `end` by every byte the file accepted, so a
@@ -388,11 +401,12 @@ impl OutputHub {
         if data.is_empty() {
             return;
         }
+        // When the chunk arrived, not when a slow disk let it be written.
+        let timestamp = now_ms();
         // Held until the chunk is on disk: writes happen in offset order.
         let Ok(mut files) = self.capture.lock() else {
             return;
         };
-        let timestamp = now_ms();
         let (offset, mut end, write) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
@@ -426,7 +440,10 @@ impl OutputHub {
             return;
         };
         let result = write_tracking(log, &bytes, &mut end);
-        let Ok((changed, record_row)) = self
+        let Ok(LogWritten {
+            changed,
+            record_row,
+        }) = self
             .inner
             .lock()
             .map(|mut g| g.log_written(&mut files, end, result))
@@ -451,6 +468,12 @@ impl OutputHub {
     #[cfg(test)]
     pub(crate) fn break_log_for_test(&self, path: &Path) {
         self.capture.lock().unwrap().log = Some(File::open(path).unwrap());
+    }
+
+    /// Make the log write to `log` instead (`None`: capture nothing).
+    #[cfg(test)]
+    pub(crate) fn replace_log_for_test(&self, log: Option<File>) {
+        self.capture.lock().unwrap().log = log;
     }
 
     /// Undo [`break_log_for_test`](Self::break_log_for_test).
@@ -591,10 +614,11 @@ struct InputRequest {
     /// Where the outcome goes, for writers that wait for it (`send`).
     reply: Option<tokio::sync::oneshot::Sender<InputOutcome>>,
     /// Progress of a waited-for write ([`INPUT_QUEUED`], [`INPUT_WRITING`],
-    /// [`INPUT_CANCELLED`]), shared with the waiting writer so it can tell
-    /// whether any byte may have been written when it gives up.
+    /// [`INPUT_WROTE`], [`INPUT_CANCELLED`]), shared with the waiting writer
+    /// so it can tell whether any byte may have been written when it gives
+    /// up.
     progress: Option<Arc<AtomicU8>>,
-    /// When the waiting writer gives up: no write starts after it.
+    /// When the waiting writer gives up: no piece is started after it.
     deadline: Option<std::time::Instant>,
 }
 
@@ -635,20 +659,25 @@ enum InputEnd {
     Close,
     /// Type the terminal's end-of-file character, read from the terminal's
     /// current settings through this duplicate of the PTY master.
-    Terminal(Option<TerminalFd>),
+    Terminal(Option<InputFd>),
 }
 
+/// A descriptor of the command's input: the pipe's write end, or the PTY
+/// master.
 #[cfg(unix)]
-type TerminalFd = std::os::fd::OwnedFd;
+type InputFd = std::os::fd::OwnedFd;
 #[cfg(not(unix))]
-type TerminalFd = std::convert::Infallible;
+type InputFd = std::convert::Infallible;
 
 /// The request waits in the queue; nothing of it has been written.
 const INPUT_QUEUED: u8 = 0;
-/// The input thread took the request and may have written part of it.
+/// The input thread took the request; no write of it has started yet.
 const INPUT_WRITING: u8 = 1;
-/// The waiting writer gave up: the input thread discards what is left.
+/// The waiting writer gave up: the input thread discards what is left and
+/// starts no further write.
 const INPUT_CANCELLED: u8 = 2;
+/// A write of the request started: part of it may have been written.
+const INPUT_WROTE: u8 = 3;
 
 /// What the input thread reports for a waited-for write.
 struct InputOutcome {
@@ -1085,11 +1114,13 @@ impl Pane {
     /// when the command closed its input, or when it does not read it within
     /// `timeout`; the part not yet written is then discarded. The input is
     /// written in pieces of at most [`INPUT_CHUNK`] bytes, each only once the
-    /// input has room for it, and none is started after the deadline. A write
-    /// to a pipe never blocks then; a write to a terminal can still block
-    /// with part of its piece taken, and the rest of that piece reaches the
-    /// command when it reads again. The error tells whether any byte may have
-    /// been written ([`InputError::may_have_written`]).
+    /// input has room for it, and none is started after the deadline or once
+    /// the timeout is reported. A write to a pipe never blocks then; a write
+    /// to a terminal can still block with part of its piece taken, and the
+    /// rest of that piece reaches the command when it reads again. The error
+    /// tells whether any byte may have been written
+    /// ([`InputError::may_have_written`]): on a timeout, exactly when a piece
+    /// was started.
     pub async fn send_input(
         &self,
         bytes: Vec<u8>,
@@ -1122,9 +1153,10 @@ impl Pane {
             Ok(Ok(InputOutcome { result: Ok(()), .. })) => Ok(()),
             // The input thread reached the deadline first.
             Ok(Ok(InputOutcome {
-                result: Err(error),
-                written,
-            })) if error.kind() == std::io::ErrorKind::TimedOut => Err(timed_out(written > 0)),
+                result: Err(error), ..
+            })) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Err(timed_out(progress.load(Ordering::SeqCst) == INPUT_WROTE))
+            }
             Ok(Ok(InputOutcome {
                 result: Err(error),
                 written,
@@ -1135,13 +1167,13 @@ impl Pane {
             }),
             // The input thread ended without reporting.
             Ok(Err(_)) => Err(InputError::closed(
-                progress.load(Ordering::SeqCst) != INPUT_QUEUED,
+                progress.load(Ordering::SeqCst) == INPUT_WROTE,
             )),
             Err(_) => {
-                // Cancel it; if the input thread had not taken it yet, it
-                // never writes any of it.
+                // Cancel it; unless the input thread had started a piece
+                // already, it never writes any of it.
                 let previous = progress.swap(INPUT_CANCELLED, Ordering::SeqCst);
-                Err(timed_out(previous != INPUT_QUEUED))
+                Err(timed_out(previous == INPUT_WROTE))
             }
         }
     }
@@ -1342,7 +1374,7 @@ struct InputWriter {
     /// before each write ([`wait_writable`]). Dropped with `writer`, so
     /// closing a pipe closes it for good. `None` when it cannot be had:
     /// writes then block until the command reads.
-    ready: Option<TerminalFd>,
+    ready: Option<InputFd>,
 }
 
 /// Start a thread. Unlike `thread::spawn`, failing to (the OS refuses a
@@ -1364,7 +1396,7 @@ fn spawn_thread(name: &str, body: impl FnOnce() + Send + 'static) -> std::io::Re
 /// settings (and poll it for room) for as long as it runs. `None` when it
 /// cannot be had; the default end-of-file character is used then.
 #[cfg(unix)]
-fn terminal_fd(master: &dyn MasterPty) -> Option<TerminalFd> {
+fn terminal_fd(master: &dyn MasterPty) -> Option<InputFd> {
     use std::os::fd::BorrowedFd;
     let fd = master.as_raw_fd()?;
     // SAFETY: `master` owns `fd` and keeps it open for this call.
@@ -1374,7 +1406,7 @@ fn terminal_fd(master: &dyn MasterPty) -> Option<TerminalFd> {
 }
 
 #[cfg(not(unix))]
-fn terminal_fd(_master: &dyn MasterPty) -> Option<TerminalFd> {
+fn terminal_fd(_master: &dyn MasterPty) -> Option<InputFd> {
     None
 }
 
@@ -1389,7 +1421,7 @@ const DEFAULT_VEOF: u8 = 0x04;
 /// end it without adding a byte, but only in canonical mode: a line editor
 /// in raw mode (readline) takes Ctrl-D on a non-empty line as delete-char and
 /// would never end, and the mode can change between this write and the read.
-fn terminal_eof(fd: Option<&TerminalFd>, line_open: bool) -> Vec<u8> {
+fn terminal_eof(fd: Option<&InputFd>, line_open: bool) -> Vec<u8> {
     let Some(veof) = terminal_veof(fd) else {
         return Vec::new();
     };
@@ -1401,7 +1433,7 @@ fn terminal_eof(fd: Option<&TerminalFd>, line_open: bool) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn terminal_veof(fd: Option<&TerminalFd>) -> Option<u8> {
+fn terminal_veof(fd: Option<&InputFd>) -> Option<u8> {
     use nix::sys::termios::{SpecialCharacterIndices, tcgetattr};
     let Some(fd) = fd else {
         return Some(DEFAULT_VEOF);
@@ -1415,7 +1447,7 @@ fn terminal_veof(fd: Option<&TerminalFd>) -> Option<u8> {
 }
 
 #[cfg(not(unix))]
-fn terminal_veof(_fd: Option<&TerminalFd>) -> Option<u8> {
+fn terminal_veof(_fd: Option<&InputFd>) -> Option<u8> {
     Some(DEFAULT_VEOF)
 }
 
@@ -1429,7 +1461,6 @@ fn write_input(
     progress: Option<&AtomicU8>,
     deadline: Option<std::time::Instant>,
 ) -> (std::io::Result<()>, usize) {
-    let cancelled = || std::io::Error::from(std::io::ErrorKind::TimedOut);
     if let Some(progress) = progress
         && progress
             .compare_exchange(
@@ -1441,11 +1472,13 @@ fn write_input(
             .is_err()
     {
         // The waiting writer gave up before the write started.
-        return (Err(cancelled()), 0);
+        return (Err(input_timed_out()), 0);
     }
     let mut written = 0;
     while written < data.len() {
-        if let Err(error) = wait_writable(input.ready.as_ref(), progress, deadline) {
+        if let Err(error) = wait_writable(input.ready.as_ref(), progress, deadline)
+            .and_then(|()| start_piece(progress, deadline))
+        {
             return (Err(error), written);
         }
         let end = data.len().min(written + INPUT_CHUNK);
@@ -1459,6 +1492,38 @@ fn write_input(
     (input.writer.flush(), written)
 }
 
+/// The error of an input write that reached its deadline or was cancelled.
+fn input_timed_out() -> std::io::Error {
+    std::io::ErrorKind::TimedOut.into()
+}
+
+/// Claim the start of the next piece of a write, right before it: fails with
+/// `TimedOut` once the `deadline` passed or the waiting writer gave up. The
+/// claim and the waiting writer's cancellation are one atomic exchange each,
+/// so a piece starts only if the waiter will report it as possibly written
+/// ([`INPUT_WROTE`]), and none starts after the waiter reported a timeout.
+fn start_piece(
+    progress: Option<&AtomicU8>,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<()> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return Err(input_timed_out());
+    }
+    match progress {
+        Some(progress) => match progress.compare_exchange(
+            INPUT_WRITING,
+            INPUT_WROTE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) | Err(INPUT_WROTE) => Ok(()),
+            // Cancelled.
+            Err(_) => Err(input_timed_out()),
+        },
+        None => Ok(()),
+    }
+}
+
 /// How often a wait for room in the input checks whether its writer gave up.
 const INPUT_CANCEL_CHECK: Duration = Duration::from_millis(50);
 
@@ -1468,21 +1533,20 @@ const INPUT_CANCEL_CHECK: Duration = Duration::from_millis(50);
 /// as ready: the write reports the error. Without a descriptor only the
 /// deadline and the cancellation are checked.
 fn wait_writable(
-    ready: Option<&TerminalFd>,
+    ready: Option<&InputFd>,
     progress: Option<&AtomicU8>,
     deadline: Option<std::time::Instant>,
 ) -> std::io::Result<()> {
-    let gave_up = || std::io::Error::from(std::io::ErrorKind::TimedOut);
     loop {
         if progress.is_some_and(|progress| progress.load(Ordering::SeqCst) == INPUT_CANCELLED) {
-            return Err(gave_up());
+            return Err(input_timed_out());
         }
         // How long to wait before checking again; `None` waits for room.
         let slice = match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    return Err(gave_up());
+                    return Err(input_timed_out());
                 }
                 Some(left.min(INPUT_CANCEL_CHECK))
             }
@@ -2327,13 +2391,14 @@ mod tests {
 
     /// A send that times out stops writing at its deadline: the command does
     /// not get the rest of the text when it reads again. It gets at most what
-    /// its input buffer held at the deadline.
+    /// its input buffer held at the deadline. A send that then finds no room
+    /// at all reports that it wrote nothing.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_timed_out_send_writes_nothing_more_after_its_deadline() {
-        // Reads nothing for a second, then counts what arrives within a
+        // Reads nothing for two seconds, then counts what arrives within a
         // second.
-        let count = "sleep 1; exec 3<&0; (cat <&3 & p=$!; sleep 1; kill $p) | wc -c";
+        let count = "sleep 2; exec 3<&0; (cat <&3 & p=$!; sleep 1; kill $p) | wc -c";
         for (tty, bound) in [(false, 64 * 1024 + INPUT_CHUNK), (true, 256 * 1024)] {
             let hub = OutputHub::new();
             let mut output = hub.subscribe();
@@ -2366,6 +2431,12 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("timed out"), "{error}");
             assert!(error.may_have_written());
+            let error = pane
+                .send_input(b"x".to_vec(), Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{error}");
+            assert!(!error.may_have_written(), "tty={tty}: no room, no piece");
             let (rest, _) = output_until_exit(&pane, &mut output).await;
             seen.extend_from_slice(&rest);
             let text = String::from_utf8_lossy(&seen);
@@ -2421,6 +2492,110 @@ mod tests {
             .unwrap();
         outcome.await.unwrap().result.unwrap();
         assert_eq!(*written.lock().unwrap(), b"data\n\x1b[1;1R\x04");
+    }
+
+    /// A piece is claimed right before its write: not after the deadline,
+    /// not after the waiting writer gave up, and a claimed piece is visible
+    /// to the waiter as a started write.
+    #[test]
+    fn a_piece_starts_only_before_the_deadline_and_any_cancellation() {
+        let now = std::time::Instant::now();
+        let later = Some(now + Duration::from_secs(60));
+        let progress = AtomicU8::new(INPUT_WRITING);
+        let past = Some(now.checked_sub(Duration::from_millis(1)).unwrap_or(now));
+        assert!(start_piece(Some(&progress), past).is_err());
+        assert_eq!(progress.load(Ordering::SeqCst), INPUT_WRITING);
+        start_piece(Some(&progress), later).unwrap();
+        assert_eq!(progress.load(Ordering::SeqCst), INPUT_WROTE);
+        start_piece(Some(&progress), later).unwrap();
+        assert_eq!(progress.load(Ordering::SeqCst), INPUT_WROTE);
+        progress.store(INPUT_CANCELLED, Ordering::SeqCst);
+        assert!(start_piece(Some(&progress), later).is_err());
+        assert_eq!(progress.load(Ordering::SeqCst), INPUT_CANCELLED);
+        // Unwaited input has no deadline and cannot be cancelled.
+        start_piece(None, None).unwrap();
+
+        // A write whose deadline passed before its first piece writes
+        // nothing and leaves no trace of a started write.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut input = InputWriter {
+            writer: Box::new(Collect(written.clone())),
+            ready: None,
+        };
+        let progress = AtomicU8::new(INPUT_QUEUED);
+        let (result, count) = write_input(&mut input, b"text", Some(&progress), Some(now));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(count, 0);
+        assert_eq!(progress.load(Ordering::SeqCst), INPUT_WRITING);
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    /// A waited-for write that never got room started no piece, so the
+    /// waiter that gives up on it finds nothing possibly written (and the
+    /// input thread then writes none of it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_that_never_had_room_is_reported_as_not_written() {
+        let (mut pipe_reader, pipe_writer) = std::io::pipe().unwrap();
+        let ready = std::os::fd::OwnedFd::from(pipe_writer.try_clone().unwrap());
+        let input = spawn_input_writer(
+            InputWriter {
+                writer: Box::new(pipe_writer),
+                ready: Some(ready),
+            },
+            InputEnd::Close,
+        )
+        .unwrap();
+        let request = |data: &[u8], timeout: Duration| {
+            let (reply, outcome) = tokio::sync::oneshot::channel();
+            let progress = Arc::new(AtomicU8::new(INPUT_QUEUED));
+            let request = InputRequest {
+                data: InputData::Bytes(data.to_vec()),
+                reply: Some(reply),
+                progress: Some(progress.clone()),
+                deadline: Some(std::time::Instant::now() + timeout),
+            };
+            (request, outcome, progress)
+        };
+        // Fill the pipe: this write stops at its deadline, in part written.
+        let (fill, outcome, progress) = request(&vec![b'a'; 1 << 20], Duration::from_millis(200));
+        input.send(fill).await.unwrap();
+        let outcome = outcome.await.unwrap();
+        assert_eq!(
+            outcome.result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(outcome.written > 0 && outcome.written < 1 << 20);
+        assert_eq!(progress.load(Ordering::SeqCst), INPUT_WROTE);
+        let filled = outcome.written;
+
+        // The next write waits for room; its waiter gives up first.
+        let (blocked, outcome, progress) = request(b"more", Duration::from_secs(60));
+        input.send(blocked).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            progress.swap(INPUT_CANCELLED, Ordering::SeqCst),
+            INPUT_WRITING
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(outcome.written, 0);
+        drop(input);
+        let drained = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::new();
+            pipe_reader.read_to_end(&mut data).unwrap();
+            data
+        })
+        .await
+        .unwrap();
+        assert_eq!(drained.len(), filled);
+        assert!(drained.iter().all(|&byte| byte == b'a'));
     }
 
     /// Run `check` on another thread; fail if it does not finish in time

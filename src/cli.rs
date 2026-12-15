@@ -196,7 +196,8 @@ pub enum Command {
         #[arg(long, value_name = "DUR")]
         timeout: Option<String>,
         /// Auto-terminate if the command produces no output for this long
-        /// (e.g. 30s, 5m) — catches hangs an absolute --timeout can't.
+        /// (e.g. 30s, 5m) — catches hangs an absolute --timeout can't. Both
+        /// run on the monotonic clock: time the machine sleeps does not count.
         #[arg(long = "idle-timeout", value_name = "DUR")]
         idle_timeout: Option<String>,
         /// Initial terminal size as COLSxROWS for deterministic TUI layout
