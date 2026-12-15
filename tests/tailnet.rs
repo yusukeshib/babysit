@@ -789,6 +789,73 @@ async fn ts_run_forwards_the_parent() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `--no-parent` on a ts:// run forwards no parent, and no new flag either,
+/// so the remote session records none with any remote babysit.
+#[tokio::test(flavor = "multi_thread")]
+async fn ts_run_with_no_parent_forwards_no_parent() {
+    let home = short_home("tsnoparent");
+    fake_serve(&home);
+    // The "remote" babysit records the arguments it is started with.
+    let args_file = home.join("remote-args");
+    let wrapper = home.join("remote-babysit");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nHOME='{}' exec '{}' \"$@\"\n",
+            args_file.display(),
+            home.display(),
+            bin().display()
+        ),
+    )
+    .unwrap();
+    let run = Command::new(bin())
+        .env("HOME", &home)
+        .env_remove("BABYSIT_NAMESPACE")
+        .env("BABYSIT_SESSION_ID", "caller0parent")
+        .args([
+            "--host",
+            "ts://box",
+            "run",
+            "--no-parent",
+            "--id",
+            "tsnoparent",
+            "--detach",
+            "--",
+            "sleep",
+            "30",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let forwarded = std::fs::read_to_string(&args_file).unwrap();
+    assert!(
+        forwarded.lines().any(|a| a == "--id=tsnoparent"),
+        "{forwarded}"
+    );
+    assert!(
+        !forwarded
+            .lines()
+            .any(|a| a.starts_with("--parent") || a.starts_with("--no-parent")),
+        "{forwarded}"
+    );
+    let list = cli(&home, &["--host", "ts://box", "list", "--json"]).await;
+    let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let child = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "tsnoparent")
+        .expect("the session started");
+    assert_eq!(child["parent"], Value::Null);
+    cli(&home, &["--host", "ts://box", "kill", "-s", "tsnoparent"]).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A remote babysit older than `--parent` still starts the session, without
 /// a parent: the flag is dropped when that babysit rejects it.
 #[tokio::test(flavor = "multi_thread")]

@@ -42,6 +42,17 @@ fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn wait_for_session(root: &Path, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = session(root, id) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "session {id} never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn session(root: &Path, id: &str) -> Option<Value> {
     json(&cli(root, &["list", "--json"]))
         .as_array()
@@ -76,19 +87,51 @@ fn a_session_started_inside_another_records_it_as_its_parent() {
         "{outer}"
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let inner = loop {
-        if let Some(s) = session(&root, "inner") {
-            break s;
-        }
-        assert!(Instant::now() < deadline, "the inner session never started");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let inner = wait_for_session(&root, "inner");
     assert_eq!(inner["parent"], outer.as_str());
     // Started from outside any session: no parent.
     assert_eq!(session(&root, &outer).unwrap()["parent"], Value::Null);
 
     cli(&root, &["kill", "-s", "inner"]);
     cli(&root, &["kill", "-s", &outer]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn no_parent_records_none_inside_a_session() {
+    let root = temp_root();
+    // Started from inside `outer` with --no-parent, `top` records no parent
+    // (its detached worker inherits outer's $BABYSIT_SESSION_ID too). What
+    // `top` starts still records `top`.
+    let script = format!(
+        "sh -c '{bin} run -d --json --no-tty --no-parent --id top -- {bin} run -d --no-tty --id child -- sleep 30'",
+        bin = bin()
+    );
+    json(&cli(
+        &root,
+        &[
+            "run", "-d", "--json", "--no-tty", "--id", "outer", "--", "sh", "-c", &script,
+        ],
+    ));
+
+    let child = wait_for_session(&root, "child");
+    assert_eq!(child["parent"], "top");
+    assert_eq!(session(&root, "top").unwrap()["parent"], Value::Null);
+
+    // --no-parent and --parent conflict.
+    let both = cli(
+        &root,
+        &["run", "--no-parent", "--parent=outer", "--", "true"],
+    );
+    assert!(!both.status.success());
+    assert!(
+        String::from_utf8_lossy(&both.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+
+    for id in ["child", "top", "outer"] {
+        cli(&root, &["kill", "-s", id]);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

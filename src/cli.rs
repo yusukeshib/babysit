@@ -154,6 +154,12 @@ pub enum Command {
         /// session's `parent`.
         #[arg(long, value_name = "ID", hide = true)]
         parent: Option<String>,
+        /// Record no parent, even when started from inside a session
+        /// ($BABYSIT_SESSION_ID is set): the session is a top-level one.
+        /// Wrapped commands still get its own id in $BABYSIT_SESSION_ID, so
+        /// sessions they start record it as their parent.
+        #[arg(long = "no-parent", conflicts_with = "parent")]
+        no_parent: bool,
         /// Human-readable title for the session, shown by `ls` instead of the
         /// command (change it later with `babysit title`). Control characters
         /// become spaces, whitespace runs collapse, and it is cut to 200
@@ -886,6 +892,22 @@ mod tests {
         ] {
             parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn no_parent_conflicts_with_parent() {
+        assert!(parse(&["run", "--no-parent", "--parent=p", "--", "true"]).is_err());
+        let run = |args: &[&str]| match parse(args).unwrap() {
+            Command::Run {
+                parent, no_parent, ..
+            } => (parent, no_parent),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run(&["run", "--no-parent", "--", "true"]), (None, true));
+        assert_eq!(
+            run(&["run", "--parent=p", "--", "true"]),
+            (Some("p".into()), false)
+        );
     }
 
     #[test]
