@@ -277,6 +277,12 @@ fn inherited_lock(path: &Path, fd: std::os::fd::RawFd) -> Option<std::fs::File> 
     }
     // Open at all? (A stale variable may name nothing, or anything.)
     fcntl(fd, FcntlArg::F_GETFD).ok()?;
+    // The commands serve runs must not inherit it, even when it is not
+    // taken over below (say the lock file was removed while the previous
+    // image ran): `restart_process` cleared the flag for the exec. Only
+    // `restart_process` sets the variable, so the descriptor is the old
+    // lock's; it is not closed, as an unknown descriptor must never be.
+    fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).ok()?;
     // SAFETY: `fd` is open, and nothing else in this process uses it: it
     // was handed over by the previous image, which this one replaced. The
     // probe does not close it unless it is taken over below.
@@ -285,8 +291,6 @@ fn inherited_lock(path: &Path, fd: std::os::fd::RawFd) -> Option<std::fs::File> 
     if (open.dev(), open.ino()) != (named.dev(), named.ino()) {
         return None;
     }
-    // The commands serve runs must not inherit it.
-    fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).ok()?;
     Some(std::mem::ManuallyDrop::into_inner(probe))
 }
 
@@ -1823,14 +1827,24 @@ mod tests {
         let first = InstanceLock::acquire_with(&path, None).unwrap();
         let error = InstanceLock::acquire_with(&path, None).err().unwrap();
         assert!(error.to_string().contains("already running"), "{error:#}");
-        // What `restart_process` hands over: the same open file.
-        let handed = nix::unistd::dup(first.fd()).unwrap();
+        // What `restart_process` hands over: the same open file. (Dup'ed
+        // close-on-exec: commands that tests start in parallel must not
+        // inherit the lock; the new image marks it so anyway.)
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        let handed = fcntl(first.fd(), FcntlArg::F_DUPFD_CLOEXEC(3)).unwrap();
         let taken = InstanceLock::acquire_with(&path, Some(handed)).unwrap();
         assert_eq!(taken.fd(), handed);
-        // A variable that names some other descriptor is ignored.
+        // A variable that names some other descriptor is ignored, but the
+        // descriptor is made close-on-exec and left open.
         let other = std::fs::File::open(std::env::temp_dir()).unwrap();
         use std::os::fd::AsRawFd;
+        let cloexec = |fd| {
+            FdFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFD).unwrap())
+                .contains(FdFlag::FD_CLOEXEC)
+        };
+        fcntl(other.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
         assert!(InstanceLock::acquire_with(&path, Some(other.as_raw_fd())).is_err());
+        assert!(cloexec(other.as_raw_fd()));
         drop((first, taken));
         InstanceLock::acquire_with(&path, None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

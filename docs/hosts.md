@@ -101,7 +101,16 @@ dials the peer, so it must run on the client too.
   `~/.babysit/tailnet/serve.lock` for its whole life, through its own
   restarts (it hands the lock to its new image in `BABYSIT_SERVE_LOCK_FD`),
   so a second `babysit serve` fails with `already running` instead of
-  taking over the node and its socket.
+  taking over the node and its socket. A self-restart (see below) runs
+  whatever binary is installed at serve's path by then. After a downgrade
+  to a babysit older than 0.48.0, which does not know the lock, that old
+  image keeps the lock's descriptor open and every remote command it
+  starts inherits it, session workers included; once babysit is upgraded
+  again, a new serve fails with `already running` until those commands
+  exit (`fuser -v` or `lsof` on the lock file lists them). So after a
+  downgrade, stop serve and start it again (for example with your service
+  manager) instead of letting it restart itself: a freshly started old
+  serve holds no lock and passes nothing on.
 - **Gateway only:** sessions belong to their workers, so restarting or
   upgrading serve never stops them. On Linux this relies on the unit from
   `babysit serve install` 0.23.2 or newer (`KillMode=process`); with an older
