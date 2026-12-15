@@ -51,18 +51,42 @@ pub async fn cat(bs: &Babysit, session: Option<String>, path: &str) -> Result<()
             .find(|f| f.exists())
             .unwrap_or(file)
     };
-    let mut f = tokio::fs::File::open(&file)
-        .await
-        .with_context(|| format!("opening {}", file.display()))?;
-    if f.metadata().await?.is_dir() {
-        bail!("{} is a directory", file.display());
-    }
+    let mut f = open_regular(&file).await?;
     let mut out = tokio::io::stdout();
     tokio::io::copy(&mut f, &mut out)
         .await
         .with_context(|| format!("reading {}", file.display()))?;
     out.flush().await?;
     Ok(())
+}
+
+/// Opens `file` for reading if it is a regular file. The open does not wait
+/// (`O_NONBLOCK`: a FIFO without a writer would block it forever), and the
+/// type is checked on the descriptor that was opened, so the file cannot be
+/// swapped in between; a FIFO, socket or device (which never ends, like
+/// `/dev/zero`, or waits for input, like a tty) is refused.
+async fn open_regular(file: &Path) -> Result<tokio::fs::File> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use std::os::fd::AsRawFd;
+    let f = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(file)
+        .await
+        .with_context(|| format!("opening {}", file.display()))?;
+    let kind = f.metadata().await?.file_type();
+    if kind.is_dir() {
+        bail!("{} is a directory", file.display());
+    }
+    if !kind.is_file() {
+        bail!("{} is not a regular file", file.display());
+    }
+    // Reads of a regular file never wait anyway; clear the flag so nothing
+    // downstream sees it.
+    let flags = fcntl(f.as_raw_fd(), FcntlArg::F_GETFL)?;
+    let flags = OFlag::from_bits_truncate(flags) - OFlag::O_NONBLOCK;
+    fcntl(f.as_raw_fd(), FcntlArg::F_SETFL(flags))?;
+    Ok(f)
 }
 
 /// Whether `path` is relative after `~` expansion (`~` paths are not).
@@ -160,6 +184,44 @@ mod tests {
         assert_eq!(v[2], "Capture d'e\u{0301}cran.png");
         assert_eq!(v[3], "Capture d\u{2019}\u{00E9}cran.png");
         assert_eq!(v[4], "Capture d\u{2019}e\u{0301}cran.png");
+    }
+
+    /// A FIFO without a writer is refused at once instead of blocking the
+    /// open, and a device is refused too.
+    #[tokio::test]
+    async fn only_regular_files_are_opened() {
+        let dir = std::env::temp_dir().join(format!(
+            "babysit-cat-{}-{}",
+            std::process::id(),
+            session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"bytes").unwrap();
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(5), open_regular(&fifo))
+            .await
+            .expect("opening a FIFO blocked");
+        let error = opened.expect_err("a FIFO was opened");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
+        let error = open_regular(Path::new("/dev/zero")).await.err().unwrap();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
+        let error = open_regular(&dir).await.err().unwrap();
+        assert!(error.to_string().contains("is a directory"), "{error:#}");
+        let mut opened = open_regular(&file).await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut opened, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
