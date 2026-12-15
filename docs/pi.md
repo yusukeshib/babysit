@@ -54,7 +54,9 @@ Limits: every agent gets the same defaults (timeout 15m, idle reap after
 (`maxCost`, `maxTurns`, `maxToolCalls`, `maxUsageTokens`). The agent enforces
 its budget, its time warning and its idle reap inside its own pi, from limits
 handed over in its environment at launch, so they hold after the pi that
-started it has ended; babysit still enforces the absolute timeout. Agents
+started it has ended; babysit still enforces the absolute timeout. Before an
+agent exits at its idle reap or its budget, it runs the same cleanup as a pi
+quit (below), for at most 10s. Agents
 start on a remote host only when it runs babysit 0.43.0 or newer.
 
 Activity: every pi under babysit (`BABYSIT_SESSION_ID` set: an agent, or a

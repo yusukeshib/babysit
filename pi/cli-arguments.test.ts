@@ -72,3 +72,33 @@ assert.doesNotMatch(text(ended), /Waiting for the pattern failed/);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });
+
+test("babysit_wait accepts \"none\", rejects what is not a duration, and rejects options that do not apply", () => {
+	const result = runFakeScenario(`
+await startSession();
+assert(!(await call('run', { name: 'server', command: 'serve', continueAfterStart: true })).isError);
+const tool = tools.get('babysit_wait');
+assert.doesNotMatch(JSON.stringify(tool.parameters), /PI_BABYSIT_INLINE_OUTPUT_MAX_BYTES/);
+// "none" waits indefinitely, as when omitted: babysit wait gets no limit
+// (the fake returns at once).
+const unbounded = await call('wait', { id: 'server', timeout: 'none' });
+assert(!unbounded.thrown, text(unbounded));
+const waits = read().calls.filter((c) => c.args[0] === 'wait');
+assert.equal(waits.at(-1).args[waits.at(-1).args.indexOf('--timeout') + 1], '0', 'babysit wait without a limit');
+// A bare zero is a zero duration, like "0s": one check without waiting.
+const zero = await call('wait', { id: 'server', timeout: '0' });
+assert.equal(zero.details.timedOut, true, text(zero));
+const invalid = await call('wait', { id: 'server', timeout: 'soon' });
+assert(invalid.isError && /Invalid timeout "soon".*"none"/.test(text(invalid)), text(invalid));
+const latest = await call('wait', { id: 'server', latest: true });
+assert(latest.isError, text(latest));
+assert.match(text(latest), /\`latest\` applies to agents only; server is a process\\./);
+writeMeta('agent', { kind: 'subagent', parent: 'pi-test', babysitId: 'agent-1', promptOffset: 0, startedAt: Date.now() });
+set({ sessions: { local: { ...read().sessions.local, 'agent-1': { id: 'agent-1', state: 'running', alive: true, parent: 'pi-test', cmd: ['pi', '--mode', 'rpc'] } } } });
+const expected = await call('wait', { ids: ['server', 'agent'], expect: 'ready' });
+assert(expected.isError, text(expected));
+assert.match(text(expected), /\`expect\` applies to processes only; agent is an agent\\./);
+`);
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+});

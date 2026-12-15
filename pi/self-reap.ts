@@ -18,6 +18,10 @@
  *      uses) and DON'T schedule a reap, so a subagent waiting on a long
  *      build/test is never false-killed.
  *
+ * The exit runs the quit cleanup first (`beforeExit`, bounded by
+ * BEFORE_EXIT_BOUND_MS): process.exit emits no `session_shutdown`, so the
+ * processes the agent started without a timeout would otherwise outlive it.
+ *
  * Grace window: $PI_BABYSIT_REAP_AFTER, which the starter sets from
  * babysit_run's `reapAfter` (e.g. "30s", "2m"; default 120s). "off"/"none"/"0"
  * (or any zero duration) disables it (falls back to the absolute --timeout).
@@ -75,10 +79,52 @@ export function reapGraceMs(value: string | undefined): number | null {
 	return ms === null || ms === 0 ? null : ms;
 }
 
-// Same parked-turn rule as the parent (a copy of index.ts's isParkedMessages):
-// scan the run because models sometimes add an assistant note after the
-// marker-bearing tool result.
-type ParkedMessage = {
+/**
+ * Upper bound for the cleanup an agent runs before it exits on its own (idle
+ * reap, budget): the quit cleanup terminates the processes it started without
+ * a timeout. The exit happens after this bound even if the cleanup hangs.
+ */
+export const BEFORE_EXIT_BOUND_MS = 10_000;
+
+/** Cleanup run before an agent exits on its own; bounded by BEFORE_EXIT_BOUND_MS. */
+export type BeforeExit = () => Promise<void>;
+
+/**
+ * Run `beforeExit` (bounded by `boundMs`; errors are ignored), then `exit`.
+ * Self-exits use `process.exit`, which emits no `session_shutdown`, so they
+ * run the quit cleanup through this instead.
+ */
+export async function exitAfterCleanup(
+	code: number,
+	beforeExit: BeforeExit | undefined,
+	exit: (code: number) => void,
+	boundMs = BEFORE_EXIT_BOUND_MS,
+): Promise<void> {
+	if (beforeExit) {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			Promise.resolve()
+				.then(beforeExit)
+				.catch(() => undefined),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, boundMs);
+			}),
+		]);
+		clearTimeout(timer);
+	}
+	exit(code);
+}
+
+// The parked-turn rule, shared with index.ts (the starter's completion check)
+// and self-limits.ts. A turn that ends after `babysit_run { command }` can be
+// parked awaiting an automatic process-exit notification. A later terminal
+// babysit_wait/kill for that same id consumes the start, however, so it must
+// not make a completed task look parked. (A subagent-profile run does not
+// carry the marker.) Scan the whole run, because models sometimes add an
+// assistant note after the marker-bearing tool result; walk backwards so only
+// a terminal collection after a start consumes it, and count, so repeated
+// starts that reuse an id are kept.
+export type ParkedMessage = {
 	role?: string;
 	toolName?: string;
 	content?: unknown;
@@ -151,15 +197,26 @@ export function isParked(messages: ParkedMessage[] | undefined): boolean {
 	return false;
 }
 
-export default function (pi: ExtensionAPI) {
-	const graceMs = reapGraceMs(process.env.PI_BABYSIT_REAP_AFTER ?? "120s");
-	if (graceMs == null) return; // reaping disabled
+export interface SelfReaperDeps {
+	/** Idle grace in ms (null = disabled); defaults to $PI_BABYSIT_REAP_AFTER or 120s. */
+	graceMs?: number | null;
+	/** Cleanup before the reap exit (the quit cleanup), bounded by `beforeExitBoundMs`. */
+	beforeExit?: BeforeExit;
+	beforeExitBoundMs?: number;
+	exit?: (code: number) => void;
+}
+
+export default function installSelfReaper(pi: Pick<ExtensionAPI, "on">, deps: SelfReaperDeps = {}): boolean {
+	const graceMs = deps.graceMs !== undefined ? deps.graceMs : reapGraceMs(process.env.PI_BABYSIT_REAP_AFTER ?? "120s");
+	if (graceMs == null) return false; // reaping disabled
+	const exit = deps.exit ?? ((code: number) => process.exit(code));
 
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let lastEndWasParked = false;
 	/** Settled (not parked) and no run started since: the reap is due after the grace. */
 	let idle = false;
 	let compacting = false;
+	let exiting = false;
 	const cancel = () => {
 		if (timer) {
 			clearTimeout(timer);
@@ -168,13 +225,16 @@ export default function (pi: ExtensionAPI) {
 	};
 	const arm = () => {
 		cancel();
-		if (!idle || compacting) return;
+		if (!idle || compacting || exiting) return;
 		timer = setTimeout(() => {
+			timer = undefined;
 			// In RPC mode ctx.shutdown() only sets a flag that is checked on the next
 			// command or agent_settled event. An already-idle worker receives neither,
 			// so it would remain alive indefinitely. At this point the grace elapsed,
-			// the agent is settled, and parked turns were excluded; exit cleanly.
-			process.exit(0);
+			// the agent is settled, and parked turns were excluded; exit cleanly
+			// after the quit cleanup (process.exit emits no session_shutdown).
+			exiting = true;
+			void exitAfterCleanup(0, deps.beforeExit, exit, deps.beforeExitBoundMs);
 		}, graceMs);
 		timer.unref?.();
 	};
@@ -213,4 +273,5 @@ export default function (pi: ExtensionAPI) {
 		idle = !lastEndWasParked;
 		arm();
 	});
+	return true;
 }
