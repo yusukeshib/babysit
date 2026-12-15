@@ -740,6 +740,7 @@ impl Pane {
             last_ms: AtomicU64::new(now_ms()),
         });
 
+        let input = spawn_input_writer(writer);
         // One reader thread per output stream (PTY: 1; pipe: stdout + stderr).
         // `reader_done` fires when the last of them drains and sees EOF.
         let remaining = Arc::new(AtomicUsize::new(readers.len()));
@@ -752,9 +753,12 @@ impl Pane {
                 remaining.clone(),
                 reader_done.clone(),
                 translate_newlines,
+                // The worker is the terminal of a PTY session and answers its
+                // status queries (see `termquery`). Pipes have no terminal.
+                // Weak, so the reader does not keep the command's stdin open.
+                tty.then(|| input.downgrade()),
             );
         }
-        let input = spawn_input_writer(writer);
 
         let child = Arc::new(Mutex::new(child));
 
@@ -810,6 +814,14 @@ impl Pane {
             screen,
             activity,
         })
+    }
+
+    /// The byte that ends a line typed with `send`: what a terminal sends for
+    /// Enter (CR) in a PTY session, which the PTY turns into LF for programs
+    /// that read lines (ICRNL) and which full-screen TUIs and the Windows
+    /// console read as Enter; LF for plain pipes, which have no terminal.
+    pub fn enter(&self) -> u8 {
+        if self.master.is_some() { b'\r' } else { b'\n' }
     }
 
     /// Queue raw bytes (typed characters from an attached client) for the
@@ -1084,7 +1096,10 @@ fn write_input(
 
 /// Pump one output stream to the hub + log on its own blocking thread. When
 /// the last live reader (`remaining` reaching zero) sees EOF, fire
-/// `reader_done` so shutdown can wait for the final bytes.
+/// `reader_done` so shutdown can wait for the final bytes. With `answer`, the
+/// stream is a terminal's and the reader answers the command's status queries
+/// through the pane's input queue.
+#[allow(clippy::too_many_arguments)]
 fn spawn_output_reader(
     mut reader: Box<dyn Read + Send>,
     hub: Arc<OutputHub>,
@@ -1093,9 +1108,11 @@ fn spawn_output_reader(
     remaining: Arc<AtomicUsize>,
     reader_done: Arc<tokio::sync::Notify>,
     translate_newlines: bool,
+    answer: Option<tokio::sync::mpsc::WeakSender<InputRequest>>,
 ) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut queries = crate::termquery::QueryScanner::default();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -1103,7 +1120,17 @@ fn spawn_output_reader(
                     activity.last_ms.store(now_ms(), Ordering::Relaxed);
                     match screen.lock() {
                         Ok(mut p) => {
-                            if translate_newlines {
+                            if let Some(input) = &answer {
+                                // The cursor position is the one after the
+                                // output before the query.
+                                queries.feed(&buf[..n], |piece| match piece {
+                                    crate::termquery::Piece::Output(bytes) => p.process(bytes),
+                                    crate::termquery::Piece::Query(query) => {
+                                        let reply = query.reply(p.screen().cursor_position());
+                                        answer_query(input, reply);
+                                    }
+                                });
+                            } else if translate_newlines {
                                 p.process(&crate::render::onlcr(&buf[..n]));
                             } else {
                                 p.process(&buf[..n]);
@@ -1127,6 +1154,19 @@ fn spawn_output_reader(
             reader_done.notify_one();
         }
     });
+}
+
+/// Queue the answer to a status query as input, behind input already queued.
+/// Never waits: the reader must keep draining output, and a command that does
+/// not read its input while the queue is full goes without the answer.
+fn answer_query(input: &tokio::sync::mpsc::WeakSender<InputRequest>, reply: Vec<u8>) {
+    if let Some(input) = input.upgrade() {
+        let _ = input.try_send(InputRequest {
+            bytes: reply,
+            reply: None,
+            progress: None,
+        });
+    }
 }
 
 #[cfg(test)]

@@ -11,9 +11,20 @@ State lives in `~/.babysit/sessions/<id>/`; group sessions with `run --namespace
 `send`, `key`, `restart`, and `kill` need it alive. `restart` returns once
 the new instance runs; if it cannot start, the session ends as `killed` with
 exit code 1 and the reason as its note. SIGTERM, SIGINT or SIGHUP sent to the
-worker ends the session like `kill`. `send` writes the text and its newline
+worker ends the session like `kill`. `send` writes the text and an Enter
 as one unit and fails if the command has closed its stdin or does not read
-it within 5 seconds (the unwritten rest is then discarded).
+it within 5 seconds (the unwritten rest is then discarded). Enter is what a
+terminal sends for it, a carriage return, in a PTY session (the PTY gives
+programs that read lines a line feed), and a line feed in a `--no-tty`
+session.
+
+The worker is the terminal of a PTY session, as tmux is for its panes: it
+answers the command's status queries (`ESC [ 5 n`, and `ESC [ 6 n` with the
+cursor position on its virtual screen) whether or not a client is attached.
+Some programs wait for the answer; the Windows console that WSL puts
+between a PTY and a Windows program prints nothing until it gets one. An
+attached client removes these queries from what it writes to its terminal,
+so the terminal does not answer as well.
 
 A command that cannot be started (not found, not executable) fails `run`,
 also with `-d`; the session records exit code 127 (not found), 126 (not

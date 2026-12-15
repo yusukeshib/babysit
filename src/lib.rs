@@ -33,6 +33,7 @@ pub mod session;
 pub mod sub;
 #[cfg(feature = "tailnet")]
 pub mod tailnet;
+pub mod termquery;
 #[cfg(feature = "upgrade")]
 pub mod upgrade;
 mod watch;
