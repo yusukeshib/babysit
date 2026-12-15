@@ -27,6 +27,8 @@ import { spawnSync } from "node:child_process";
  *   `expectDelayMs`.
  * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
  * - `hosts`: the rows `hosts --json` prints (default []).
+ * - `versions[host]`: the babysit version `events` announces in its hello
+ *   (default 0.43.0; null sends none, like versions before it).
  * - `hostsError`: `{ code, stderr }` result of `hosts`.
  * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
  *   (default `{ state: 'killed', alive: false }`).
@@ -86,7 +88,8 @@ if (command === 'events' && (read().hangEvents ?? []).includes(host)) {
 }
 if (command === 'events') {
 	const emit = (value) => console.log(JSON.stringify(value));
-	emit({ type: 'hello', protocol: 1 });
+	const version = read().versions?.[host];
+	emit({ type: 'hello', protocol: 1, ...(version === null ? {} : { version: version ?? '0.43.0' }) });
 	emit({ type: 'snapshot', sessions: Object.values(sessions()) });
 	// Push changes like babysit does, and answer sync barriers.
 	let last = JSON.stringify(sessions());
@@ -253,7 +256,18 @@ process.exit(0);
 		};
 		// The parent pi's own scope must not leak into the extension under test
 		// (a scenario may still set it through `options.env`).
-		for (const name of ["BABYSIT_NAMESPACE", "BABYSIT_SESSION_ID", "PI_BABYSIT_SUBAGENT", "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH"]) delete env[name];
+		for (const name of [
+			"BABYSIT_NAMESPACE",
+			"BABYSIT_SESSION_ID",
+			"PI_BABYSIT_SUBAGENT",
+			"PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH",
+			"PI_BABYSIT_REAP_AFTER",
+			"PI_BABYSIT_TIMEOUT",
+			"PI_BABYSIT_MAX_COST",
+			"PI_BABYSIT_MAX_TURNS",
+			"PI_BABYSIT_MAX_TOOL_CALLS",
+			"PI_BABYSIT_MAX_USAGE_TOKENS",
+		]) delete env[name];
 		Object.assign(env, options.env);
 		const result = spawnSync(process.execPath, [script], {
 			cwd: path.join(import.meta.dir, ".."),

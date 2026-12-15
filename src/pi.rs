@@ -23,6 +23,7 @@ pub const FILES: &[(&str, &str)] = &[
         "registry-channel.ts",
         include_str!("../pi/registry-channel.ts"),
     ),
+    ("self-limits.ts", include_str!("../pi/self-limits.ts")),
     ("self-reap.ts", include_str!("../pi/self-reap.ts")),
     ("gc.mjs", include_str!("../pi/gc.mjs")),
     ("gc.d.mts", include_str!("../pi/gc.d.mts")),

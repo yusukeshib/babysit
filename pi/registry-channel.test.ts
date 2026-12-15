@@ -4,7 +4,7 @@ import { RegistryChannel } from "./registry-channel";
 test("sync observes changes and disconnect invalidates the snapshot", async () => {
 	const channel = new RegistryChannel(process.execPath, ["-e", `
 		const emit = value => console.log(JSON.stringify(value));
-		emit({type: 'hello', protocol: 1});
+		emit({type: 'hello', protocol: 1, version: '0.43.0'});
 		emit({type: 'snapshot', sessions: [{id: 'old'}]});
 		require('node:readline').createInterface({input: process.stdin}).on('line', line => {
 			emit({type: 'removed', id: 'old'});
@@ -14,6 +14,7 @@ test("sync observes changes and disconnect invalidates the snapshot", async () =
 	`], process.env);
 	try {
 		expect(await channel.sync()).toEqual({ sessions: [{ id: "new" }] });
+		expect(channel.version).toBe("0.43.0");
 	} finally {
 		channel.close("disconnected");
 	}

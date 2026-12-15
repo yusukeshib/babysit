@@ -53,7 +53,13 @@ import {
 import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { RegistryChannel } from "./registry-channel";
-import installSelfReaper, { parseDuration, parseDurationMs, reapGraceMs } from "./self-reap";
+import installSelfReaper, { fmtDuration, parseDuration, parseDurationMs, reapGraceMs } from "./self-reap";
+import installSelfLimits, {
+	BUDGET_STATUS_KEY,
+	isoSeconds,
+	selfLimitsEnv,
+	type SubagentBudget,
+} from "./self-limits";
 import {
 	ACTIVE_LEASE_PREFIX,
 	AUTOMATIC_GC_INTERVAL_MS,
@@ -78,6 +84,13 @@ export const GC_MODULE_IMPORTS = [
 ] as const;
 
 export { type BabysitGcResult, gcBabysitRoots, isConfirmedTerminalState };
+export {
+	type SubagentBudget,
+	subagentBudgetSoftViolation,
+	subagentBudgetViolation,
+	subagentTimeWarning,
+	subagentTimeWarningDue,
+} from "./self-limits";
 
 const descriptionSchema = Type.String({
 	minLength: 1,
@@ -384,14 +397,35 @@ export function babysitSpawnInstallHint(error: unknown): string | null {
 	return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? INSTALL_HINT : null;
 }
 
-export function isSupportedBabysitVersion(output: string): boolean {
+/** Whether the version in `output` is `min` or newer (a pre-release of `min` is older). */
+function isVersionAtLeast(output: string, min: readonly [number, number, number]): boolean {
 	const match = /\b(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b/.exec(output);
 	if (!match) return false;
 	const actual = [Number(match[1]), Number(match[2]), Number(match[3])] as const;
-	for (let i = 0; i < MIN_BABYSIT_VERSION.length; i++) {
-		if (actual[i] !== MIN_BABYSIT_VERSION[i]) return actual[i] > MIN_BABYSIT_VERSION[i];
+	for (let i = 0; i < min.length; i++) {
+		if (actual[i] !== min[i]) return actual[i] > min[i];
 	}
 	return match[4] === undefined;
+}
+
+export function isSupportedBabysitVersion(output: string): boolean {
+	return isVersionAtLeast(output, MIN_BABYSIT_VERSION);
+}
+
+/**
+ * The oldest babysit on a remote host whose pi-babysit enforces an agent's
+ * budget and time warning inside the agent (self-limits.ts). An older one
+ * would leave them unenforced, since the starting pi no longer does.
+ */
+const MIN_AGENT_HOST_VERSION = [0, 43, 0] as const;
+
+/** Why an agent cannot be started on remote `host` running babysit `version`; undefined when it can. */
+export function agentHostVersionError(host: string, version: string | undefined): string | undefined {
+	if (version !== undefined && isVersionAtLeast(version, MIN_AGENT_HOST_VERSION)) return undefined;
+	return (
+		`Agents on ${hostLabel(host)} need babysit ${MIN_AGENT_HOST_VERSION.join(".")} or newer there, whose pi extension enforces the agent's budget and time limit; ` +
+		`found ${version === undefined ? "an older babysit" : `babysit ${version}`}. Run \`babysit upgrade\` on that host, then retry.`
+	);
 }
 
 // Cached preflight. A supported binary stays cached until a later spawn reports
@@ -1231,12 +1265,6 @@ async function terminateSessionsOnQuit(): Promise<void> {
 // kind=process: name/command + `notified` (exit notification dedup).
 // kind=subagent: task + the raw-log byte offset of the last prompt, which lets
 // check/wait analyze only the CURRENT task's events (important for follow-ups).
-export interface SubagentBudget {
-	maxCost?: number;
-	maxTurns?: number;
-	maxToolCalls?: number;
-	maxUsageTokens?: number;
-}
 
 interface Meta {
 	/** Remote host (`ts://<name>`); absent for this machine. */
@@ -1292,18 +1320,10 @@ interface Meta {
 	promptOffset?: number;
 	model?: string;
 	tools?: string[];
+	/** Budget handed to the worker at launch; the worker enforces it itself (self-limits.ts). */
 	budget?: SubagentBudget;
-	/** Soft-limit warning (80% by default) was accepted for this task. */
-	budgetWarnedAt?: number;
-	budgetWarningReason?: string;
-	/** Hard limit was first observed; grace is measured from observation, not RPC acceptance. */
-	budgetExceededAt?: number;
-	budgetReason?: string;
-	budgetKilled?: boolean;
 	/** Subagent stop time (epoch ms on this machine): launch plus `timeoutMs`; absent when unbounded. */
 	deadlineAt?: number;
-	/** This task's time-limit warning was accepted, or its prompt already started inside the warning window. */
-	timeWarnedAt?: number;
 	/** Prompt offset whose nested usage has already been charged to the parent session. */
 	usageReportedOffset?: number;
 	/** Prompt offset explicitly collected by foreground mode or babysit_wait. */
@@ -1593,15 +1613,6 @@ export function shouldKeepPollingAfterList(
 
 const kindOf = (id: string): "process" | "subagent" => readMeta(id)?.kind ?? "process";
 
-// Compact elapsed formatting: "42s", "3m12s", "1h04m".
-function fmtDuration(ms: number): string {
-	const s = Math.max(0, Math.round(ms / 1000));
-	if (s < 60) return `${s}s`;
-	const m = Math.floor(s / 60);
-	if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
-	const h = Math.floor(m / 60);
-	return `${h}h${String(m % 60).padStart(2, "0")}m`;
-}
 
 // Both timestamps come from the same babysit host. Never use the time the
 // extension observed the exit: a busy turn or network outage can delay delivery.
@@ -1859,7 +1870,6 @@ const NOTIFY_COMMAND_MAX_BYTES = 240;
 const NOTIFY_BATCH_MAX_BYTES = 8_000;
 const ANSWER_MAX_BYTES = 24_000; // single subagent answers / structured error messages
 const MAX_MULTI_WAIT_SESSIONS = 32;
-const SUBAGENT_BUDGET_GRACE_MS = 90_000;
 /** Default idle grace of a subagent (babysit_run's `reapAfter`). */
 const SUBAGENT_REAP_AFTER = "120s";
 export function subagentReuseHint(reapAfter = SUBAGENT_REAP_AFTER): string {
@@ -2404,75 +2414,6 @@ function emptyProgress(): Progress {
 	};
 }
 
-export function subagentBudgetViolation(
-	progress: Progress,
-	budget?: SubagentBudget,
-): string | null {
-	if (!budget) return null;
-	if (budget.maxCost != null && progress.cost >= budget.maxCost) {
-		return `cost $${progress.cost.toFixed(4)} reached maxCost $${budget.maxCost.toFixed(4)}`;
-	}
-	if (budget.maxTurns != null && progress.turns >= budget.maxTurns) {
-		return `${progress.turns} turns reached maxTurns ${budget.maxTurns}`;
-	}
-	if (budget.maxToolCalls != null && progress.toolCallCount >= budget.maxToolCalls) {
-		return `${progress.toolCallCount} tool calls reached maxToolCalls ${budget.maxToolCalls}`;
-	}
-	if (budget.maxUsageTokens != null && progress.usageTokens >= budget.maxUsageTokens) {
-		return `${progress.usageTokens} usage tokens reached maxUsageTokens ${budget.maxUsageTokens}`;
-	}
-	return null;
-}
-
-export function subagentBudgetSoftViolation(
-	progress: Progress,
-	budget?: SubagentBudget,
-	ratio = 0.8,
-): string | null {
-	if (!budget || ratio <= 0 || ratio >= 1) return null;
-	if (budget.maxCost != null && progress.cost >= budget.maxCost * ratio) {
-		return `cost $${progress.cost.toFixed(4)} reached ${Math.round(ratio * 100)}% of maxCost $${budget.maxCost.toFixed(4)}`;
-	}
-	if (budget.maxTurns != null && progress.turns >= Math.max(1, Math.ceil(budget.maxTurns * ratio))) {
-		return `${progress.turns} turns reached ${Math.round(ratio * 100)}% of maxTurns ${budget.maxTurns}`;
-	}
-	if (
-		budget.maxToolCalls != null &&
-		progress.toolCallCount >= Math.max(1, Math.ceil(budget.maxToolCalls * ratio))
-	) {
-		return `${progress.toolCallCount} tool calls reached ${Math.round(ratio * 100)}% of maxToolCalls ${budget.maxToolCalls}`;
-	}
-	if (
-		budget.maxUsageTokens != null &&
-		progress.usageTokens >= Math.max(1, Math.ceil(budget.maxUsageTokens * ratio))
-	) {
-		return `${progress.usageTokens} usage tokens reached ${Math.round(ratio * 100)}% of maxUsageTokens ${budget.maxUsageTokens}`;
-	}
-	return null;
-}
-
-export function subagentBudgetAction(
-	progress: Progress,
-	budget: SubagentBudget | undefined,
-	exceededAt: number | undefined,
-	now: number,
-	graceMs: number,
-): { action: "none" | "steer" | "kill"; reason?: string } {
-	const reason = subagentBudgetViolation(progress, budget);
-	if (!reason) return { action: "none" };
-	if (exceededAt == null) return { action: "steer", reason };
-	return now - exceededAt >= graceMs
-		? { action: "kill", reason }
-		: { action: "none", reason };
-}
-
-/** Fraction of a subagent's timeout after which it is steered to wrap up. */
-const SUBAGENT_TIME_WARNING_RATIO = 0.8;
-
-function isoSeconds(ms: number): string {
-	return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-}
-
 /** A subagent's stop time; metadata from older versions falls back to startedAt. */
 export function subagentDeadline(
 	meta: Pick<Meta, "deadlineAt" | "startedAt" | "timeoutMs">,
@@ -2497,23 +2438,6 @@ export function subagentTimeNote(
 		"Use the time the task needs, but give your final answer before then: unfinished work is lost when the worker stops.",
 		"`date -u` shows the current time.",
 	].join(" ");
-}
-
-export function subagentTimeWarningDue(
-	deadlineAt: number | undefined,
-	timeoutMs: number | undefined,
-	now: number,
-	ratio = SUBAGENT_TIME_WARNING_RATIO,
-): boolean {
-	if (deadlineAt === undefined || timeoutMs === undefined || timeoutMs <= 0) return false;
-	return now >= deadlineAt - timeoutMs * (1 - ratio) && now < deadlineAt;
-}
-
-export function subagentTimeWarning(deadlineAt: number, now: number): string {
-	return (
-		`Time check: about ${fmtDuration(deadlineAt - now)} remain before this worker is stopped at ${isoSeconds(deadlineAt)}. ` +
-		"Finish now, or give your final answer and state what remains unfinished."
-	);
 }
 
 function updateProgressState(progress: Progress): Progress {
@@ -2670,6 +2594,12 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 			progress.errorMsg = `${extension}${String(event.error ?? "extension failed")}`;
 			break;
 		}
+		// A worker that stops itself at its budget reports why (self-limits.ts).
+		case "extension_ui_request":
+			if (event.method === "setStatus" && event.statusKey === BUDGET_STATUS_KEY && typeof event.statusText === "string") {
+				progress.errorMsg = event.statusText;
+			}
+			break;
 	}
 	return statusDue;
 }
@@ -2908,10 +2838,6 @@ function taskProgressOf(id: string): { progress: Progress; offset: number } {
 	const cached = taskProgressEntry(id);
 	if (!cached.caughtUp && !cached.reading) void ensureTaskProgress(id);
 	updateProgressState(cached.progress);
-	const currentMeta = readMeta(id);
-	if (currentMeta?.budgetKilled && currentMeta.budgetReason) {
-		cached.progress.errorMsg = `Subagent budget exceeded: ${currentMeta.budgetReason}`;
-	}
 	// If the writer was observed mid-record, let `babysit expect --since` start
 	// before that partial line so a split agent_settled marker cannot be missed.
 	return {
@@ -3136,7 +3062,10 @@ function commandFor(host: string, command: string, id: string): string {
 // each, so a task or steering message of any length travels inline on every
 // host, and babysit-app recognizes the session as a pi RPC agent.
 
-/** Marks a pi started as a subagent, so its own pi-babysit installs the self-reaper. */
+/**
+ * Marks a pi started as a subagent, so its own pi-babysit installs the
+ * self-reaper and enforces the limits handed to it (self-limits.ts).
+ */
 export const SUBAGENT_ENV = "PI_BABYSIT_SUBAGENT";
 
 /**
@@ -3156,9 +3085,11 @@ export function withSenderLine(text: string, sender: string): string {
 /**
  * `babysit run` arguments and environment that launch an agent session: the
  * one launch path for both owners. `self` agents inherit this pi's babysit
- * session as their parent and get the subagent environment; `user` agents get
- * neither: `BABYSIT_SESSION_ID` is removed from the invocation's environment,
- * so babysit records no parent and the session is a top-level agent.
+ * session as their parent and get the subagent environment, which includes
+ * the limits the agent enforces itself (its absolute timeout and budget, see
+ * self-limits.ts); `user` agents get neither: `BABYSIT_SESSION_ID` is removed
+ * from the invocation's environment, so babysit records no parent and the
+ * session is a top-level agent.
  */
 export function agentLaunchArguments(opts: {
 	owner: "self" | "user";
@@ -3170,12 +3101,14 @@ export function agentLaunchArguments(opts: {
 	cwd?: string;
 	remote: boolean;
 	reapAfter?: string;
+	budget?: SubagentBudget;
 }): { args: string[]; env: Record<string, string | undefined> } {
 	const args = ["run", "-d", "--no-tty", "--json", "--id", opts.babysitId];
 	if (opts.cwd !== undefined) args.push("--cwd", opts.cwd);
 	if (opts.owner === "self") {
 		pushEnvArgs(args, {
 			PI_BABYSIT_REAP_AFTER: opts.reapAfter,
+			...selfLimitsEnv({ timeoutMs: parseDurMs(opts.timeout) ?? undefined, budget: opts.budget }),
 			[SUBAGENT_ENV]: "1",
 			[SUBAGENT_DEPTH_ENV]: "1",
 		}, opts.remote);
@@ -3227,6 +3160,15 @@ async function spawnSubagent(
 	validateProcessHost(opts.host);
 	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
 	const remote = host !== LOCAL_HOST;
+	if (remote) {
+		// The host's registry channel announces its babysit version. An unreachable
+		// host is left to the launch below, which reports the transport error.
+		const registry = await registrySnapshot(host);
+		const versionError = registry.error === undefined
+			? agentHostVersionError(host, registryChannels.get(host)?.version)
+			: undefined;
+		if (versionError) return { error: versionError };
+	}
 	// Long-lived RPC worker: the task is NOT passed as argv — it is injected
 	// below as an RPC `prompt` command, whose response we validate so spawn
 	// failures (bad model, missing API key) are loud instead of a silent exit=1.
@@ -3255,6 +3197,7 @@ async function spawnSubagent(
 		cwd: opts.cwd,
 		remote,
 		reapAfter,
+		budget: opts.budget,
 	});
 	const launchCommand = [piBin, ...piArgs].join(" ");
 
@@ -4159,19 +4102,38 @@ function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<boolean> 
  */
 export function createSteeringTracker() {
 	let queued = 0;
+	// Custom steering messages this pi queued itself, by customType (the
+	// subagent's own budget and time steering, see self-limits.ts).
+	const custom = new Map<string, number>();
 	return {
 		onInput(event: { streamingBehavior?: string }): void {
 			if (event.streamingBehavior === "steer") queued++;
 		},
-		onMessageStart(event: { message?: { role?: string } }): void {
+		/** A custom message of `customType` is about to be queued as steering. */
+		onCustomSteer(customType: string): void {
+			queued++;
+			custom.set(customType, (custom.get(customType) ?? 0) + 1);
+		},
+		onMessageStart(event: { message?: { role?: string; customType?: string } }): void {
+			const message = event.message;
 			// Queued steering and follow-up messages enter the transcript as user
 			// messages. Follow-ups are delivered only after every steering message,
 			// so releasing the oldest count per user message stays conservative.
-			if (event.message?.role === "user" && queued > 0) queued--;
+			if (message?.role === "user" && queued > 0) queued--;
+			// A custom steering message is released by its own delivery (or by being
+			// appended at once while Pi idles).
+			const type = message?.role === "custom" ? message.customType : undefined;
+			const pendingCustom = type === undefined ? 0 : custom.get(type) ?? 0;
+			if (type !== undefined && pendingCustom > 0) {
+				if (pendingCustom === 1) custom.delete(type);
+				else custom.set(type, pendingCustom - 1);
+				if (queued > 0) queued--;
+			}
 		},
 		onSettled(): void {
 			// A settled run has drained or cleared its queues.
 			queued = 0;
+			custom.clear();
 		},
 		pending(ctx?: { hasPendingMessages?: () => boolean }): boolean {
 			return queued > 0 && ctx?.hasPendingMessages?.() === true;
@@ -4781,9 +4743,6 @@ export function resolveSubagentSendMode(
 // ---------------------------------------------------------------------------
 
 export default function (pi: ExtensionAPI) {
-	// A subagent's own pi-babysit installs the self-reaper (on every host), so
-	// launching one needs no extension path from the parent's machine.
-	if (process.env[SUBAGENT_ENV] === "1") installSelfReaper(pi);
 	let pollTimer: ReturnType<typeof setInterval> | undefined;
 	let pollNeeded = true;
 	// Earliest time the poller should run again when every pending session is a
@@ -4802,6 +4761,15 @@ export default function (pi: ExtensionAPI) {
 	const declaredToolErrors = new Set<string>();
 	const sessionRpcTails = new Map<string, Promise<void>>();
 	const steering = createSteeringTracker();
+	// A subagent's own pi-babysit installs the self-reaper and enforces the
+	// limits it was launched with (on every host), so launching one needs no
+	// extension path from the parent's machine and its limits hold after the
+	// parent is gone. Its self-steering interrupts a blocked babysit_wait like
+	// any other steering.
+	if (process.env[SUBAGENT_ENV] === "1") {
+		installSelfReaper(pi);
+		installSelfLimits(pi, { onSteer: (customType) => steering.onCustomSteer(customType) });
+	}
 	pi.on("input", (event) => {
 		steering.onInput(event);
 	});
@@ -4890,150 +4858,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_result", (event) => {
 		if (declaredToolErrors.delete(event.toolCallId)) return { isError: true };
 	});
-
-	// Subagents whose budget/time enforcement from an earlier poll tick is still
-	// running (a steer acknowledgement, a verified kill).
-	const budgetEnforcementInFlight = new Set<string>();
-
-	/**
-	 * Start budget and time-limit enforcement for running subagents. The poll
-	 * tick does not wait for it: a 3-second steer acknowledgement or a verified
-	 * kill must not delay unrelated notifications and status updates. A worker
-	 * still being handled from an earlier tick is skipped; per-session RPC locks
-	 * keep the order within each worker.
-	 */
-	function enforceSubagentBudgets(sessions: BsSession[]): Promise<void> {
-		return Promise.all(
-			sessions
-				.filter((session) => session.state === "running" && !budgetEnforcementInFlight.has(session.id))
-				.map(async (session) => {
-					budgetEnforcementInFlight.add(session.id);
-					try {
-						await enforceSubagentLimits(session);
-					} catch {
-						// Best effort; the next tick retries.
-					} finally {
-						budgetEnforcementInFlight.delete(session.id);
-					}
-				}),
-		).then(() => undefined);
-	}
-
-	function enforceSubagentLimits(session: BsSession): Promise<void> {
-		return withSessionRpcLock(session.id, async () => {
-			const meta = readMeta(session.id);
-			// Budgets and time warnings are lifecycle rules of this pi's own subagents.
-			if (meta?.kind !== "subagent" || !isOwnSession(meta)) return;
-			const now = Date.now();
-			const deadlineAt = subagentDeadline(meta);
-			const timeWarningDue =
-				meta.timeWarnedAt == null && subagentTimeWarningDue(deadlineAt, meta.timeoutMs, now);
-			const budgetActive = meta.budget !== undefined && !meta.budgetKilled;
-			if (!budgetActive && !timeWarningDue) return;
-
-			let progress: Progress;
-			try {
-				progress = taskProgressOf(session.id).progress;
-			} catch {
-				return;
-			}
-			if (progress.done) return;
-			// A hard budget steer or kill supersedes the time warning.
-			if (budgetActive && (await enforceSubagentBudget(session.id, meta, progress, now))) return;
-			if (timeWarningDue && deadlineAt !== undefined) {
-				await warnSubagentTime(session.id, meta, deadlineAt, now);
-			}
-		});
-	}
-
-	/** Applies cost/turn/tool/token budgets; returns true when a hard limit owns this tick. */
-	async function enforceSubagentBudget(
-		id: string,
-		meta: Meta,
-		progress: Progress,
-		now: number,
-	): Promise<boolean> {
-		const hardReason = subagentBudgetViolation(progress, meta.budget);
-		const softReason = subagentBudgetSoftViolation(progress, meta.budget);
-
-		if (hardReason) {
-			if (meta.budgetExceededAt == null) {
-				// The hard grace begins when the violation is observed, even if a
-				// wedged worker never accepts steering. This makes the cap enforceable.
-				meta.budgetExceededAt = now;
-				meta.budgetReason = hardReason;
-				writeMeta(id, meta);
-				const latestStatus = await statusOf(id);
-				if (latestStatus?.state !== "running") return true;
-				const sent = await sendRpc(id, {
-					type: "steer",
-					message: `Hard budget reached (${hardReason}). Stop calling tools and return your best answer now.`,
-				});
-				if (!("error" in sent)) await rpcResponse(id, sent, "steer", "3s");
-				return true;
-			}
-			if (now - meta.budgetExceededAt < SUBAGENT_BUDGET_GRACE_MS) return true;
-			const latestStatus = await statusOf(id);
-			if (latestStatus?.state !== "running") return true;
-			const killed = await bs(["kill", "-s", id, "--json"]);
-			if (killed.code !== 0) return true;
-			const terminal = await awaitConfirmedTermination(id);
-			const current = readMeta(id);
-			if (
-				terminal &&
-				isConfirmedTerminalState(terminal.state) &&
-				current?.kind === "subagent" &&
-				current.promptOffset === meta.promptOffset &&
-				current.budgetExceededAt === meta.budgetExceededAt
-			) {
-				current.budgetKilled = true;
-				current.budgetReason = current.budgetReason ?? hardReason;
-				writeMeta(id, current);
-			}
-			return true;
-		}
-
-		if (!softReason || meta.budgetWarnedAt != null) return false;
-		const latestStatus = await statusOf(id);
-		if (latestStatus?.state !== "running") return false;
-		const sent = await sendRpc(id, {
-			type: "steer",
-			message: `Budget is approaching its limit (${softReason}). Wrap up now and preserve your best findings.`,
-		});
-		if ("error" in sent) return false;
-		const accepted = await rpcResponse(id, sent, "steer", "3s");
-		if (!accepted.ok) return false;
-		const current = readMeta(id);
-		if (
-			current?.kind === "subagent" &&
-			current.promptOffset === meta.promptOffset &&
-			current.budgetWarnedAt == null
-		) {
-			current.budgetWarnedAt = now;
-			current.budgetWarningReason = softReason;
-			writeMeta(id, current);
-		}
-		return false;
-	}
-
-	/** Steers the current task once when most of the worker's absolute timeout has elapsed. */
-	async function warnSubagentTime(id: string, meta: Meta, deadlineAt: number, now: number): Promise<void> {
-		const latestStatus = await statusOf(id);
-		if (latestStatus?.state !== "running") return;
-		const sent = await sendRpc(id, { type: "steer", message: subagentTimeWarning(deadlineAt, now) });
-		if ("error" in sent) return;
-		const accepted = await rpcResponse(id, sent, "steer", "3s");
-		if (!accepted.ok) return;
-		const current = readMeta(id);
-		if (
-			current?.kind === "subagent" &&
-			current.promptOffset === meta.promptOffset &&
-			current.timeWarnedAt == null
-		) {
-			current.timeWarnedAt = now;
-			writeMeta(id, current);
-		}
-	}
 
 	// Exit notifications for kind=process sessions: the poller detects
 	// running→exited transitions and injects ONE message (triggerTurn) for all
@@ -5393,8 +5217,6 @@ export default function (pi: ExtensionAPI) {
 					session.state === "running" || session.transportError || !settledSessionIds.has(session.id),
 			);
 			await syncTaskProgress(snapshot);
-			// Not awaited: enforcement must not hold back this tick's notifications.
-			void enforceSubagentBudgets(snapshot);
 			await Promise.all([
 				notifyEndedProcesses(ctx, snapshot),
 				notifySettledSubagents(ctx, snapshot),
@@ -5544,14 +5366,14 @@ export default function (pi: ExtensionAPI) {
 			maxCost: Type.Optional(
 				Type.Number({
 					exclusiveMinimum: 0,
-					description: "Subagent only: steer it to wrap up at this cumulative reported cost, then kill after the budget grace period.",
+					description: "Subagent only: it steers itself to wrap up at this cumulative reported cost, then stops after the budget grace period.",
 				}),
 			),
 			maxTurns: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					description:
-						"Subagent only: observed turn threshold for steering it to wrap up. In-flight work can overshoot before the poller intervenes.",
+						"Subagent only: observed turn threshold for steering it to wrap up. In-flight work can overshoot.",
 				}),
 			),
 			maxToolCalls: Type.Optional(
@@ -6403,7 +6225,7 @@ export default function (pi: ExtensionAPI) {
 			let currentTaskDone: boolean | undefined;
 			if (mode === "auto" || mode === "task") {
 				// A prompt sent while the current run is streaming can queue behind that
-				// run while immediately replacing our per-task offsets and budget state.
+				// run while immediately replacing our per-task offsets.
 				// Establish idleness before every new task; auto safely falls back to
 				// steering when state is unknown, while an explicit task fails closed.
 				const gs = await sendRpc(params.id, { type: "get_state" });
@@ -6440,8 +6262,8 @@ export default function (pi: ExtensionAPI) {
 				mode = resolved.mode;
 			}
 			// A follow-up task runs inside the same worker lifetime, so it learns the
-			// remaining time; a task that starts inside the warning window needs no
-			// separate warning.
+			// remaining time; the worker does not warn a task that starts inside the
+			// warning window again (self-limits.ts).
 			const taskStartedAt = Date.now();
 			const deadlineAt = subagentDeadline(meta);
 			const timeNote = mode === "task" && !reference ? subagentTimeNote(deadlineAt, meta.timeoutMs, taskStartedAt) : null;
@@ -6477,20 +6299,12 @@ export default function (pi: ExtensionAPI) {
 				writeMeta(params.id, {
 					...(readMeta(params.id) ?? meta),
 					deadlineAt,
-					timeWarnedAt: subagentTimeWarningDue(deadlineAt, meta.timeoutMs, taskStartedAt)
-						? taskStartedAt
-						: undefined,
 					task: params.text,
 					// Start after the prompt-acceptance response. This excludes a
 					// preceding run that settled between `send` and RPC acceptance.
 					promptOffset: resp.offset,
-					// Each follow-up task receives fresh budget, usage-accounting and
-					// collection windows (the latter are keyed by promptOffset).
-					budgetWarnedAt: undefined,
-					budgetWarningReason: undefined,
-					budgetExceededAt: undefined,
-					budgetReason: undefined,
-					budgetKilled: undefined,
+					// Each follow-up task receives fresh usage-accounting and collection
+					// windows (keyed by promptOffset); the worker resets its own budget.
 					usageReportedOffset: undefined,
 					subagentCollectedOffset: undefined,
 					subagentNotifiedOffset: undefined,

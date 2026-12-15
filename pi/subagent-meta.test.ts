@@ -11,7 +11,7 @@ writeMeta('agent', {
 	kind: 'subagent', namespace: 'pi/root', babysitId: 'agent-1', name: 'agent', description: 'Review', task: 'first',
 	promptOffset: 0, startedAt: Date.now(), timeoutMs: 900_000, deadlineAt: Date.now() + 900_000, reapAfter: '120s',
 	futureField: 'kept',
-	budget: { maxTurns: 5 }, budgetWarnedAt: 1, budgetReason: 'r', usageReportedOffset: 0, subagentCollectedOffset: 0,
+	budget: { maxTurns: 5 }, usageReportedOffset: 0, subagentCollectedOffset: 0,
 });
 set({ sessions: { local: { 'agent-1': { id: 'agent-1', state: 'running', alive: true } } }, logs: { 'agent-1': '${settledTask}' } });
 const sent = await call('send', { id: 'agent', text: 'second', mode: 'task' });
@@ -22,7 +22,7 @@ assert(after.promptOffset > 0, JSON.stringify(after));
 assert.equal(after.futureField, 'kept');
 for (const key of ['description', 'reapAfter', 'timeoutMs', 'deadlineAt', 'startedAt', 'babysitId', 'namespace']) assert.notEqual(after[key], undefined, key);
 assert.deepEqual(after.budget, { maxTurns: 5 });
-for (const key of ['budgetWarnedAt', 'budgetReason', 'usageReportedOffset', 'subagentCollectedOffset']) assert.equal(after[key], undefined, key);
+for (const key of ['usageReportedOffset', 'subagentCollectedOffset']) assert.equal(after[key], undefined, key);
 `);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
