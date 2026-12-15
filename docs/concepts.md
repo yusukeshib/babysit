@@ -187,6 +187,14 @@ output to piped stdout (no terminal cleanup sequences). The child's stderr
 shares the stream with stdout, and closing stdin does not close the child's
 stdin.
 
+A foreground `run` is different: its stdin is the command's. When piped
+stdin (not a terminal) reaches EOF, the command's input ends after the bytes
+before it, so `babysit run -- bash -s < script` finishes. A `--no-tty`
+command's stdin is closed (later `send` fails). A PTY command gets the
+terminal's end-of-file character (Ctrl-D), after a newline when the last
+line had none; the terminal stays writable. `run -d` and `attach` never end
+the command's input.
+
 `babysit [--host HOST] events` streams newline-delimited JSON over one connection. It emits a `hello` with `protocol: 1` (independent of the attach protocol), then a `snapshot` containing `sessions` in `list --json` format. Later scans emit `changed` with a `session` or `removed` with an `id`. These are differences between registry scans, not a replayable history. A line `{"sync":1}` on stdin forces a full scan and returns `{"type":"synced","sync":1}` after any resulting changes. Between syncs, scans check live sessions every interval but re-check finished sessions only after babysit changes one (a note, a title, a prune) and at least once a minute, so a session file edited by hand may take up to a minute to show without a sync. Keep stdin open to continue watching; EOF ends the stream. On reconnect, replace your snapshot rather than treating a disconnect as a session exit. With `--recent DUR`, the snapshot and later `changed` events leave out sessions outside the window until they become recent again; a session once reported keeps streaming its changes and its `removed` after it ages out (aging out is not a removal).
 
 ## Reading output by offset

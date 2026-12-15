@@ -234,7 +234,7 @@ async fn run() -> Result<()> {
                 if detach {
                     std::process::exit(0);
                 }
-                let code = remote::attach_in(&bs, &host, id, true, None).await?;
+                let code = remote::attach_in(&bs, &host, id, true, None, true).await?;
                 std::process::exit(code);
             }
             cli::Command::Attach {
@@ -251,7 +251,7 @@ async fn run() -> Result<()> {
                     (_, true) => Some(remote::output_end(&bs, &host, &id).await?),
                     (since, false) => since,
                 };
-                let code = remote::attach_in(&bs, &host, id, !no_reconnect, since).await?;
+                let code = remote::attach_in(&bs, &host, id, !no_reconnect, since, false).await?;
                 std::process::exit(code);
             }
             cli::Command::Config { .. }

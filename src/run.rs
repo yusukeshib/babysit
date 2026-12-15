@@ -203,7 +203,7 @@ impl Babysit {
         if detach {
             return Ok(0);
         }
-        attach::attach_to(self, session_id).await
+        attach::attach_run(self, session_id).await
     }
 
     /// Wait until the worker has registered and either started the command or

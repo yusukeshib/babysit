@@ -1,6 +1,6 @@
 use crate::attach::{
-    self, C_INPUT, C_RESIZE, DetachFilter, RawGuard, S_DETACHED, S_ERROR, S_EXIT, S_OUTPUT,
-    S_OUTPUT_OFFSET, S_READY,
+    self, C_END_INPUT, C_INPUT, C_RESIZE, DetachFilter, RawGuard, S_DETACHED, S_ERROR, S_EXIT,
+    S_OUTPUT, S_OUTPUT_OFFSET, S_READY,
 };
 use crate::control::Request;
 use crate::pane::ExitInfo;
@@ -803,13 +803,16 @@ fn survive_broken_pipes() {
 
 /// Attach to a remote session. `since`: start at this raw-log offset instead
 /// of replaying the backlog (later reconnects resume from the last offset
-/// either way).
+/// either way). `end_input`: this is the client of a foreground `run`, so
+/// piped stdin reaching EOF ends the command's input (see
+/// [`attach::attach_run`]).
 pub async fn attach_in(
     bs: &Babysit,
     host: &str,
     id: String,
     reconnect: bool,
     since: Option<u64>,
+    end_input: bool,
 ) -> Result<i32> {
     struct TerminalCleanup(bool);
     impl Drop for TerminalCleanup {
@@ -840,6 +843,7 @@ pub async fn attach_in(
     // protocol driven through attach) is data instead: keep it queued and
     // deliver it once connected.
     let interactive = std::io::stdin().is_terminal();
+    let end_input = end_input && !interactive;
     let _raw = if interactive {
         RawGuard::enter().ok()
     } else {
@@ -863,6 +867,10 @@ pub async fn attach_in(
     // that a dead transport accepted before the loss was detected cannot be
     // recovered here.
     let mut unsent: VecDeque<Vec<u8>> = VecDeque::new();
+    // stdin reached EOF and END_INPUT is still to be sent, after `unsent`.
+    // Once a connection accepted it, it is not sent again: a duplicate would
+    // type a second end-of-file into a PTY session.
+    let mut end_unsent = false;
 
     loop {
         let Bridge {
@@ -983,6 +991,14 @@ pub async fn attach_in(
                 }
                 unsent.pop_front();
             }
+            if end_unsent {
+                if let Err(error) = attach::write_frame(&mut child_in, C_END_INPUT, &[]).await {
+                    break 'connection Loss::disconnected(format!(
+                        "failed to send the end of remote input: {error}"
+                    ));
+                }
+                end_unsent = false;
+            }
 
             let escape_timeout = tokio::time::sleep(Duration::from_secs(24 * 60 * 60));
             tokio::pin!(escape_timeout);
@@ -1061,6 +1077,14 @@ pub async fn attach_in(
                         }
                     } else {
                         stdin_open = false;
+                        if end_input
+                            && let Err(error) = attach::write_frame(&mut child_in, C_END_INPUT, &[]).await
+                        {
+                            end_unsent = true;
+                            break 'connection Loss::disconnected(format!(
+                                "failed to send the end of remote input: {error}"
+                            ));
+                        }
                     },
                     _ = &mut escape_timeout, if filter.has_partial_escape() => {
                         let forward = filter.flush_partial_escape();

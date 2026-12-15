@@ -35,6 +35,8 @@ attaching.
 
 A remote command gets your stdin only when it reads it: `attach`, a foreground
 `run` (both send keystrokes), `events` (sync requests) and `put` (the file).
+A foreground `run` whose piped stdin ends also ends the remote command's
+input, so `babysit --host H run -- bash -s < script` finishes.
 Every other command (`list`, `status`, `log`, `send`, `expect`, …) runs like
 `ssh -n`: local stdin is never read and the remote command sees EOF. So a call
 such as `out=$(timeout 60 babysit --host H list --json)` from a background
