@@ -765,7 +765,10 @@ pub enum Command {
     /// Delete sessions whose wrapped command has finished or whose owner died
     ///
     /// Also removes the files `put` received for each deleted session
-    /// (`~/.babysit/uploads/<id>`).
+    /// (`~/.babysit/uploads/<id>`). A session whose directory was deleted
+    /// but whose uploads could not be removed is reported with both
+    /// `"deleted": true` and an `"error"` in `--json`, and makes prune fail
+    /// like a session that could not be deleted.
     Prune {
         #[command(flatten)]
         ns: NamespaceSel,

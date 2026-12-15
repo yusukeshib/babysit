@@ -161,6 +161,9 @@ struct Registry {
     generation: u64,
     /// `list`'s cache of finished sessions, during the first scan.
     seed: Option<ListCache>,
+    /// Checks a worker's pid and start time ([`session::worker_alive`]);
+    /// replaced in tests to finish a session at the moment of the check.
+    probe: fn(u32, Option<u64>) -> bool,
     counters: Counters,
 }
 
@@ -263,6 +266,7 @@ impl Registry {
             swept_at: None,
             generation: 0,
             seed: None,
+            probe: session::worker_alive,
             counters: Counters::default(),
         }
     }
@@ -456,12 +460,13 @@ impl Registry {
         {
             // The worker can die without updating status.json. Only an
             // unfinished session has an owner, and is therefore recent.
-            let alive = old
-                .owner
-                .is_some_and(|(pid, start)| session::worker_alive(pid, start));
+            let probe = self.probe;
+            let alive = old.owner.is_some_and(|(pid, start)| probe(pid, start));
             // A worker records its terminal status and then exits, possibly
-            // after the stamps above were taken: a status that changed since
-            // is read again below instead of reporting the session dead.
+            // after the stamps above were taken: a status stamped again after
+            // the probe that changed since is read again below (probe, then
+            // read, see `session::owner_alive`) instead of reporting the
+            // session dead.
             let mut raced = false;
             if old.info.alive && !alive {
                 let status = stamp(&mut self.counters, &paths[1]);
@@ -548,6 +553,11 @@ impl Registry {
             return;
         }
         let meta = meta.expect("in-scope metadata was read");
+        // The worker is probed before its status is read, so a non-terminal
+        // status read after a failed probe is final (see
+        // `session::owner_alive`). A cached session is finished, so it has no
+        // worker to probe.
+        let worker_alive = rest.is_none() && (self.probe)(meta.babysit_pid, meta.babysit_start);
         // Each file is `None` when it could not be read. The note and the
         // title are optional files: a missing one reads as `None` too, and a
         // title file without a title as `Some(None)`.
@@ -579,7 +589,7 @@ impl Registry {
         };
         let last_change = status.last_change;
         let recent = self.is_recent(status.state.is_terminal(), last_change);
-        let info = SessionInfo::from_parts(meta, status, note, title, activity);
+        let info = SessionInfo::from_parts(meta, status, worker_alive, note, title, activity);
         let was_reported = previous.as_ref().is_some_and(|old| old.reported);
         let reported = was_reported || recent;
         if reported && (!was_reported || previous.as_ref().is_none_or(|old| old.info != info)) {
@@ -802,6 +812,73 @@ mod tests {
             ..Status::starting()
         };
         session::write_status(bs, id, &status).await
+    }
+
+    /// The status file the worker of [`finishing_probe`] writes, and what.
+    static FINISHING: std::sync::Mutex<Option<(std::path::PathBuf, Vec<u8>)>> =
+        std::sync::Mutex::new(None);
+
+    /// A worker check during which the worker records its exit (the status
+    /// in [`FINISHING`], if set, written atomically) and exits.
+    fn finishing_probe(_pid: u32, _start: Option<u64>) -> bool {
+        if let Some((path, bytes)) = FINISHING.lock().unwrap().take() {
+            let tmp = path.with_extension("finishing");
+            fs::write(&tmp, bytes).unwrap();
+            fs::rename(&tmp, &path).unwrap();
+        }
+        false
+    }
+
+    /// A worker that records its exit and exits right as a scan checks it
+    /// is reported as exited, never as dead: both when the session's stamps
+    /// were unchanged (the status is stamped again after the check) and when
+    /// its files are read (the worker is checked before the status is read).
+    #[tokio::test]
+    async fn a_worker_that_exits_during_the_check_is_not_reported_dead() -> Result<()> {
+        let root = temp_root("registry-finishing");
+        let bs = Babysit::new(&root);
+        let exited = serde_json::to_vec(&Status {
+            state: session::State::Exited,
+            exit_code: Some(0),
+            ..Status::starting()
+        })?;
+        let finish = |id: &str| {
+            *FINISHING.lock().unwrap() = Some((bs.status_path(id), exited.clone()));
+        };
+
+        // Unchanged stamps: a live session seen running, then finishing.
+        let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
+        write_session(&bs, "seen", owner.id(), session::State::Running).await?;
+        let (mut registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        assert_eq!(snapshot[0].status, "running");
+        registry.probe = finishing_probe;
+        finish("seen");
+        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["seen"]);
+        assert_eq!(
+            (changed[0].status.as_str(), changed[0].alive),
+            ("exited", false)
+        );
+        owner.kill()?;
+        owner.wait()?;
+
+        // Files read for the first time: a new session, finishing.
+        write_session(&bs, "new", 1, session::State::Running).await?;
+        finish("new");
+        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["new"]);
+        assert_eq!(
+            (changed[0].status.as_str(), changed[0].alive),
+            ("exited", false)
+        );
+
+        // A worker that is gone without recording an exit is dead.
+        write_session(&bs, "died", 1, session::State::Running).await?;
+        let (_, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["died"]);
+        assert_eq!(changed[0].status, "dead");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn ids(sessions: &[SessionInfo]) -> Vec<&str> {

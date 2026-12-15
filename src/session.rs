@@ -210,14 +210,17 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// `worker_alive` is the result of [`is_worker_alive`] for `meta`, taken
+    /// before `status` was read (see [`owner_alive`]).
     pub(crate) fn from_parts(
         meta: Meta,
         status: Status,
+        worker_alive: bool,
         note: Option<String>,
         title: Option<String>,
         activity: Option<Activity>,
     ) -> Self {
-        let alive = is_owner_alive(&meta, &status);
+        let alive = owner_alive(&status, worker_alive);
         Self {
             activity: live_activity(activity, alive),
             alive,
@@ -337,7 +340,9 @@ fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
     entries.sort_by_key(|e| std::cmp::Reverse(e.0.last_change));
     entries
         .into_iter()
-        .map(|(s, f)| SessionInfo::from_parts(f.meta, s, f.note, f.title, f.activity))
+        .map(|(s, f)| {
+            SessionInfo::from_parts(f.meta, s, f.worker_alive, f.note, f.title, f.activity)
+        })
         .collect()
 }
 
@@ -357,6 +362,10 @@ pub(crate) struct SessionFiles {
     pub(crate) meta: Meta,
     /// Absent or unreadable while starting.
     pub(crate) status: Option<Status>,
+    /// Whether the worker was alive ([`is_worker_alive`]) right before
+    /// `status` was read; `false` for a session read from the list cache,
+    /// which is finished.
+    pub(crate) worker_alive: bool,
     pub(crate) note: Option<String>,
     pub(crate) title: Option<String>,
     /// The stored activity, read only for an unfinished session (a finished
@@ -415,6 +424,17 @@ fn read_sessions_blocking(
     since: Option<DateTime<Utc>>,
     now: std::time::SystemTime,
 ) -> Result<(Vec<SessionFiles>, usize)> {
+    read_sessions_probed(bs, filter, since, now, &is_worker_alive)
+}
+
+/// [`read_sessions_blocking`] that checks workers with `probe`.
+fn read_sessions_probed(
+    bs: &Babysit,
+    filter: &NamespaceFilter,
+    since: Option<DateTime<Utc>>,
+    now: std::time::SystemTime,
+    probe: &(impl Fn(&Meta) -> bool + Sync),
+) -> Result<(Vec<SessionFiles>, usize)> {
     let ids = list_ids_blocking(bs)?;
     let mut cache = ListCache::load(bs);
     // A session without a readable status is starting, so always recent.
@@ -432,6 +452,7 @@ fn read_sessions_blocking(
             let files = reported(&finished.meta, Some(&finished.status)).then(|| SessionFiles {
                 meta: finished.meta.clone(),
                 status: Some(finished.status.clone()),
+                worker_alive: false,
                 note: finished.note.clone(),
                 title: finished.title.clone(),
                 activity: None,
@@ -454,6 +475,8 @@ fn read_sessions_blocking(
                 hit: false,
             };
         };
+        // Probed before the status is read (see `owner_alive`).
+        let worker_alive = probe(&meta);
         let status = std::fs::read(bs.status_path(&id))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
@@ -485,6 +508,7 @@ fn read_sessions_blocking(
             files: reported(&meta, status.as_ref()).then(|| SessionFiles {
                 meta,
                 status,
+                worker_alive,
                 note,
                 title: title.flatten(),
                 activity,
@@ -578,7 +602,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
 /// When process `pid` started, as an opaque value that only compares equal
 /// for the same process on this host: on Linux the start time in clock ticks
 /// since boot (`/proc/<pid>/stat` field 22), on macOS in microseconds since
-/// the epoch (`proc_pidinfo`). `None` when the process does not exist, the
+/// the epoch (`kp_proc.p_starttime` from `sysctl`). Both sources are readable
+/// for another user's process. `None` when the process does not exist, the
 /// value cannot be read, or the platform has no such source.
 pub fn process_start_time(pid: u32) -> Option<u64> {
     let pid = i32::try_from(pid).ok().filter(|&pid| pid > 0)?;
@@ -600,32 +625,59 @@ fn parse_proc_stat_start(stat: &str) -> Option<u64> {
     rest.split_ascii_whitespace().nth(22 - 3)?.parse().ok()
 }
 
+/// `struct kinfo_proc` as `sysctl(KERN_PROC_PID)` fills it, reduced to the
+/// one field read here. `libc` does not define it for macOS. Its first
+/// member, `kp_proc` (`struct extern_proc`), starts with the union `p_un`,
+/// whose `__p_starttime` member (`p_starttime`) is a `struct timeval` at
+/// offset 0. The struct is 648 bytes on every 64-bit macOS target.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct KinfoProc {
+    p_starttime: nix::libc::timeval,
+    _rest: [u8; KINFO_PROC_SIZE - std::mem::size_of::<nix::libc::timeval>()],
+}
+
+#[cfg(target_os = "macos")]
+const KINFO_PROC_SIZE: usize = 648;
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<KinfoProc>() == KINFO_PROC_SIZE);
+
+/// The start time from `sysctl([CTL_KERN, KERN_PROC, KERN_PROC_PID, pid])`,
+/// which `ps -o lstart` uses. Unlike `proc_pidinfo(PROC_PIDTBSDINFO)`, it does
+/// not require the process to belong to the caller's user, so a worker pid
+/// reused by a root daemon is still told apart.
 #[cfg(target_os = "macos")]
 fn platform_start_time(pid: i32) -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: `info` is a writable buffer of `size` bytes; the kernel writes
-    // at most that many and returns how many it wrote.
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
+    use nix::libc;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut info = std::mem::MaybeUninit::<KinfoProc>::zeroed();
+    let mut len = std::mem::size_of::<KinfoProc>();
+    // SAFETY: `name` holds 4 ints, and `info` is a writable buffer of `len`
+    // bytes; the kernel writes at most `len` bytes and stores in `len` how
+    // many it wrote. Nothing is written to the kernel (null `newp`).
+    let result = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            4,
             info.as_mut_ptr().cast(),
-            size,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
         )
     };
-    if written != size {
+    // A pid without a process succeeds with nothing written; a size other
+    // than the expected one means the layout above does not apply.
+    if result != 0 || len != KINFO_PROC_SIZE {
         return None;
     }
     // SAFETY: the kernel filled the whole struct (checked above), and it is
     // plain old data that was zero-initialized.
-    let info = unsafe { info.assume_init() };
-    Some(
-        info.pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(info.pbi_start_tvusec),
-    )
+    let start = unsafe { info.assume_init() }.p_starttime;
+    u64::try_from(start.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(u64::try_from(start.tv_usec).ok()?)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -637,8 +689,8 @@ fn platform_start_time(_pid: i32) -> Option<u64> {
 /// `meta.babysit_pid`, and, when `meta` records the worker's start time, it
 /// started then. A pid reused by another process (after a reboot or a
 /// crash) therefore does not keep a dead session alive. When the start time
-/// is not recorded (older metadata) or cannot be read now, the pid alone
-/// decides.
+/// is not recorded (older metadata) or cannot be read now (a platform without
+/// a source, or a restricted `/proc`), the pid alone decides.
 ///
 /// Used to tell a session whose worker is still running from one whose
 /// worker died (crash, kill -9, reboot) without recording a terminal state.
@@ -654,10 +706,27 @@ pub(crate) fn worker_alive(pid: u32, start: Option<u64>) -> bool {
 
 /// True while the wrapped command's babysit owner is still running: a terminal
 /// state is never alive; otherwise the worker must be alive
-/// ([`is_worker_alive`]). Canonical check shared by the CLI (`sub::list`) and
-/// the library API (`list_sessions`) so the two can never drift.
+/// ([`is_worker_alive`]).
+///
+/// This probes after `status` was read, so a worker that records its exit
+/// and then exits in between makes a clean exit look `dead`. Babysit's own
+/// readers ([`Babysit::list_sessions`], `list`, `events`) probe the worker
+/// before they read the status instead.
 pub fn is_owner_alive(meta: &Meta, status: &Status) -> bool {
-    matches!(status.state, State::Starting | State::Running) && is_worker_alive(meta)
+    owner_alive(status, is_worker_alive(meta))
+}
+
+/// Whether a session with `status` has a live owner, where `worker_alive`
+/// is the result of [`is_worker_alive`] taken *before* `status` was read.
+/// Canonical check shared by the CLI (`list`, `status`, namespace
+/// operations), `events` and the library API (`list_sessions`).
+///
+/// A worker records its terminal status and then exits. So a worker found
+/// dead before the read had already recorded whatever it was going to
+/// record: a non-terminal status read after that probe is final, and the
+/// session is `dead`. Probing after the read would race with a clean exit.
+pub(crate) fn owner_alive(status: &Status, worker_alive: bool) -> bool {
+    !status.state.is_terminal() && worker_alive
 }
 
 /// Resolve the session id for a new run: validate a user-supplied `--id`,
@@ -715,7 +784,8 @@ pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Make the state root and `<root>/sessions` private: create each missing
 /// one with mode 0700 (the root's missing ancestors get the default mode),
-/// and remove group and other permissions from an existing one.
+/// and remove group and other permissions from an existing one (best effort:
+/// a refused `chmod` is ignored, while a failed creation is an error).
 ///
 /// Session files hold command lines, working directories and output that
 /// often contains secrets, so the registry must not be readable by other
@@ -739,6 +809,16 @@ pub(crate) async fn ensure_state_dirs(bs: &Babysit) -> Result<()> {
 
 /// See [`ensure_state_dirs`]: `path`'s parent must exist.
 fn ensure_private_state_dir(path: &Path) -> Result<()> {
+    ensure_private_state_dir_with(path, |path, permissions| {
+        std::fs::set_permissions(path, permissions)
+    })
+}
+
+/// [`ensure_private_state_dir`] that changes modes with `set_permissions`.
+fn ensure_private_state_dir_with(
+    path: &Path,
+    set_permissions: impl FnOnce(&Path, std::fs::Permissions) -> std::io::Result<()>,
+) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     match std::fs::DirBuilder::new()
         .mode(PRIVATE_DIR_MODE)
@@ -755,8 +835,10 @@ fn ensure_private_state_dir(path: &Path) -> Result<()> {
     anyhow::ensure!(metadata.is_dir(), "{} is not a directory", path.display());
     let mode = metadata.mode() & 0o7777;
     if metadata.uid() == nix::unistd::Uid::effective().as_raw() && mode & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o077))
-            .with_context(|| format!("making {} private", path.display()))?;
+        // Best effort: a filesystem with fixed permissive modes (vfat, exfat,
+        // some FUSE or SMB mounts) refuses `chmod` on every start, and such a
+        // root still works. New session directories are created 0700 anyway.
+        let _ = set_permissions(path, std::fs::Permissions::from_mode(mode & !0o077));
     }
     Ok(())
 }
@@ -1548,6 +1630,7 @@ mod tests {
             let Ok(meta) = read_meta(bs, &id).await else {
                 continue;
             };
+            let worker_alive = is_worker_alive(&meta);
             let status = read_status(bs, &id).await.unwrap_or(Status {
                 last_change: meta.started_at,
                 ..Status::starting()
@@ -1555,13 +1638,13 @@ mod tests {
             let note = read_note(bs, &id).await;
             let title = read_title(bs, &id).await;
             let activity = read_activity(bs, &id).await;
-            entries.push((meta, status, note, title, activity));
+            entries.push((meta, status, worker_alive, note, title, activity));
         }
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
         entries
             .into_iter()
-            .map(|(m, s, note, title, activity)| {
-                SessionInfo::from_parts(m, s, note, title, activity)
+            .map(|(m, s, worker_alive, note, title, activity)| {
+                SessionInfo::from_parts(m, s, worker_alive, note, title, activity)
             })
             .collect()
     }
@@ -1915,6 +1998,22 @@ mod tests {
         assert_eq!(process_start_time(u32::MAX), None);
     }
 
+    /// The start time of another user's process is readable, so a worker
+    /// pid reused by a root daemon is not taken for the worker. Pid 1
+    /// (`launchd`) belongs to root; `proc_pidinfo(PROC_PIDTBSDINFO)` refuses it
+    /// to a normal user.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_time_of_a_root_process_is_readable() {
+        let start = process_start_time(1).expect("start time of pid 1");
+        // Microseconds since the epoch, after 2001 and not in the future.
+        let now = u64::try_from(Utc::now().timestamp_micros()).unwrap();
+        assert!(start > 1_000_000_000_000_000 && start <= now, "{start}");
+        // Our own process started after launchd.
+        let own = process_start_time(std::process::id()).unwrap();
+        assert!(own >= start && own <= now, "{own}");
+    }
+
     #[test]
     fn proc_stat_start_time_is_field_22_after_the_command_name() {
         // A command name may contain spaces and parentheses.
@@ -2035,6 +2134,17 @@ mod tests {
         );
         assert_eq!(mode(&real), 0o700);
         assert_eq!(mode(&real.join("sessions")), 0o700);
+        // A refused `chmod` (a filesystem with fixed modes) is not an error.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tried = false;
+        ensure_private_state_dir_with(&real, |_, permissions| {
+            assert_eq!(permissions.mode() & 0o777, 0o700);
+            tried = true;
+            Err(std::io::Error::from_raw_os_error(nix::libc::EPERM))
+        })
+        .unwrap();
+        assert!(tried);
+        assert_eq!(mode(&real), 0o755);
         // A root that is a file is an error, not replaced.
         let file = base.join("file");
         std::fs::write(&file, b"x").unwrap();
@@ -2081,6 +2191,54 @@ mod tests {
         claim_worker_id(&bs, "u").await.unwrap();
         assert!(!bs.uploads_dir("u").exists());
         assert!(bs.uploads_dir("other").exists());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// A listing probes each worker before reading its status: a worker
+    /// that records its exit and exits right after the probe is listed as
+    /// exited, and one found dead before the read is dead.
+    #[tokio::test]
+    async fn list_probes_the_worker_before_reading_the_status() {
+        let root = temp_root("probe-order");
+        let bs = Babysit::new(&root);
+        for id in ["exits", "died"] {
+            claim_worker_id(&bs, id).await.unwrap();
+            write_meta(&bs, &test_meta(id)).await.unwrap();
+            let running = Status {
+                state: State::Running,
+                ..Status::starting()
+            };
+            write_status(&bs, id, &running).await.unwrap();
+        }
+        let exited = Status {
+            state: State::Exited,
+            exit_code: Some(0),
+            ..Status::starting()
+        };
+        let exited_json = serde_json::to_vec(&exited).unwrap();
+        // The worker of `exits` finishes cleanly between the probe and the
+        // status read; the worker of `died` is already gone.
+        let probe = |meta: &Meta| {
+            if meta.id == "exits" {
+                std::fs::write(bs.status_path(&meta.id), &exited_json).unwrap();
+            }
+            false
+        };
+        let (sessions, _) = read_sessions_probed(
+            &bs,
+            &NamespaceFilter::All,
+            None,
+            std::time::SystemTime::now(),
+            &probe,
+        )
+        .unwrap();
+        let infos = session_infos(sessions);
+        let status = |id: &str| {
+            let info = infos.iter().find(|info| info.id == id).unwrap();
+            (info.status.clone(), info.alive)
+        };
+        assert_eq!(status("exits"), ("exited".into(), false));
+        assert_eq!(status("died"), ("dead".into(), false));
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }
