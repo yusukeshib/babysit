@@ -769,20 +769,13 @@ impl Babysit {
         let deadline = timeout.map(|d| std::time::Instant::now() + d);
 
         loop {
-            if let Ok(status) = session::read_status(self, &id).await {
-                match status.state {
-                    // An exit without a code is never a success.
-                    State::Exited => return Ok(status.exit_code.unwrap_or(1)),
-                    State::Killed => return Ok(status.exit_code.unwrap_or(130)),
-                    State::Starting | State::Running => {
-                        // Owner gone without a terminal state ⇒ it crashed.
-                        if let Ok(meta) = session::read_meta(self, &id).await
-                            && !session::is_pid_alive(meta.babysit_pid)
-                        {
-                            eprintln!("babysit: session {id} owner died before exiting");
-                            return Ok(137);
-                        }
-                    }
+            match observe_finish(self, &id).await {
+                Observed::Running => {}
+                Observed::Ended(status) => return Ok(exit_code_of(&status)),
+                // Owner gone without a terminal state ⇒ it crashed.
+                Observed::WorkerDied => {
+                    eprintln!("babysit: session {id} owner died before exiting");
+                    return Ok(137);
                 }
             }
             if let Some(dl) = deadline
@@ -827,7 +820,7 @@ impl Babysit {
                     continue;
                 }
             }
-            let alive = session::is_pid_alive(meta.babysit_pid);
+            let alive = session::is_worker_alive(&meta);
             let should_delete = match status.as_ref().map(|s| s.state) {
                 Some(State::Exited | State::Killed) => true,
                 // Starting/Running with a dead owner ⇒ "dead" in `babysit list`.
@@ -876,6 +869,25 @@ impl Babysit {
                 }
                 let _ = tokio::fs::remove_file(self.control_socket_path(id)).await;
                 let _ = tokio::fs::remove_file(self.legacy_control_socket_path(id)).await;
+                // The files `put` received for the session go with it, so a
+                // later session with the same id starts without them.
+                if let Err(e) = session::remove_uploads(self, id).await {
+                    failed += 1;
+                    let uploads = self.uploads_dir(id);
+                    if !json {
+                        eprintln!(
+                            "babysit: deleted {id}, but failed to remove {}: {e}",
+                            uploads.display()
+                        );
+                    }
+                    results.push(serde_json::json!({
+                        "id": id,
+                        "cmd": cmd,
+                        "deleted": true,
+                        "error": format!("removing {}: {e}", uploads.display()),
+                    }));
+                    continue;
+                }
                 if !json {
                     println!("deleted {id}  {cmd}");
                 }
@@ -1207,18 +1219,74 @@ impl Finish {
     }
 }
 
-/// See [`Finish`]. A session without a status file is still starting while
-/// its worker lives. Without readable metadata the worker cannot be checked,
-/// so the session counts as running.
+/// See [`Finish`] and [`observe_finish`].
 async fn finish_state(bs: &Babysit, id: &str) -> Finish {
-    if let Ok(status) = session::read_status(bs, id).await
+    match observe_finish(bs, id).await {
+        Observed::Running => Finish::Running,
+        Observed::Ended(_) => Finish::Ended,
+        Observed::WorkerDied => Finish::WorkerDied,
+    }
+}
+
+/// What one look at a session's files shows about whether it finished.
+#[derive(Debug, Clone, PartialEq)]
+enum Observed {
+    /// Starting or running, with a live worker (or one that cannot be
+    /// checked).
+    Running,
+    /// A terminal state is recorded.
+    Ended(Status),
+    /// The worker is gone without recording a terminal state.
+    WorkerDied,
+}
+
+/// Whether session `id` finished, from its status and its worker's liveness
+/// (see [`decide_finish`]).
+async fn observe_finish(bs: &Babysit, id: &str) -> Observed {
+    decide_finish(
+        async || session::read_status(bs, id).await.ok(),
+        async || {
+            let meta = session::read_meta(bs, id).await.ok()?;
+            Some(session::is_worker_alive(&meta))
+        },
+    )
+    .await
+}
+
+/// Decide whether a session finished. `read_status` reads its status
+/// (`None` when absent or unreadable); `worker_alive` checks its worker
+/// (`None` when its metadata cannot be read, so it cannot be checked).
+///
+/// A session without a status file is still starting while its worker
+/// lives, and a session whose worker cannot be checked counts as running.
+/// The worker records its terminal status and then exits, so a worker found
+/// dead after a non-terminal status may have finished in between: the
+/// status is read again before the session counts as dead, or a clean exit
+/// would be reported as a crash.
+async fn decide_finish(
+    read_status: impl AsyncFn() -> Option<Status>,
+    worker_alive: impl AsyncFnOnce() -> Option<bool>,
+) -> Observed {
+    if let Some(status) = read_status().await
         && status.state.is_terminal()
     {
-        return Finish::Ended;
+        return Observed::Ended(status);
     }
-    match session::read_meta(bs, id).await {
-        Ok(meta) if !session::is_pid_alive(meta.babysit_pid) => Finish::WorkerDied,
-        _ => Finish::Running,
+    if worker_alive().await != Some(false) {
+        return Observed::Running;
+    }
+    match read_status().await {
+        Some(status) if status.state.is_terminal() => Observed::Ended(status),
+        _ => Observed::WorkerDied,
+    }
+}
+
+/// The exit code `wait` reports for a terminal `status`. An exit without a
+/// code is never a success.
+fn exit_code_of(status: &Status) -> i32 {
+    match status.state {
+        State::Killed => status.exit_code.unwrap_or(130),
+        _ => status.exit_code.unwrap_or(1),
     }
 }
 
@@ -1602,8 +1670,7 @@ fn state_label_for(meta: Option<&Meta>, s: &Status) -> String {
 }
 
 fn is_owner_alive_meta(meta: Option<&Meta>) -> bool {
-    meta.map(|m| session::is_pid_alive(m.babysit_pid))
-        .unwrap_or(false)
+    meta.is_some_and(session::is_worker_alive)
 }
 
 fn is_owner_alive(meta: &Meta, s: &Status) -> bool {
@@ -1805,5 +1872,83 @@ mod tests {
     #[test]
     fn grep_filter_none_is_passthrough() {
         assert_eq!(grep_filter("a\nb\n".into(), None), "a\nb\n");
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::{Observed, decide_finish, exit_code_of};
+    use crate::session::{State, Status};
+    use std::cell::RefCell;
+
+    fn status(state: State, exit_code: Option<i32>) -> Status {
+        Status {
+            exit_code,
+            state,
+            ..Status::starting()
+        }
+    }
+
+    /// Decide with a status file holding `before` that the worker replaces
+    /// with `after` (if any) and then exits between the status read and the
+    /// liveness check, as a finishing worker does.
+    async fn decide(
+        before: Option<Status>,
+        after: Option<Status>,
+        alive: Option<bool>,
+    ) -> Observed {
+        let file = RefCell::new(before);
+        decide_finish(
+            async || file.borrow().clone(),
+            async || {
+                if let Some(after) = after {
+                    *file.borrow_mut() = Some(after);
+                }
+                alive
+            },
+        )
+        .await
+    }
+
+    /// A clean exit recorded just before the worker exits is never reported
+    /// as a dead worker (`wait` 137, `expect` "worker died").
+    #[tokio::test]
+    async fn an_exit_between_the_status_read_and_the_pid_probe_is_an_exit() {
+        let exited = status(State::Exited, Some(0));
+        let running = status(State::Running, None);
+        assert_eq!(
+            decide(Some(running.clone()), Some(exited.clone()), Some(false)).await,
+            Observed::Ended(exited.clone())
+        );
+        // Also while the first read saw no status file yet.
+        assert_eq!(
+            decide(None, Some(exited.clone()), Some(false)).await,
+            Observed::Ended(exited.clone())
+        );
+        // A worker that is gone with a live state recorded died.
+        assert_eq!(
+            decide(Some(running.clone()), None, Some(false)).await,
+            Observed::WorkerDied
+        );
+        assert_eq!(decide(None, None, Some(false)).await, Observed::WorkerDied);
+        // A live worker, or one that cannot be checked, is running.
+        assert_eq!(
+            decide(Some(running.clone()), None, Some(true)).await,
+            Observed::Running
+        );
+        assert_eq!(decide(Some(running), None, None).await, Observed::Running);
+        // A recorded terminal state needs no liveness check.
+        assert_eq!(
+            decide(Some(exited.clone()), None, Some(true)).await,
+            Observed::Ended(exited)
+        );
+    }
+
+    #[test]
+    fn wait_exit_codes() {
+        assert_eq!(exit_code_of(&status(State::Exited, Some(3))), 3);
+        assert_eq!(exit_code_of(&status(State::Exited, None)), 1);
+        assert_eq!(exit_code_of(&status(State::Killed, Some(143))), 143);
+        assert_eq!(exit_code_of(&status(State::Killed, None)), 130);
     }
 }

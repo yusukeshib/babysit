@@ -286,6 +286,7 @@ impl Babysit {
             id: id.clone(),
             cmd: cmd.clone(),
             babysit_pid: std::process::id(),
+            babysit_start: session::process_start_time(std::process::id()),
             started_at: Utc::now(),
             namespace: namespace.clone(),
             parent,

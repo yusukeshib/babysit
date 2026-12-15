@@ -74,7 +74,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `restart` | Restart the command |
 | `kill` | Terminate the command's process group (graceful signal, then forced escalation) and return only after exit is confirmed |
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`; `--from-now`/`--since` skip the replay) / detach others |
-| `prune` | Delete finished or dead sessions |
+| `prune` | Delete finished or dead sessions and their uploads |
 | `upgrade` | Self-update (also refreshes an installed pi extension) |
 | `pi` | Install the pi extension: `pi install [--files-only]\|uninstall\|path` |
 | `hosts` | Babysit hosts on the tailnet and whether they answer (`--json`) |

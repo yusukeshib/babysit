@@ -179,7 +179,9 @@ struct CachedSession {
     files: Stamps,
     info: SessionInfo,
     last_change: DateTime<Utc>,
-    owner: Option<u32>,
+    /// The worker of an unfinished session: its pid and, if recorded, its
+    /// start time (see [`session::is_worker_alive`]).
+    owner: Option<(u32, Option<u64>)>,
     /// The stored activity, and the stamp of its file when it was read. Only
     /// a session with an owner (unfinished) reads or checks it: a finished
     /// one never reports an activity.
@@ -446,7 +448,7 @@ impl Registry {
         }
 
         let paths = session_paths(bs, &id);
-        let files = paths.each_ref().map(|path| stamp(&mut self.counters, path));
+        let mut files = paths.each_ref().map(|path| stamp(&mut self.counters, path));
         if let Some(old) = self.sessions.get_mut(&id)
             && old.dir == dir
             && old.files == files
@@ -454,25 +456,40 @@ impl Registry {
         {
             // The worker can die without updating status.json. Only an
             // unfinished session has an owner, and is therefore recent.
-            let alive = old.owner.is_some_and(session::is_pid_alive);
-            let mut changed = old.info.alive != alive;
-            // Its program reports its activity without marking the registry.
-            if old.owner.is_some() {
-                let path = bs.activity_path(&id);
-                let activity_stamp = stamp(&mut self.counters, &path);
-                if activity_stamp != old.activity_stamp {
-                    (old.activity, old.activity_stamp) =
-                        read_activity(&mut self.counters, &path, activity_stamp);
-                    changed |= old.info.activity != session::live_activity(old.activity, alive);
+            let alive = old
+                .owner
+                .is_some_and(|(pid, start)| session::worker_alive(pid, start));
+            // A worker records its terminal status and then exits, possibly
+            // after the stamps above were taken: a status that changed since
+            // is read again below instead of reporting the session dead.
+            let mut raced = false;
+            if old.info.alive && !alive {
+                let status = stamp(&mut self.counters, &paths[1]);
+                raced = status != files[1];
+                // Taken before the read below, like the others.
+                files[1] = status;
+            }
+            if !raced {
+                let mut changed = old.info.alive != alive;
+                // Its program reports its activity without marking the
+                // registry.
+                if old.owner.is_some() {
+                    let path = bs.activity_path(&id);
+                    let activity_stamp = stamp(&mut self.counters, &path);
+                    if activity_stamp != old.activity_stamp {
+                        (old.activity, old.activity_stamp) =
+                            read_activity(&mut self.counters, &path, activity_stamp);
+                        changed |= old.info.activity != session::live_activity(old.activity, alive);
+                    }
                 }
+                if changed {
+                    old.info.set_alive(alive, old.activity);
+                    old.reported = true;
+                    changes.changed.push((old.last_change, old.info.clone()));
+                }
+                old.seen = generation;
+                return;
             }
-            if changed {
-                old.info.set_alive(alive, old.activity);
-                old.reported = true;
-                changes.changed.push((old.last_change, old.info.clone()));
-            }
-            old.seen = generation;
-            return;
         }
 
         let previous = self.sessions.remove(&id);
@@ -552,7 +569,7 @@ impl Registry {
             last_change: meta.started_at,
             ..Status::starting()
         });
-        let owner = (!status.state.is_terminal()).then_some(meta.babysit_pid);
+        let owner = (!status.state.is_terminal()).then_some((meta.babysit_pid, meta.babysit_start));
         let (activity, activity_stamp) = if owner.is_some() {
             let path = bs.activity_path(&id);
             let activity_stamp = stamp(&mut self.counters, &path);
@@ -629,6 +646,7 @@ mod tests {
             id: id.into(),
             cmd: vec!["first".into()],
             babysit_pid: owner.id(),
+            babysit_start: None,
             started_at: Utc::now(),
             namespace: None,
             parent: None,
@@ -714,6 +732,7 @@ mod tests {
                 id: id.into(),
                 cmd: vec!["true".into()],
                 babysit_pid: 1,
+                babysit_start: None,
                 started_at: Utc::now(),
                 namespace: namespace.map(Into::into),
                 parent: None,
@@ -770,6 +789,7 @@ mod tests {
             id: id.into(),
             cmd: vec!["cmd".into(), id.into()],
             babysit_pid: owner,
+            babysit_start: None,
             started_at: Utc::now(),
             namespace: None,
             parent: None,
@@ -836,8 +856,9 @@ mod tests {
         assert!(!changed[0].alive);
         assert_eq!(
             registry.counters.stats - before.stats,
-            5,
-            "only the live session's files and its activity"
+            6,
+            "only the live session's files and its activity, and its status again after the owner \
+             was found dead"
         );
         assert_eq!(registry.counters.reads, before.reads);
 
@@ -913,6 +934,7 @@ mod tests {
                     id: id.into(),
                     cmd: vec!["cmd".into(), id.into()],
                     babysit_pid: owner,
+                    babysit_start: None,
                     started_at: old,
                     namespace: None,
                     parent: None,
@@ -1094,6 +1116,7 @@ mod tests {
                 id: id.into(),
                 cmd: vec!["cmd".into(), id.into()],
                 babysit_pid: 1,
+                babysit_start: None,
                 started_at: Utc::now(),
                 namespace: Some(namespace.into()),
                 parent: None,
@@ -1227,7 +1250,9 @@ mod tests {
         let before = registry.counters;
         let (registry, changed, _) = registry.scan(&bs, false).await?;
         assert_eq!(registry.counters.listings, before.listings);
-        assert_eq!(registry.counters.stats - before.stats, 5);
+        // Its four files, its activity, and its status again after the owner
+        // was found dead.
+        assert_eq!(registry.counters.stats - before.stats, 6);
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "dead");
 

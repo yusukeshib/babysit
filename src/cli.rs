@@ -513,6 +513,8 @@ pub enum Command {
         name: String,
     },
     /// Block until the wrapped command exits, then return its exit code
+    ///
+    /// Exits 137 if the session's worker died without recording an exit.
     Wait {
         #[command(flatten)]
         sel: SessionSel,
@@ -761,6 +763,9 @@ pub enum Command {
         json: bool,
     },
     /// Delete sessions whose wrapped command has finished or whose owner died
+    ///
+    /// Also removes the files `put` received for each deleted session
+    /// (`~/.babysit/uploads/<id>`).
     Prune {
         #[command(flatten)]
         ns: NamespaceSel,

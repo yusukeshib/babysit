@@ -365,13 +365,20 @@ impl OutputHub {
     /// exactly to bytes in the persisted log. Later calls (restarts) keep the
     /// existing capture and its offsets.
     pub fn configure_log(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let poisoned = || std::io::Error::other("output hub poisoned");
         // A restart finds the log configured without waiting for the
         // previous instance's readers, which may still be writing.
         if self.inner.lock().map_err(|_| poisoned())?.log_configured {
             return Ok(());
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        // Private: output routinely contains secrets (the mode only applies
+        // when the file is created).
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(crate::session::PRIVATE_FILE_MODE)
+            .open(path)?;
         let len = file.metadata()?.len();
         // An empty raw log starts a new capture; otherwise preserve the
         // append-only metadata history. Missing coverage is valid.
@@ -380,6 +387,7 @@ impl OutputHub {
             .write(true)
             .append(len != 0)
             .truncate(len == 0)
+            .mode(crate::session::PRIVATE_FILE_MODE)
             .open(path.with_extension("timestamps.jsonl"))
             .ok();
         let mut files = self.capture.lock().map_err(|_| poisoned())?;

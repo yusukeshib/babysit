@@ -152,6 +152,7 @@ dependencies = [
  "crossterm",
  "directories",
  "getrandom 0.3.4",
+ "libc",
  "nix 0.29.0",
  "portable-pty",
  "regex",

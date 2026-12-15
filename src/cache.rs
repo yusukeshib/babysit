@@ -173,8 +173,20 @@ impl ListCache {
             std::process::id(),
             SAVES.fetch_add(1, Ordering::Relaxed)
         ));
-        let result =
-            fs::write(&tmp, serde_json::to_vec(self)?).and_then(|()| fs::rename(&tmp, &path));
+        let bytes = serde_json::to_vec(self)?;
+        // Private (0600) like the session files it copies.
+        let result = {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(crate::session::PRIVATE_FILE_MODE)
+                .open(&tmp)
+                .and_then(|mut file| file.write_all(&bytes))
+                .and_then(|()| fs::rename(&tmp, &path))
+        };
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         }

@@ -59,6 +59,11 @@ zstd = { version = "0.14.5", default-features = false, optional = true }
 sysinfo = { version = "0.38", default-features = false, features = ["system"], optional = true }
 getrandom = "0.3"
 
+# A process's start time (`proc_pidinfo`), so a reused worker pid is not
+# taken for a live worker. Already linked through nix.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Paused (fake) time in tests.
 tokio = { version = "1.54", features = ["test-util"] }

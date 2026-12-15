@@ -59,6 +59,32 @@ wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
 Without `--id`, `run` generates a random id of 12 lowercase letters and
 digits, unique across hosts in practice.
 
+## State on disk
+
+Session files hold command lines, working directories and output that often
+contains secrets, so they are private whatever the umask. When a worker
+starts, it creates the state root (`~/.babysit`) and `sessions/` with mode
+0700, or removes group and other permissions from them if they exist and
+belong to you (a symlinked root is followed; a directory owned by another
+user is left as it is). Each session directory is 0700, and every file
+babysit writes in it (`meta.json`, `status.json`, `output.log`,
+`output.timestamps.jsonl`, `note`, `title`, `size`) is 0600. Session
+directories created by older versions keep their modes; the private root
+protects them. `meta.json`, `status.json`, `note`, `title` and `size` are
+replaced atomically (a temp file, then a rename), so a reader never sees a
+partial file.
+
+A session is `dead` when its status is still `starting` or `running` but its
+worker is gone. `meta.json` records the worker's pid (`babysit_pid`) and its
+process start time (`babysit_start`), so a pid reused by another process
+(after a reboot or a crash) does not make a dead session look alive. A
+session recorded by an older version has no start time; it is alive while
+any process has its pid. `wait` exits 137 for a dead session.
+
+`babysit put -s ID NAME` stores files under `~/.babysit/uploads/ID/`.
+`prune` removes a session's uploads with the session, and a new session that
+reuses an id starts without the files of an earlier session with that id.
+
 ## Idempotent send
 
 `send --key KEY` sends at most once per key, so a client that lost the
