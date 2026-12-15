@@ -6,10 +6,11 @@
 //! next free "name 2.ext" style name, as the Finder does.
 //!
 //! The bytes go to a hidden `.put.<pid>.<random>.part` file first, which
-//! becomes the file only once stdin has ended cleanly. A `put` that fails or
-//! is interrupted (SIGHUP, which a remote `put` gets when its client goes
-//! away, SIGINT or SIGTERM) removes it; one that was killed outright leaves
-//! it behind, and the next `put` for the session removes it once its pid is
+//! becomes the file only once stdin has ended cleanly and the data is synced.
+//! A `put` that fails, or that is interrupted (SIGHUP, which a remote `put`
+//! gets when its client goes away, SIGINT or SIGTERM) before it links the
+//! file into place, removes it; one that was killed outright leaves it
+//! behind, and the next `put` for the session removes it once its pid is
 //! gone.
 
 use std::io::ErrorKind;
@@ -102,7 +103,9 @@ fn interruption() -> std::io::Result<impl std::future::Future<Output = i32>> {
 /// than replaces when the name exists, so a concurrent upload of the same
 /// name cannot be clobbered. Returns the path written. The temp file is
 /// removed whatever happens, also when `interrupted` resolves (with a
-/// signal number) first; that ends the copy with an [`Interrupted`] error.
+/// signal number) before linking starts; that ends the upload with an
+/// [`Interrupted`] error. From the first link on, the upload is no longer
+/// stopped: a link cannot be cancelled once it runs.
 async fn write_new(
     dir: &Path,
     name: &str,
@@ -120,6 +123,7 @@ async fn write_new(
         std::process::id(),
         session::new_id()
     ));
+    let mut interrupted = std::pin::pin!(interrupted);
     let result = async {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -127,15 +131,23 @@ async fn write_new(
             .open(&temp)
             .await
             .with_context(|| format!("creating {}", temp.display()))?;
+        // Through `sync_all`, which can take seconds for a large file.
         tokio::select! {
-            copied = tokio::io::copy(input, &mut file) => {
-                copied.context("reading stdin")?;
-            }
-            signal = interrupted => return Err(Interrupted { signal }.into()),
+            written = async {
+                tokio::io::copy(input, &mut file).await.context("reading stdin")?;
+                file.flush().await?;
+                file.sync_all().await?;
+                anyhow::Ok(())
+            } => written?,
+            signal = &mut interrupted => return Err(Interrupted { signal }.into()),
         }
-        file.flush().await?;
-        file.sync_all().await?;
         drop(file);
+        // A signal that came in during the last step.
+        tokio::select! {
+            biased;
+            signal = &mut interrupted => return Err(Interrupted { signal }.into()),
+            () = std::future::ready(()) => {}
+        }
         for candidate in candidates(name) {
             let path = dir.join(&candidate);
             match tokio::fs::hard_link(&temp, &path).await {
@@ -191,11 +203,15 @@ fn candidates(name: &str) -> impl Iterator<Item = String> + '_ {
     };
     std::iter::once(name.to_string()).chain((2u64..).map(move |n| {
         let suffix = format!(" {n}{ext}");
-        match NAME_MAX.checked_sub(suffix.len()) {
-            Some(room) if room > 0 && !stem.is_empty() => {
-                format!("{}{suffix}", prefix(stem, room))
-            }
-            _ => {
+        // No room even for the stem's first character: shorten the whole
+        // name instead, rather than drop the stem.
+        let stem = NAME_MAX
+            .checked_sub(suffix.len())
+            .map(|room| prefix(stem, room))
+            .filter(|stem| !stem.is_empty());
+        match stem {
+            Some(stem) => format!("{stem}{suffix}"),
+            None => {
                 let suffix = format!(" {n}");
                 format!("{}{suffix}", prefix(name, NAME_MAX - suffix.len()))
             }
@@ -268,6 +284,12 @@ mod tests {
             second.len() <= NAME_MAX && second.ends_with(" 2"),
             "{second}"
         );
+        // Room for one byte of the stem, whose first character takes two:
+        // the whole name is shortened, not the stem dropped.
+        let wide = format!("é.{}", "x".repeat(251));
+        let second = candidates(&wide).nth(1).unwrap();
+        assert_eq!(second, format!("{} 2", prefix(&wide, NAME_MAX - 2)));
+        assert!(second.starts_with('é'), "{second}");
     }
 
     /// A name near NAME_MAX (255 bytes) is stored: the temp file's name does
@@ -345,6 +367,56 @@ mod tests {
             .expect("not Interrupted");
         assert_eq!(interrupted.signal, nix::libc::SIGHUP);
         assert!(error.to_string().contains("SIGHUP"), "{error}");
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+
+    /// Yields `data`, then ends and fires `ended`.
+    struct EndingReader {
+        data: &'static [u8],
+        ended: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl tokio::io::AsyncRead for EndingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.data.is_empty() {
+                if let Some(ended) = self.ended.take() {
+                    let _ = ended.send(());
+                }
+            } else {
+                let n = self.data.len().min(buf.remaining());
+                buf.put_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A signal that comes in once stdin has ended, before the file is linked
+    /// into place, still stores nothing.
+    #[tokio::test]
+    async fn a_signal_after_the_end_of_stdin_stores_nothing() {
+        let dir = temp_dir("signal-late");
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let mut input = EndingReader {
+            data: b"data",
+            ended: Some(ended),
+        };
+        let result = write_new(&dir, "a.txt", &mut input, async {
+            end.await.unwrap();
+            nix::libc::SIGTERM
+        })
+        .await;
+        let entries = entries(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = result.unwrap_err();
+        let interrupted = error
+            .downcast_ref::<Interrupted>()
+            .expect("not Interrupted");
+        assert_eq!(interrupted.signal, nix::libc::SIGTERM);
         assert!(entries.is_empty(), "{entries:?}");
     }
 

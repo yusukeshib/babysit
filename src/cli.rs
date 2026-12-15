@@ -514,9 +514,10 @@ pub enum Command {
     /// The file is `~/.babysit/uploads/<session id>/NAME`. An existing file
     /// is never replaced: the new one is named "NAME 2.ext", "NAME 3.ext", …
     /// like the Finder does. NAME is a plain file name (no `/`, no control
-    /// characters). The file appears only once stdin has ended: a `put`
-    /// whose stdin fails, or that gets SIGHUP, SIGINT or SIGTERM, stores
-    /// nothing.
+    /// characters). The file appears only once stdin has ended and the data
+    /// is synced to disk: a `put` whose stdin fails, or that gets SIGHUP,
+    /// SIGINT or SIGTERM before it links the file into place, stores nothing.
+    /// From then on a signal no longer stops it, and the file is stored.
     Put {
         #[command(flatten)]
         sel: SessionSel,
