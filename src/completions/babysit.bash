@@ -74,7 +74,7 @@ _babysit() {
 	case "$subcmd" in
 	run)
 		case "$cur" in
-		-*) COMPREPLY=($(compgen -W "--id --namespace --title -d --detach --no-tty --timeout --idle-timeout --size --view-cmd --json --cwd --env" -- "$cur")) ;;
+		-*) COMPREPLY=($(compgen -W "--id --namespace --title --no-parent -d --detach --no-tty --timeout --idle-timeout --size --view-cmd --json --cwd --env" -- "$cur")) ;;
 		*) COMPREPLY=($(compgen -c -- "$cur")) ;;
 		esac
 		;;
