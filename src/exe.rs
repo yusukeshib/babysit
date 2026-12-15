@@ -27,9 +27,16 @@ fn resolve_argv0(argv0: &OsString, path: Option<OsString>) -> Option<PathBuf> {
         };
         return absolute.is_file().then_some(absolute);
     }
+    // As `execvp` does: the first regular file with an execute bit.
     std::env::split_paths(&path?)
         .map(|dir| dir.join(candidate))
-        .find(|full| full.is_absolute() && full.is_file())
+        .find(|full| full.is_absolute() && is_executable_file(full))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// What the executable path pointed at: its resolved target and file
@@ -93,6 +100,7 @@ impl Default for ExeWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -144,6 +152,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("babysit-fake");
         std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let resolved = resolve_argv0(&"babysit-fake".into(), Some(dir.clone().into_os_string()));
         assert_eq!(resolved, Some(exe.clone()));
         assert_eq!(
@@ -154,5 +163,24 @@ mod tests {
             resolve_argv0(&"missing".into(), Some(dir.into_os_string())),
             None
         );
+    }
+
+    /// Like `execvp`, the `PATH` search skips a file that is not executable
+    /// and a directory of the same name.
+    #[test]
+    fn argv0_path_search_skips_non_executable_entries() {
+        let dir = scratch("path-order");
+        let (first, second, third) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        for d in [&first, &second, &third] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(first.join("babysit-fake"), "").unwrap();
+        std::fs::create_dir_all(second.join("babysit-fake")).unwrap();
+        let exe = third.join("babysit-fake");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&first, &second, &third]).unwrap();
+        assert_eq!(resolve_argv0(&"babysit-fake".into(), Some(path)), Some(exe));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
