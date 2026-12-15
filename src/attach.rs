@@ -5,7 +5,14 @@
 //! switch to length-prefixed frames: `[tag: u8][len: u32 BE][payload]`.
 //!
 //!   server → client:  OUTPUT(bytes) · EXIT(signaled u8, code i32 BE) · DETACHED
-//!   client → server:  INPUT(bytes) · RESIZE(cols u16 BE, rows u16 BE)
+//!   client → server:  INPUT(bytes) · RESIZE(cols u16 BE, rows u16 BE) · END_INPUT
+//!
+//! END_INPUT ends the command's input after the input before it (see
+//! [`Pane::end_input`](crate::pane::Pane::end_input)). Only the client of a
+//! foreground `run` sends it, when its piped stdin reaches EOF: that stdin is
+//! the command's, as in `babysit run -- bash -s < script`. An `attach`
+//! joins a session other clients may drive and never ends its input. Older
+//! workers ignore the frame.
 //!
 //! A protocol-v1 server sends READY once it has read the hello. Clients send
 //! no frames before READY (or, from a pre-protocol server, any first frame),
@@ -46,6 +53,7 @@ pub const S_ERROR: u8 = 6;
 // client → server
 pub const C_INPUT: u8 = 1;
 pub const C_RESIZE: u8 = 2;
+pub const C_END_INPUT: u8 = 3;
 
 /// Legacy encoding of the Ctrl-\ detach hotkey (FS, 0x1c), which must be
 /// pressed twice. Enhanced keyboard modes encode the same key as an escape
@@ -271,7 +279,7 @@ pub async fn attach_from(bs: &Babysit, session: Option<String>, start: Start) ->
                 .unwrap_or(0),
         ),
     };
-    attach_since(bs, id, since).await
+    attach_since(bs, id, since, false).await
 }
 
 /// Attach the current terminal to the session with the exact id `id` and
@@ -283,12 +291,24 @@ pub async fn attach_from(bs: &Babysit, session: Option<String>, start: Start) ->
 /// worker to bind its socket, so this is safe to call right after spawning a
 /// worker (the `babysit run` path) before the session dir is written.
 pub async fn attach_to(bs: &Babysit, id: String) -> Result<i32> {
-    attach_since(bs, id, None).await
+    attach_since(bs, id, None, false).await
+}
+
+/// [`attach_to`] for the client of a foreground `run`: its stdin is the
+/// command's, so when piped stdin reaches EOF the command's input ends too
+/// (`END_INPUT`, see the module docs). A terminal's stdin never ends it.
+pub async fn attach_run(bs: &Babysit, id: String) -> Result<i32> {
+    attach_since(bs, id, None, true).await
 }
 
 /// `since`: stream only output from this raw-log offset on, without the
-/// backlog replay.
-async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i32> {
+/// backlog replay. `end_input`: see [`attach_run`].
+async fn attach_since(
+    bs: &Babysit,
+    id: String,
+    since: Option<u64>,
+    end_input: bool,
+) -> Result<i32> {
     let mut stream = match connect_session(bs, &id, ATTACH_CONNECT_PATIENCE).await? {
         Connection::Connected(stream) => stream,
         // Session already finished before we could attach: print whatever the
@@ -307,6 +327,7 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
     stream.flush().await?;
 
     let stdin_is_terminal = std::io::stdin().is_terminal();
+    let end_input = end_input && !stdin_is_terminal;
     let stdout_is_terminal = std::io::stdout().is_terminal();
     let session_tty = session::read_tty(bs, &id).await.unwrap_or(true);
 
@@ -471,6 +492,9 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
                     if let Some(filter) = detach_filter.as_mut() {
                         let rest = filter.flush_partial_escape();
                         send_input(&mut wr, &mut input_open, C_INPUT, &rest).await;
+                    }
+                    if end_input && input_open && write_frame(&mut wr, C_END_INPUT, &[]).await.is_err() {
+                        input_open = false;
                     }
                 }
             },

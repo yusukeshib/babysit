@@ -477,7 +477,7 @@ const INPUT_QUEUE: usize = 16;
 
 /// One write to the command's stdin, done by the pane's input thread.
 struct InputRequest {
-    bytes: Vec<u8>,
+    data: InputData,
     /// Where the outcome goes, for writers that wait for it (`send`).
     reply: Option<tokio::sync::oneshot::Sender<InputOutcome>>,
     /// Progress of a waited-for write ([`INPUT_QUEUED`], [`INPUT_WRITING`],
@@ -485,6 +485,28 @@ struct InputRequest {
     /// whether any byte may have been written when it gives up.
     progress: Option<Arc<AtomicU8>>,
 }
+
+/// What an [`InputRequest`] asks the input thread to do.
+enum InputData {
+    /// Write these bytes.
+    Bytes(Vec<u8>),
+    /// End the command's input (see [`Pane::end_input`]).
+    End,
+}
+
+/// How the input thread ends the command's input.
+enum InputEnd {
+    /// Close the pipe: the command reads EOF, and later input fails.
+    Close,
+    /// Type the terminal's end-of-file character, read from the terminal's
+    /// current settings through this duplicate of the PTY master.
+    Terminal(Option<TerminalFd>),
+}
+
+#[cfg(unix)]
+type TerminalFd = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+type TerminalFd = std::convert::Infallible;
 
 /// The request waits in the queue; nothing of it has been written.
 const INPUT_QUEUED: u8 = 0;
@@ -625,6 +647,7 @@ impl Pane {
         // so the virtual terminal does that for pipe output itself.
         let translate_newlines = !tty;
         let master: Option<Mutex<Box<dyn MasterPty + Send>>>;
+        let input_end: InputEnd;
         let mut readers: Vec<Box<dyn Read + Send>> = Vec::new();
 
         if tty {
@@ -677,6 +700,7 @@ impl Pane {
             };
             readers.push(reader);
             writer = pty_writer;
+            input_end = InputEnd::Terminal(terminal_fd(&*pair.master));
             master = Some(Mutex::new(pair.master));
             child = spawned;
         } else {
@@ -715,6 +739,7 @@ impl Pane {
                 anyhow::bail!("taking the child's stdio");
             };
             writer = Box::new(stdin);
+            input_end = InputEnd::Close;
             readers.push(Box::new(stdout));
             readers.push(Box::new(stderr));
             master = None;
@@ -740,7 +765,7 @@ impl Pane {
             last_ms: AtomicU64::new(now_ms()),
         });
 
-        let input = spawn_input_writer(writer);
+        let input = spawn_input_writer(writer, input_end);
         // One reader thread per output stream (PTY: 1; pipe: stdout + stderr).
         // `reader_done` fires when the last of them drains and sees EOF.
         let remaining = Arc::new(AtomicUsize::new(readers.len()));
@@ -832,7 +857,26 @@ impl Pane {
         let _ = self
             .input
             .send(InputRequest {
-                bytes,
+                data: InputData::Bytes(bytes),
+                reply: None,
+                progress: None,
+            })
+            .await;
+    }
+
+    /// End the command's input after the input already queued, as the end of
+    /// a file redirected to its stdin would. A pipe session's stdin is
+    /// closed, so later input fails. A PTY session gets the terminal's
+    /// end-of-file character (VEOF, normally Ctrl-D) as if typed, after a
+    /// newline when the last line written has none. It is sent whatever the
+    /// terminal mode, so a line editor in raw mode (bash's readline) sees
+    /// Ctrl-D on an empty line and ends too; the terminal stays open for
+    /// later input.
+    pub async fn end_input(&self) {
+        let _ = self
+            .input
+            .send(InputRequest {
+                data: InputData::End,
                 reply: None,
                 progress: None,
             })
@@ -853,7 +897,7 @@ impl Pane {
         let (reply, outcome) = tokio::sync::oneshot::channel();
         let progress = Arc::new(AtomicU8::new(INPUT_QUEUED));
         let request = InputRequest {
-            bytes,
+            data: InputData::Bytes(bytes),
             reply: Some(reply),
             progress: Some(progress.clone()),
         };
@@ -1041,12 +1085,37 @@ fn signal_process_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<()
 /// queued writes in order, one request at a time, so a request's bytes are
 /// never interleaved with another's. Ends when the pane is dropped.
 fn spawn_input_writer(
-    mut writer: Box<dyn Write + Send>,
+    writer: Box<dyn Write + Send>,
+    end: InputEnd,
 ) -> tokio::sync::mpsc::Sender<InputRequest> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<InputRequest>(INPUT_QUEUE);
     thread::spawn(move || {
+        let mut writer = Some(writer);
+        // Whether the last byte written left a line without its line end.
+        let mut line_open = false;
         while let Some(request) = rx.blocking_recv() {
-            let (result, written) = write_input(&mut writer, &request);
+            let progress = request.progress.as_deref();
+            let (result, written) = match (&request.data, writer.as_mut()) {
+                (_, None) => (Err(std::io::ErrorKind::BrokenPipe.into()), 0),
+                (InputData::Bytes(bytes), Some(w)) => {
+                    let (result, written) = write_input(w, bytes, progress);
+                    if written > 0 {
+                        line_open = !matches!(bytes[written - 1], b'\n' | b'\r');
+                    }
+                    (result, written)
+                }
+                (InputData::End, Some(w)) => match &end {
+                    InputEnd::Close => {
+                        writer = None;
+                        (Ok(()), 0)
+                    }
+                    InputEnd::Terminal(fd) => {
+                        let eof = terminal_eof(fd.as_ref(), line_open);
+                        line_open = false;
+                        write_input(w, &eof, progress)
+                    }
+                },
+            };
             if let Some(reply) = request.reply {
                 let _ = reply.send(InputOutcome { result, written });
             }
@@ -1055,13 +1124,73 @@ fn spawn_input_writer(
     tx
 }
 
-/// Write one request; returns the outcome and how many bytes were written.
+/// A duplicate of the PTY master, so the input thread can read the terminal's
+/// settings for as long as it runs. `None` when it cannot be had; the default
+/// end-of-file character is used then.
+#[cfg(unix)]
+fn terminal_fd(master: &dyn MasterPty) -> Option<TerminalFd> {
+    use std::os::fd::BorrowedFd;
+    let fd = master.as_raw_fd()?;
+    // SAFETY: `master` owns `fd` and keeps it open for this call.
+    unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn terminal_fd(_master: &dyn MasterPty) -> Option<TerminalFd> {
+    None
+}
+
+/// Ctrl-D: the end-of-file character of a terminal in its default settings.
+const DEFAULT_VEOF: u8 = 0x04;
+
+/// The bytes that end a terminal's input: its end-of-file character (VEOF),
+/// after a newline when a line is open, or nothing when the terminal has
+/// end-of-file disabled.
+///
+/// The newline ends the open line in every mode. A second VEOF would also
+/// end it without adding a byte, but only in canonical mode: a line editor
+/// in raw mode (readline) takes Ctrl-D on a non-empty line as delete-char and
+/// would never end, and the mode can change between this write and the read.
+fn terminal_eof(fd: Option<&TerminalFd>, line_open: bool) -> Vec<u8> {
+    let Some(veof) = terminal_veof(fd) else {
+        return Vec::new();
+    };
+    if line_open {
+        vec![b'\n', veof]
+    } else {
+        vec![veof]
+    }
+}
+
+#[cfg(unix)]
+fn terminal_veof(fd: Option<&TerminalFd>) -> Option<u8> {
+    use nix::sys::termios::{SpecialCharacterIndices, tcgetattr};
+    let Some(fd) = fd else {
+        return Some(DEFAULT_VEOF);
+    };
+    let Ok(termios) = tcgetattr(fd) else {
+        return Some(DEFAULT_VEOF);
+    };
+    let veof = termios.control_chars[SpecialCharacterIndices::VEOF as usize];
+    // _POSIX_VDISABLE: 0 on Linux, 0xff on macOS and the BSDs.
+    (veof != 0 && veof != 0xff).then_some(veof)
+}
+
+#[cfg(not(unix))]
+fn terminal_veof(_fd: Option<&TerminalFd>) -> Option<u8> {
+    Some(DEFAULT_VEOF)
+}
+
+/// Write `data`; returns the outcome and how many bytes were written.
 fn write_input(
     writer: &mut Box<dyn Write + Send>,
-    request: &InputRequest,
+    data: &[u8],
+    progress: Option<&AtomicU8>,
 ) -> (std::io::Result<()>, usize) {
     let cancelled = || std::io::Error::from(std::io::ErrorKind::TimedOut);
-    if let Some(progress) = &request.progress
+    if let Some(progress) = progress
         && progress
             .compare_exchange(
                 INPUT_QUEUED,
@@ -1074,14 +1203,9 @@ fn write_input(
         // The waiting writer gave up before the write started.
         return (Err(cancelled()), 0);
     }
-    let data = request.bytes.as_slice();
     let mut written = 0;
     while written < data.len() {
-        if request
-            .progress
-            .as_ref()
-            .is_some_and(|progress| progress.load(Ordering::SeqCst) == INPUT_CANCELLED)
-        {
+        if progress.is_some_and(|progress| progress.load(Ordering::SeqCst) == INPUT_CANCELLED) {
             return (Err(cancelled()), written);
         }
         match writer.write(&data[written..]) {
@@ -1162,7 +1286,7 @@ fn spawn_output_reader(
 fn answer_query(input: &tokio::sync::mpsc::WeakSender<InputRequest>, reply: Vec<u8>) {
     if let Some(input) = input.upgrade() {
         let _ = input.try_send(InputRequest {
-            bytes: reply,
+            data: InputData::Bytes(reply),
             reply: None,
             progress: None,
         });
@@ -1625,6 +1749,149 @@ mod tests {
         }
         assert_eq!(seen, b"ab\n");
         kill_pane(&pane);
+    }
+
+    /// Read `pane`'s output until the command exits; returns it and the exit.
+    async fn output_until_exit(pane: &Pane, output: &mut OutputReceiver) -> (Vec<u8>, ExitInfo) {
+        let exited = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(info) = pane.exit_info() {
+                    return info;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let Ok(info) = exited else {
+            kill_pane(pane);
+            panic!("the command did not see the end of its input");
+        };
+        tokio::time::timeout(Duration::from_secs(5), pane.reader_done.notified())
+            .await
+            .ok();
+        let mut seen = Vec::new();
+        while let Ok(item) = tokio::time::timeout(Duration::from_millis(200), output.recv()).await {
+            seen.extend_from_slice(&chunk(item).data);
+        }
+        (seen, info)
+    }
+
+    /// Ending a pipe session's input closes the command's stdin after the
+    /// input queued before it, and later input fails.
+    #[tokio::test]
+    async fn end_input_closes_a_pipe() {
+        let hub = OutputHub::new();
+        let mut output = hub.subscribe();
+        let pane = Pane::spawn(
+            &["sh".into(), "-c".into(), "wc -c; sleep 30".into()],
+            24,
+            80,
+            &[],
+            None,
+            hub,
+            false,
+        )
+        .unwrap();
+        pane.queue_input(b"abc".to_vec()).await;
+        pane.end_input().await;
+        let error = pane
+            .send_input(b"late\n".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(!error.may_have_written());
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\n") {
+            let item = tokio::time::timeout(Duration::from_secs(5), output.recv())
+                .await
+                .expect("wc did not see EOF");
+            seen.extend_from_slice(&chunk(item).data);
+        }
+        assert_eq!(String::from_utf8_lossy(&seen).trim(), "3");
+        kill_pane(&pane);
+    }
+
+    /// A PTY session gets the terminal's end-of-file character, after a
+    /// newline that ends an open line.
+    #[tokio::test]
+    async fn end_input_types_end_of_file_into_a_pty() {
+        for (input, count) in [(&b"abc\n"[..], "4"), (b"abc", "4"), (b"", "0")] {
+            let hub = OutputHub::new();
+            let mut output = hub.subscribe();
+            let pane = Pane::spawn(
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    // No echo: only the count is printed.
+                    "stty -echo; echo ready; n=$(wc -c); echo \"count:$((n))\"".into(),
+                ],
+                24,
+                80,
+                &[],
+                None,
+                hub,
+                true,
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            while !String::from_utf8_lossy(&seen).contains("ready") {
+                let item = tokio::time::timeout(Duration::from_secs(5), output.recv())
+                    .await
+                    .unwrap();
+                seen.extend_from_slice(&chunk(item).data);
+            }
+            pane.queue_input(input.to_vec()).await;
+            pane.end_input().await;
+            let (rest, info) = output_until_exit(&pane, &mut output).await;
+            seen.extend_from_slice(&rest);
+            let text = String::from_utf8_lossy(&seen);
+            assert!(
+                text.contains(&format!("count:{count}")),
+                "{input:?}: {text:?}"
+            );
+            assert_eq!(info.code, Some(0));
+        }
+    }
+
+    /// A line editor in raw mode (bash's readline) reads Ctrl-D on an empty
+    /// line as the end of input: `bash -s` with a script typed into its
+    /// terminal runs it and exits. macOS only: Linux turns an end-of-file
+    /// queued in canonical mode into NUL when readline switches to raw mode,
+    /// which is why a foreground run with piped stdin uses pipes.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn end_input_ends_an_interactive_bash() {
+        if std::process::Command::new("bash")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let hub = OutputHub::new();
+        let mut output = hub.subscribe();
+        let pane = Pane::spawn(
+            &[
+                "bash".into(),
+                "--norc".into(),
+                "--noprofile".into(),
+                "-s".into(),
+            ],
+            24,
+            80,
+            &[("PS1".into(), "$ ".into())],
+            None,
+            hub,
+            true,
+        )
+        .unwrap();
+        // The last line has no newline: it runs too.
+        pane.queue_input(b"echo one-$((1+1))\necho two-$((2+1))".to_vec())
+            .await;
+        pane.end_input().await;
+        let (seen, info) = output_until_exit(&pane, &mut output).await;
+        let text = String::from_utf8_lossy(&seen);
+        assert!(text.contains("one-2") && text.contains("two-3"), "{text:?}");
+        assert_eq!(info.code, Some(0), "{text:?}");
     }
 
     /// Pipe output renders lines at column 0 in the live screen, and the

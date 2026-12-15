@@ -150,6 +150,7 @@ _babysit() {
                         '--no-parent[Record no parent session (start a top-level session)]' \
                         '(-d --detach)'{-d,--detach}'[Run detached in the background]' \
                         '--no-tty[Use pipes instead of a PTY (clean line output)]' \
+                        '--tty[Keep a PTY even when stdin is piped]' \
                         '--timeout=[Auto-terminate after e.g. 30s, 10m, 2h]:duration:' \
                         '--idle-timeout=[Auto-terminate after this long with no output]:duration:' \
                         '--size=[Initial terminal size COLSxROWS]:size:' \

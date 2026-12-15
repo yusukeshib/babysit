@@ -13,7 +13,8 @@
 //! The connection closes after the response.
 
 use crate::attach::{
-    self, C_INPUT, C_RESIZE, S_DETACHED, S_ERROR, S_EXIT, S_OUTPUT, S_OUTPUT_OFFSET, S_READY,
+    self, C_END_INPUT, C_INPUT, C_RESIZE, S_DETACHED, S_ERROR, S_EXIT, S_OUTPUT, S_OUTPUT_OFFSET,
+    S_READY,
 };
 use crate::pane::{ExitInfo, InputError, OutputChunk, OutputHub, OutputReceiver, Pane, Received};
 use crate::paths::Babysit;
@@ -833,6 +834,10 @@ async fn handle_attach(
                     Ok(Some((C_INPUT, payload))) => {
                         let pane = handle.cmd_pane.lock().await.clone();
                         pane.queue_input(payload).await;
+                    }
+                    Ok(Some((C_END_INPUT, _))) => {
+                        let pane = handle.cmd_pane.lock().await.clone();
+                        pane.end_input().await;
                     }
                     Ok(Some((C_RESIZE, payload))) if payload.len() == 4 => {
                         let cols = u16::from_be_bytes([payload[0], payload[1]]);

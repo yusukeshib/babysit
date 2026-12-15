@@ -525,6 +525,62 @@ async fn cli_stdin(home: &Path, args: &[&str], stdin: &'static [u8]) -> Output {
     output
 }
 
+/// A foreground `run` whose piped stdin ends ends the command's input, so
+/// `babysit run -- sh -s < script` finishes, locally and over ts://, with
+/// `--tty`, `--no-tty` and neither (pipes, as stdin is piped: the script is
+/// not echoed). The last line has no newline: it still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_ends_the_command_input_at_stdin_eof() {
+    use tokio::io::AsyncWriteExt;
+    let home = short_home("tseof");
+    fake_serve(&home);
+    for host in [None, Some("ts://box")] {
+        for tty in [Some("--tty"), Some("--no-tty"), None] {
+            let mut args = Vec::new();
+            if let Some(host) = host {
+                args.extend(["--host", host]);
+            }
+            args.extend(["run", "--timeout", "30s"]);
+            args.extend(tty);
+            args.extend(["--", "sh", "-s"]);
+            let mut child = Command::new(bin())
+                .env("HOME", &home)
+                .env_remove("BABYSIT_NAMESPACE")
+                .env_remove("BABYSIT_SESSION_ID")
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            input.write_all(b"echo sum-$((1+2))\nexit 7").await.unwrap();
+            drop(input);
+            let output =
+                tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+                    .await
+                    .unwrap_or_else(|_| panic!("{host:?} tty={tty:?}: run did not end"))
+                    .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("sum-3"),
+                "{host:?} tty={tty:?}: {stdout:?} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if tty.is_none() {
+                assert!(!stdout.contains("exit 7"), "echoed: {stdout:?}");
+            }
+            assert_eq!(
+                output.status.code(),
+                Some(7),
+                "{host:?} tty={tty:?}: {stdout:?} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// `attach --from-now` and `--since` skip the backlog, locally and over ts://,
 /// so a line protocol can be driven through attach.
 #[tokio::test(flavor = "multi_thread")]

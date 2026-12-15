@@ -236,7 +236,8 @@ async fn foreground_run_reconnects_without_duplicate_output_or_process_restart()
             "printf x >> '{}'; printf A; sleep .20; printf B; sleep .80; printf C; stty size",
             starts.display()
         );
-        let output = serve.cli(&["--host", HOST, "run", "--", "sh", "-c", &script]);
+        // `--tty`: `stty size` needs the PTY, and stdin here is not a terminal.
+        let output = serve.cli(&["--host", HOST, "run", "--tty", "--", "sh", "-c", &script]);
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(
             output.stdout.starts_with(b"ABC"),
