@@ -17,14 +17,6 @@ fn main() -> Result<()> {
     // cleared mask too.
     #[cfg(unix)]
     let _ = nix::sys::signal::SigSet::empty().thread_set_mask();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting the tokio runtime")?
-        .block_on(run())
-}
-
-async fn run() -> Result<()> {
     // Rust sets SIGPIPE to SIG_IGN at startup, which turns a closed pipe into
     // a panic on the next write (`babysit log | head`). Restore the default so
     // short-lived output commands exit quietly on a broken pipe. Long-lived
@@ -63,6 +55,27 @@ async fn run() -> Result<()> {
 
     let cli = cli::Cli::parse_from(&raw);
 
+    // The worker outlives its caller: it drops every descriptor it inherited
+    // while it is still single-threaded, before the runtime exists.
+    if let cli::Command::Run {
+        detached_id: Some(_),
+        ..
+    } = &cli.command
+        && cli.host == "local"
+    {
+        // SAFETY: no other thread exists yet, and nothing in this process
+        // has opened a descriptor above stderr that it uses.
+        unsafe { babysit::run::close_inherited_fds() };
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the tokio runtime")?
+        .block_on(run(raw, cli))
+}
+
+async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
     if matches!(cli.command, cli::Command::RemoteInfo) {
         return remote::print_info();
     }

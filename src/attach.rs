@@ -88,6 +88,15 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin>(
 pub async fn read_frame<R: AsyncReadExt + Unpin>(
     r: &mut R,
 ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    read_frame_max(r, u32::MAX as usize).await
+}
+
+/// Read one frame like [`read_frame`], but fail with `InvalidData` on a
+/// payload longer than `max`, before allocating it.
+pub async fn read_frame_max<R: AsyncReadExt + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut hdr = [0u8; 5];
     match r.read_exact(&mut hdr).await {
         Ok(_) => {}
@@ -96,6 +105,12 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
     }
     let tag = hdr[0];
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame of {len} bytes exceeds {max}"),
+        ));
+    }
     let mut payload = vec![0u8; len];
     if len > 0 {
         r.read_exact(&mut payload).await?;

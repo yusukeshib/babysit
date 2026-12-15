@@ -71,7 +71,9 @@ it is not interpreted. The session's worker keeps the outcome of each key in
 memory (the last 1024 keys, the oldest forgotten first; also across
 `restart`, not after the worker exits). A repeat of a key writes nothing and
 reports the first send's outcome as a duplicate. A repeat that arrives while
-the first send is still writing waits for it and reports its outcome.
+the first send is still writing waits for it and reports its outcome. It
+waits at most 7 seconds in all (longer than a send can take); if a send of
+the key is still in progress then, it fails without writing, not recorded.
 
 A key records its outcome once any byte may have been written. A send that
 failed after that (it timed out after writing part of the text) is recorded

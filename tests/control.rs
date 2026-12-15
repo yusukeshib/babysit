@@ -184,21 +184,68 @@ fn a_view_command_does_not_see_the_worker_environment() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    // `env` prints and exits, which detaches the client.
-    let mut text = String::new();
-    attach
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut text)
-        .unwrap();
+    // `env` prints and exits, which detaches the client. Read on a thread,
+    // so that a client that never ends fails the test instead of hanging it.
+    let mut stdout = attach.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = tx.send(stdout.read_to_string(&mut text).map(|_| text));
+    });
+    let text = rx.recv_timeout(Duration::from_secs(20));
+    if text.is_err() {
+        let _ = attach.kill();
+    }
     let _ = attach.wait();
+    let killed = cli(&root, &["kill", "-s", &id]);
+    let text = text
+        .expect("the attach ends when the formatter exits")
+        .unwrap();
     assert!(text.contains("PATH="), "the formatter ran: {text}");
     assert!(!text.contains("BABYSIT_WORKER_ENV"), "{text}");
     assert!(!text.contains("SECRET_FOR_TEST"), "{text}");
-    let killed = cli(&root, &["kill", "-s", &id]);
     assert!(killed.status.success(), "{}", stderr(&killed));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A pipe whose ends are close-on-exec, so that children other tests start
+/// at the same time do not inherit them. (`pipe2` does not exist on macOS;
+/// the short window before the flag is set is acceptable in a test.)
+fn cloexec_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let (read, write) = nix::unistd::pipe().unwrap();
+    for fd in [&read, &write] {
+        fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    }
+    (read, write)
+}
+
+/// Give only `command` the descriptor `raw`, as fd 3 without close-on-exec,
+/// as a careless parent leaves it.
+fn inherit_as_fd3(command: &mut Command, raw: std::os::fd::RawFd) {
+    // SAFETY: dup2 and fcntl are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if nix::libc::dup2(raw, 3) < 0 || nix::libc::fcntl(3, nix::libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Read the pipe to its end on a thread: `Ok(0)` once every write end is
+/// closed, a timeout if some process still holds one.
+fn read_to_eof(
+    read: std::os::fd::OwnedFd,
+) -> Result<std::io::Result<usize>, std::sync::mpsc::RecvTimeoutError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut file = std::fs::File::from(read);
+        let mut buf = Vec::new();
+        let _ = tx.send(file.read_to_end(&mut buf).map(|_| buf.len()));
+    });
+    rx.recv_timeout(Duration::from_secs(5))
 }
 
 /// A descriptor the caller hands down without close-on-exec is not kept by
@@ -208,10 +255,7 @@ fn a_view_command_does_not_see_the_worker_environment() {
 fn the_worker_does_not_keep_inherited_descriptors() {
     let root = temp_root("stray-fd");
     for tty in [true, false] {
-        // Close-on-exec here, so children that other tests start at the same
-        // time do not inherit it; only `run` gets it, as fd 3 without.
-        let (read, write) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap();
-        let raw = write.as_raw_fd();
+        let (read, write) = cloexec_pipe();
         let mut args = vec!["run", "-d"];
         if !tty {
             args.push("--no-tty");
@@ -219,26 +263,11 @@ fn the_worker_does_not_keep_inherited_descriptors() {
         args.extend(["--", "sleep", "30"]);
         let mut run = command(&root);
         run.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
-        // SAFETY: dup2 is async-signal-safe.
-        unsafe {
-            run.pre_exec(move || {
-                // Fd 3 without close-on-exec, as a careless parent leaves it.
-                if nix::libc::dup2(raw, 3) < 0 || nix::libc::fcntl(3, nix::libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        inherit_as_fd3(&mut run, write.as_raw_fd());
         let status = run.status().unwrap();
         assert!(status.success());
         drop(write);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut file = std::fs::File::from(read);
-            let mut buf = Vec::new();
-            let _ = tx.send(file.read_to_end(&mut buf).map(|_| buf.len()));
-        });
-        let read = rx.recv_timeout(Duration::from_secs(5));
+        let read = read_to_eof(read);
         assert!(
             matches!(read, Ok(Ok(0))),
             "the pipe stayed open (tty={tty}): {read:?}"
@@ -247,6 +276,55 @@ fn the_worker_does_not_keep_inherited_descriptors() {
     for entry in std::fs::read_dir(root.join(".babysit/sessions")).unwrap() {
         let id = entry.unwrap().file_name();
         let _ = cli(&root, &["kill", "-s", id.to_str().unwrap()]);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The worker itself closes what it inherited when it starts, also when the
+/// process that started it passed the descriptor on (as `run` does on
+/// macOS and on Linux before 5.11): neither the worker nor its command keeps
+/// the caller's pipe open.
+#[test]
+fn a_worker_closes_inherited_descriptors_at_startup() {
+    let root = temp_root("worker-fd");
+    let state = root.join(".babysit");
+    for tty in [true, false] {
+        let id = format!("fd-{tty}");
+        let (read, write) = cloexec_pipe();
+        // The worker invocation that `run` makes, started directly.
+        let mut worker = command(&root);
+        worker
+            .arg("run")
+            .arg(format!("--detached-id={id}"))
+            .arg(format!("--root={}", state.display()));
+        if !tty {
+            worker.arg("--no-tty");
+        }
+        worker
+            .args(["--", "sleep", "30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        inherit_as_fd3(&mut worker, write.as_raw_fd());
+        let mut worker = worker.spawn().unwrap();
+        drop(write);
+        let read = read_to_eof(read);
+        // Stop the session once it is registered, then reap the worker.
+        let meta = state.join("sessions").join(&id).join("meta.json");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !meta.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let killed = cli(&root, &["kill", "-s", &id]);
+        if !killed.status.success() {
+            let _ = worker.kill();
+        }
+        let _ = worker.wait();
+        assert!(
+            matches!(read, Ok(Ok(0))),
+            "the pipe stayed open (tty={tty}): {read:?}"
+        );
+        assert!(killed.status.success(), "{}", stderr(&killed));
     }
     std::fs::remove_dir_all(root).unwrap();
 }

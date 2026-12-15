@@ -436,7 +436,8 @@ impl Babysit {
     /// duplicate}` (recorded failure), `{error, written: "none"}` (nothing
     /// written, not recorded) or `{error, written: "none", unsupported:
     /// "key"}` (worker too old). Only a connection lost after the request
-    /// was sent prints nothing.
+    /// was sent, or a worker that did not answer within its deadline, prints
+    /// nothing.
     pub async fn send_keyed(
         &self,
         session: Option<String>,
@@ -470,6 +471,11 @@ impl Babysit {
             newline,
             key: key.clone(),
         };
+        // A request over the worker's limit is never sent.
+        let line = match req.to_line() {
+            Ok(line) => line,
+            Err(error) => return unwritten(error, false),
+        };
         // A worker that cannot be reached got nothing; once the request is
         // sent, a lost answer leaves the outcome unknown (no JSON).
         let stream = match attach::connect_session(self, &id, Duration::from_secs(1)).await {
@@ -485,7 +491,7 @@ impl Babysit {
         };
         // A reply that does not come in time leaves the outcome unknown: no
         // JSON, as for a lost connection.
-        let response = exchange(stream, &id, &req, req.reply_timeout()).await?;
+        let response = exchange(stream, &id, line, req.reply_timeout()).await?;
         let report = keyed_report(&id, &key, response);
         if json {
             println!("{}", report.json);
@@ -1501,12 +1507,14 @@ async fn current_screen_text(bs: &Babysit, id: &str, limit: Option<Duration>) ->
 /// JSON request, and parse the JSON response. Bounded: a worker that does not
 /// answer within [`Request::reply_timeout`] fails it with [`NoReply`].
 pub(crate) async fn request(bs: &Babysit, id: &str, req: &Request) -> Result<Response> {
+    // Refused before connecting: the worker would close the connection.
+    let line = req.to_line()?;
     // ~1s: covers fork+exec+tokio+PTY spawn before the worker binds, without
     // hanging on a truly absent worker.
     let stream = attach::connect_session(bs, id, Duration::from_secs(1))
         .await?
         .stream(id)?;
-    exchange(stream, id, req, req.reply_timeout()).await
+    exchange(stream, id, line, req.reply_timeout()).await
 }
 
 /// [`request`], connection included, within `limit` (and its own bound).
@@ -1548,18 +1556,16 @@ impl std::fmt::Display for NoReply {
 
 impl std::error::Error for NoReply {}
 
-/// Send one request on a connected control socket and read its response,
-/// within `limit` for both.
+/// Send one request line ([`Request::to_line`]) on a connected control
+/// socket and read its response, within `limit` for both.
 async fn exchange(
     mut stream: tokio::net::UnixStream,
     id: &str,
-    req: &Request,
+    line: Vec<u8>,
     limit: Duration,
 ) -> Result<Response> {
     let io = async {
-        let mut bytes = serde_json::to_vec(req)?;
-        bytes.push(b'\n');
-        stream.write_all(&bytes).await?;
+        stream.write_all(&line).await?;
         stream.flush().await?;
 
         let mut br = BufReader::new(stream);
@@ -1702,9 +1708,8 @@ mod tests {
         let (client, _server) = tokio::net::UnixStream::pair().unwrap();
         let limit = std::time::Duration::from_secs(3);
         let started = tokio::time::Instant::now();
-        let error = super::exchange(client, "s", &Request::Status, limit)
-            .await
-            .unwrap_err();
+        let line = Request::Status.to_line().unwrap();
+        let error = super::exchange(client, "s", line, limit).await.unwrap_err();
         assert!(error.is::<super::NoReply>(), "{error:#}");
         assert!(error.to_string().contains("did not answer"), "{error:#}");
         assert_eq!(started.elapsed(), limit);

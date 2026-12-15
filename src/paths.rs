@@ -10,11 +10,14 @@
 //! it in via [`Babysit::new`]. The CLI always uses `~/.babysit`
 //! ([`Babysit::from_home`]); tests isolate it with a temporary `$HOME`.
 //!
-//! The socket directory does come from `$HOME` (through `directories`), on
-//! purpose: tests and separate users of one account isolate sockets the same
-//! way as the CLI's root, and `serve.sock` is not keyed by the root. So every
-//! process that shares a root must see the same `$HOME`; a client with a
-//! different one computes other socket paths and finds no worker.
+//! The socket directory does come from the home directory (through
+//! `directories`: `$HOME`, or the user database's entry when `HOME` is unset
+//! or empty), on purpose: tests and separate users of one account isolate
+//! sockets the same way as the CLI's root, and `serve.sock` is not keyed by
+//! the root. Only when that directory is too long for a socket path (or there
+//! is no home at all) do sockets go to `/tmp/babysit-<uid>`. So every process
+//! that shares a root must see the same `$HOME`; a client with a different
+//! one computes other socket paths and finds no worker.
 
 use anyhow::{Context, Result};
 use directories::BaseDirs;
