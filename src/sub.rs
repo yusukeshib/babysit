@@ -1119,8 +1119,10 @@ const READ_CHUNK: usize = 1 << 20;
 const EXPECT_WINDOW: usize = 1 << 20;
 
 /// The most `expect` keeps for a window whose first line is long (a large
-/// JSON record, or a TUI that never prints a newline).
-const EXPECT_WINDOW_MAX: usize = 64 << 20;
+/// JSON record, or a TUI that never prints a newline). The same bound as the
+/// longest escape run a log reader holds back, so the documented 64 MiB is
+/// one value.
+const EXPECT_WINDOW_MAX: usize = crate::rawlog::ESCAPE_HOLD_MAX;
 
 /// Options of [`Babysit::log`]; see `babysit log --help`.
 #[derive(Clone, Debug, Default)]

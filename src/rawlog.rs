@@ -1046,6 +1046,12 @@ fn escape_complete(tail: &[u8]) -> bool {
 /// escape run of that kind. For a run already known to be unterminated whose
 /// bytes after `ESC kind` hold no ESC, this also tells whether appending
 /// `rest` terminates it.
+///
+/// A string run (OSC, DCS, SOS, PM, APC) ends at its ST `ESC \` or, as in a
+/// terminal's parser, at any later ESC. [`split_tail`] judges only the run
+/// from the last ESC, so on that path `rest` never holds an ESC: an ST shows
+/// up as a new, complete two-byte run `ESC \` that releases the string before
+/// it. The ST check below serves direct callers that pass a whole run.
 fn escape_terminated(kind: u8, rest: &[u8]) -> bool {
     let st = || rest.windows(2).any(|w| w == [0x1b, b'\\']);
     // CAN and SUB abort any escape run, as in a terminal's parser.
@@ -1060,6 +1066,11 @@ fn escape_terminated(kind: u8, rest: &[u8]) -> bool {
         b'P' | b'X' | b'^' | b'_' => st() || cancelled(),
         // SS3 `ESC O <byte>` (e.g. F1–F4): needs the trailing byte.
         b'O' => !rest.is_empty(),
+        // nF `ESC <intermediates 0x20..=0x2f> <final>`, such as the charset
+        // designation `ESC ( B` that `tput sgr0` emits: more intermediates
+        // may follow, and the run ends at a final byte in 0x30..=0x7e. Other
+        // bytes before it (controls, DEL, bytes above 0x7f) do not end it.
+        0x20..=0x2f => rest.iter().any(|&b| (0x30..=0x7e).contains(&b)) || cancelled(),
         // Two-byte `ESC <byte>`: already complete.
         _ => true,
     }
@@ -1498,6 +1509,15 @@ mod tests {
         assert!(!escape_complete(b"\x1bO"));
         assert!(escape_complete(b"\x1bOP"));
         assert!(escape_complete(b"\x1b=")); // two-byte form
+        // nF: intermediates, then a final byte.
+        assert!(!escape_complete(b"\x1b("));
+        assert!(!escape_complete(b"\x1b$("));
+        assert!(!escape_complete(b"\x1b( \n\x7f\x80"));
+        assert!(escape_complete(b"\x1b(B"));
+        assert!(escape_complete(b"\x1b)0"));
+        assert!(escape_complete(b"\x1b$(B"));
+        assert!(escape_complete(b"\x1b#8"));
+        assert!(escape_complete(b"\x1b(\x18"));
         // The skip marker itself is a complete APC-style run.
         assert!(escape_complete(&marker(5)));
         // DCS, SOS, PM and APC strings end only at ST (not at BEL).
@@ -1861,6 +1881,36 @@ mod tests {
         text.push_str(&crate::logfile::decode(&piece, false));
         assert_eq!(text, "img: done\n");
         assert_eq!(r.offset(), grown.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn reader_does_not_leak_a_split_nf_escape_final_into_decoded_text() {
+        // `tput sgr0` under xterm emits `ESC ( B ESC [ m`; a read boundary
+        // after `ESC (` (or after a further intermediate) must not output the
+        // final byte as text.
+        for (first, second) in [
+            (&b"a\x1b("[..], &b"Bb\x1b[m\n"[..]),
+            (b"a\x1b$", b"(Bb\n"),
+            (b"a\x1b$(", b"Bb\n"),
+        ] {
+            let log = TempLog::new("nf", first);
+            let mut r = RangeReader::open(&log.0, 0, None, LineOptions::default())
+                .await
+                .unwrap();
+            let mut piece = Vec::new();
+            r.pump(&log.0, usize::MAX, false, &mut piece).await.unwrap();
+            assert_eq!(piece, b"a");
+            let mut text = crate::logfile::decode(&piece, false);
+            let mut grown = first.to_vec();
+            grown.extend(second);
+            std::fs::write(&log.0, &grown).unwrap();
+            piece.clear();
+            r.pump(&log.0, usize::MAX, false, &mut piece).await.unwrap();
+            text.push_str(&crate::logfile::decode(&piece, false));
+            assert_eq!(text, crate::logfile::decode(&grown, false));
+            assert_eq!(text, "ab\n");
+            assert_eq!(r.offset(), grown.len() as u64);
+        }
     }
 
     #[tokio::test]
