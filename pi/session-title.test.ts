@@ -88,7 +88,7 @@ console.log('title scenarios passed');
 process.exit(0);
 `);
 	try {
-		const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: path.join(dir, "root"), FAKE_STATE: state, PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" }, encoding: "utf8", timeout: 60_000 });
+		const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: path.join(dir, "root"), FAKE_STATE: state }, encoding: "utf8", timeout: 60_000 });
 		expect(result.status, result.stdout + result.stderr).toBe(0);
 		expect(result.stdout).toContain("title scenarios passed");
 	} finally { rmSync(dir, { recursive: true, force: true }); }

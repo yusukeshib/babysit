@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-// Someone else (the user in babysit-app, another pi) writes to an own subagent
+// Someone else (the user in babysit-app, another pi) writes to an agent started here
 // after its task settled: a prompt that starts a run, and a command that fails.
-// Through the real babysit CLI with a fake RPC `pi`: the owner's next message
+// Through the real babysit CLI with a fake RPC `pi`: the starter's next message
 // joins that run as steering, and its wait returns the answer to that message,
 // not the settled task's answer, and not the other client's failure.
-test("an own subagent's next message after someone else's input gets its own answer", () => {
+test("the starter's next message to its agent after someone else's input gets its own answer", () => {
 	const babysit = spawnSync(process.env.PI_BABYSIT_CLI ?? "babysit", ["--version"], { encoding: "utf8" });
 	if (babysit.status !== 0) throw new Error("babysit is required for this test");
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-babysit-subagent-outside-"));
@@ -81,7 +81,8 @@ assert.equal(sent.details.mode, 'steer', 'the outside run is streaming');
 const waited = await call('babysit_wait', { id: 'worker', timeout: '30s' });
 assert(!waited.isError, JSON.stringify(waited.content));
 const text = waited.content[0].text;
-assert(text.includes('steered: owner follow-up'), text);
+// The steering carries the sender line, like every message.
+assert(text.includes('steered: Message from agent "pi-outside-test"') && text.includes('owner follow-up'), text);
 assert(!/first answer|Extension error|unknown command/.test(text), text);
 assert(!(await call('babysit_kill', { id: 'worker' })).isError);
 await hooks.get('session_shutdown')?.({ reason: 'quit' });
@@ -92,7 +93,8 @@ process.exit(0);
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_BIN: fakePi, PI_BABYSIT_DIR: path.join(dir, "root"), PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" },
+			// This pi runs as a babysit session, so the worker is started here.
+env: { ...process.env, BABYSIT_SESSION_ID: "pi-outside-test", PI_BABYSIT_BIN: fakePi, PI_BABYSIT_DIR: path.join(dir, "root") },
 			encoding: "utf8",
 			timeout: 90_000,
 		});

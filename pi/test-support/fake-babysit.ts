@@ -11,8 +11,9 @@ import { spawnSync } from "node:child_process";
  * - `sessions[host][babysitId]`: registry records, streamed by `events`.
  * - `calls`: every invocation's argv (after `--host H` was removed), host, and
  *   the BABYSIT_SESSION_ID / BABYSIT_NAMESPACE it inherited (`env`).
+ *   `agentEnv` names the agent launch variables it inherited (PI_BABYSIT_SUBAGENT, limits).
  * - `run -d` records `parent` (the inherited BABYSIT_SESSION_ID, as babysit
- *   does) and `cmd` (the wrapped command) in the new record.
+ *   does, or none with `--no-parent`) and `cmd` (the wrapped command) in the new record.
  * - `status -s ID --json` reports the record with `output_bytes` (log size).
  * - `list --all-hosts --json` prints every host's records with a `host` field;
  *   `listErrors` (host labels) are reported on stderr with exit 1, like babysit.
@@ -27,6 +28,7 @@ import { spawnSync } from "node:child_process";
  *   `expectDelayMs`.
  * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
  * - `hosts`: the rows `hosts --json` prints (default []).
+ * - `sessionStats`: the data of `get_session_stats` responses to RPC sends.
  * - `versions[host]`: the babysit version `events` announces in its hello
  *   (default 0.43.0; null sends none, like versions before it).
  * - `hostsError`: `{ code, stderr }` result of `hosts`.
@@ -56,7 +58,8 @@ const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
 let args = process.argv.slice(2);
 let host = 'local';
 if (args[0] === '--host') { host = args[1]; args = args.slice(2); }
-update((s) => { s.calls.push({ host, args, env: { BABYSIT_SESSION_ID: process.env.BABYSIT_SESSION_ID ?? null, BABYSIT_NAMESPACE: process.env.BABYSIT_NAMESPACE ?? null } }); });
+const agentEnv = ['PI_BABYSIT_SUBAGENT', 'PI_BABYSIT_REAP_AFTER', 'PI_BABYSIT_TIMEOUT', 'PI_BABYSIT_MAX_COST', 'PI_BABYSIT_MAX_TURNS', 'PI_BABYSIT_MAX_TOOL_CALLS', 'PI_BABYSIT_MAX_USAGE_TOKENS'].filter((name) => process.env[name] !== undefined);
+update((s) => { s.calls.push({ host, args, env: { BABYSIT_SESSION_ID: process.env.BABYSIT_SESSION_ID ?? null, BABYSIT_NAMESPACE: process.env.BABYSIT_NAMESPACE ?? null }, agentEnv }); });
 const command = args[0];
 const sep = args.indexOf('--');
 const before = sep < 0 ? args : args.slice(0, sep);
@@ -109,7 +112,7 @@ if (command === 'run') {
 	const rid = flagValue('--id');
 	const failure = read().run;
 	update((s) => {
-		const record = failure ? failure.record : { state: 'running', alive: true, parent: process.env.BABYSIT_SESSION_ID ?? null, cmd: positionals };
+		const record = failure ? failure.record : { state: 'running', alive: true, parent: before.includes('--no-parent') ? null : process.env.BABYSIT_SESSION_ID ?? null, cmd: positionals };
 		if (record) (s.sessions[host] ??= {})[rid] = { id: rid, ...record };
 	});
 	if (failure) exit(failure.code, failure.stderr);
@@ -192,7 +195,7 @@ if (command === 'send' || command === 'key') {
 	const offset = update((s) => {
 		const current = s.logs?.[id] ?? '';
 		if (rpc && typeof rpc.type === 'string') {
-			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}) };
+			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}), ...(rpc.type === 'get_session_stats' && s.sessionStats ? { data: s.sessionStats } : {}) };
 			(s.logs ??= {})[id] = current + JSON.stringify(response) + '\\n';
 		}
 		return Buffer.byteLength(current);
@@ -213,10 +216,13 @@ exit(1, 'unexpected ' + args.join(' '));
  * `startSession()` (runs session_start: namespace `pi/fake`, poller on), and
  * `assert`. Returns the process result.
  */
+/** The babysit session a scenario's extension runs as (BABYSIT_SESSION_ID). */
+export const FAKE_PI_SESSION = "pi-test";
+
 export function runFakeScenario(
 	body: string,
 	initialState: Record<string, unknown> = {},
-	options: { env?: Record<string, string>; timeoutMs?: number } = {},
+	options: { env?: Record<string, string | undefined>; timeoutMs?: number } = {},
 ): { status: number | null; stdout: string; stderr: string } {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-babysit-fake-"));
 	try {
@@ -229,8 +235,8 @@ export function runFakeScenario(
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import extension from ${JSON.stringify(path.join(import.meta.dir, "..", "index.ts"))};
-const tools = new Map(); const hooks = new Map(); const messages = [];
-extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage: (m) => messages.push(m) });
+const tools = new Map(); const hooks = new Map(); const messages = []; const usages = [];
+extension({ registerTool: (t) => tools.set(t.name, t), on: (n, h) => hooks.set(n, h), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage: (m) => messages.push(m), appendUsage: (u) => usages.push(u) });
 const ctx = { hasUI: true, mode: 'rpc', cwd: ${JSON.stringify(dir)}, isIdle: () => true, ui: { setStatus() {}, setWidget() {}, notify() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: (s) => s } }, sessionManager: { getSessionId: () => 'fake', getSessionFile: () => undefined, getLeafEntry: () => undefined }, model: { provider: 'test', id: 'test' } };
 const call = async (name, args, signal) => { args = { description: 'Exercise babysit_' + name, ...args }; try { return await tools.get('babysit_' + name).execute('call', args, signal, undefined, ctx); } catch (e) { return { isError: true, content: [{ type: 'text', text: e.message }], details: {}, thrown: true }; } };
 const read = () => JSON.parse(fs.readFileSync(process.env.FAKE_STATE, 'utf8'));
@@ -260,7 +266,6 @@ process.exit(0);
 			"BABYSIT_NAMESPACE",
 			"BABYSIT_SESSION_ID",
 			"PI_BABYSIT_SUBAGENT",
-			"PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH",
 			"PI_BABYSIT_REAP_AFTER",
 			"PI_BABYSIT_TIMEOUT",
 			"PI_BABYSIT_MAX_COST",
@@ -268,7 +273,12 @@ process.exit(0);
 			"PI_BABYSIT_MAX_TOOL_CALLS",
 			"PI_BABYSIT_MAX_USAGE_TOKENS",
 		]) delete env[name];
+		// The extension runs as a babysit session, as every agent and every pi in
+		// babysit-app does: what it starts records this parent (startedHere). A
+		// scenario of a pi outside babysit passes BABYSIT_SESSION_ID: undefined.
+		env.BABYSIT_SESSION_ID = FAKE_PI_SESSION;
 		Object.assign(env, options.env);
+		for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
 		const result = spawnSync(process.execPath, [script], {
 			cwd: path.join(import.meta.dir, ".."),
 			env: env as NodeJS.ProcessEnv,

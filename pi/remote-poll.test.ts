@@ -64,7 +64,7 @@ console.log('remote poll scenario passed');
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
+			env: { ...process.env, BABYSIT_SESSION_ID: "pi-test", PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
 			encoding: "utf8",
 			timeout: 60_000,
 		});
@@ -81,12 +81,12 @@ console.log('remote poll scenario passed');
 test("poller skips settled remote hosts and backs off unreachable ones", () => {
 	runPollScenario(
 		{
-			done: { kind: "process", host: "alpha", namespace: "pi/fake", remoteTerminalState: "exited", notified: true },
-			lost: { kind: "process", host: "beta", namespace: "pi/fake" },
+			done: { kind: "process", host: "alpha", parent: "pi-test", remoteTerminalState: "exited", notified: true },
+			lost: { kind: "process", host: "beta", parent: "pi-test" },
 			"finished-offline": {
 				kind: "process",
 				host: "beta",
-				namespace: "pi/fake",
+				parent: "pi-test",
 				remoteTerminalState: "exited",
 				remoteExitCode: 3,
 				notified: true,
@@ -112,13 +112,13 @@ assert(!statusText.includes('finished-offline'), statusText);
 
 // A reachable host that does not list a tracked worker (its record was removed
 // on the host) resolves it as dead once, with no registration grace: launches
-// are tracked only after babysit registered them. Metadata with neither an
-// owner nor a babysit namespace (written before namespaces) is ignored: not
+// are tracked only after babysit registered them. Metadata with no
+// parent, owner or babysit namespace (written before namespaces) is ignored: not
 // listed, not notified, and its host is never contacted.
-test("poller resolves missing remote workers and ignores metadata without an owner or namespace", () => {
+test("poller resolves missing remote workers and ignores metadata without a parent, owner or namespace", () => {
 	runPollScenario(
 		{
-			missing: { kind: "process", owner: "self", host: "gamma", babysitId: "missing-abc123", notified: false, startedAt: Date.now() },
+			missing: { kind: "process", parent: "pi-test", host: "gamma", babysitId: "missing-abc123", notified: false, startedAt: Date.now() },
 			legacy: { kind: "process", host: "delta", remoteId: "pi-old", notified: false, startedAt: Date.now() },
 			"root-local": { kind: "process", registryDir: "/old/root", notified: false, startedAt: Date.now() },
 		},

@@ -23,7 +23,7 @@ for (const args of [{ name: 'bg', continueAfterStart: true }, { name: 'fg', fore
 }
 const agent = await call('run', { profile: 'subagent', name: 'agent', task: 't' });
 assert(agent.isError, JSON.stringify(agent));
-assert.match(text(agent), /^Failed to spawn subagent: Launch on this machine failed and is not tracked: Error: failed to start the command/);
+assert.match(text(agent), /^Failed to start the agent: Launch on this machine failed and is not tracked: Error: failed to start the command/);
 assert.equal(meta('agent'), null);
 
 // Locally there is no transport that could lose the reply: exit 255 is not
@@ -52,7 +52,7 @@ set({ run: { code: 255, stderr: 'Connection to alpha closed by remote host.', re
 const lost = await call('run', { host: 'alpha', name: 'lost', command: 'make', continueAfterStart: true });
 assert(!lost.isError, JSON.stringify(lost));
 assert(meta('lost'));
-`, {}, { env: { PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" } });
+`);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
 });

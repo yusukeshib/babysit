@@ -1,8 +1,8 @@
 /**
- * self-reap.ts — runs INSIDE each subagent (`pi --mode rpc` started by
+ * self-reap.ts — runs INSIDE each agent (`pi --mode rpc` started by
  * pi-babysit), installed by that pi's own pi-babysit.
  *
- * A subagent whose task is done becomes an idle RPC worker and, without this,
+ * An agent whose task is done becomes an idle RPC worker and, without this,
  * lingers until the absolute `--timeout` (default 15m) or an explicit
  * `babysit_kill`. That leaves dead-weight `pi` processes around for minutes.
  *
@@ -13,12 +13,12 @@
  *      `before_agent_start` and CANCELS the pending reap. So a subagent you
  *      keep talking to never dies; only a genuinely-abandoned one does.
  *   2. Process parks — a turn that ends only to await a background-process
- *      exit notification (babysit_run inside the subagent) also settles the agent, but pi resumes on its own. We
- *      detect a parked toolResult anywhere in that run (same rule the parent
+ *      exit notification (babysit_run inside the agent) also settles the agent, but pi resumes on its own. We
+ *      detect a parked toolResult anywhere in that run (same rule the starter
  *      uses) and DON'T schedule a reap, so a subagent waiting on a long
  *      build/test is never false-killed.
  *
- * Grace window: $PI_BABYSIT_REAP_AFTER, which the parent sets from
+ * Grace window: $PI_BABYSIT_REAP_AFTER, which the starter sets from
  * babysit_run's `reapAfter` (e.g. "30s", "2m"; default 120s). "off"/"none"/"0"
  * (or any zero duration) disables it (falls back to the absolute --timeout).
  *

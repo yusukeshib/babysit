@@ -55,9 +55,9 @@ const task = 'x'.repeat(50_000);
 const started = await call('babysit_run', { profile: 'subagent', name: 'worker', task, foreground: true, timeout: '60s', reapAfter: 'none', maxTurns: 50 });
 assert(!started.isError, JSON.stringify(started.content));
 const text = started.content[0].text;
-// The task arrives intact, followed by the worker's time-limit note.
+// The task arrives intact after the sender line, followed by the agent's time-limit note.
 const received = Number(/received (\\d+) bytes/.exec(text)?.[1]);
-assert(received > task.length + 'Task: '.length, text);
+assert(received > task.length + 'Message from agent'.length, text);
 const checked = await call('babysit_check', { id: 'worker' });
 assert(!checked.isError, JSON.stringify(checked.content));
 const logCommand = checked.details.logPath ?? '';
@@ -86,7 +86,7 @@ process.exit(0);
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_BIN: fakePi, PI_BABYSIT_DIR: path.join(dir, "root"), PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" },
+			env: { ...process.env, PI_BABYSIT_BIN: fakePi, PI_BABYSIT_DIR: path.join(dir, "root") },
 			encoding: "utf8",
 			timeout: 90_000,
 		});

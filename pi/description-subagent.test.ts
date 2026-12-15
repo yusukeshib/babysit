@@ -58,10 +58,11 @@ try {
  assert.deepEqual(argv.slice(0,2),['--mode','rpc']);
  assert(!argv.includes('--no-session'),'Subagents must retain Pi session persistence');
  const prompt=requests.find(request=>request.type==='prompt');
- assert(prompt.message.startsWith('Task: Execute ONLY the actual fake task.\\n\\nTime limit: this worker is stopped at '),prompt.message);
+ // Every message, the first task included, starts with the sender line.
+ assert.match(prompt.message,/^Message from agent "[^"]*" \\(host [^,]*, session none\\):\\n\\nExecute ONLY the actual fake task\\.\\n\\nTime limit: this worker is stopped at /);
  assert(prompt.message.includes('(its 15s timeout);'),prompt.message);
  const followup=requests.filter(request=>request.type==='prompt').at(-1).message;
- assert(followup.startsWith('Follow up ONLY with this exact text.\\n\\nTime limit: '),followup);
+ assert.match(followup,/^Message from agent "[^"]*" \\(host [^,]*, session none\\):\\n\\nFollow up ONLY with this exact text\\.\\n\\nTime limit: /);
  assert.equal(typeof meta.deadlineAt,'number');
  for(const description of ['Inspect description persistence','Wait for initial fake task','Inspect fake worker status','Dispatch followup without leaking purpose','Wait for followup fake task','Stop fake worker']) assert(!JSON.stringify(requests).includes(description));
  console.log('fake description persistence passed');
@@ -72,7 +73,8 @@ try {
 	try {
 		const result = spawnSync(process.execPath, [scenario], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_DIR: root, PI_BABYSIT_BIN: fake, FAKE_PI_CAPTURE: capture, PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH: "0" },
+			// Outside babysit: the sender line names no session.
+			env: { ...process.env, BABYSIT_SESSION_ID: "", PI_BABYSIT_DIR: root, PI_BABYSIT_BIN: fake, FAKE_PI_CAPTURE: capture },
 			encoding: "utf8",
 			timeout: 25_000,
 		});

@@ -48,6 +48,8 @@ export const GC_LOCK_FILE = ".pi-babysit-gc.lock";
 export const GC_STAMP_FILE = ".pi-babysit-gc.last";
 export const AUTOMATIC_GC_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 export const ACTIVE_LEASE_PREFIX = ".pi-babysit-active-";
+/** index.ts's ROOT_SESSION_FILE: the babysit session a root's pi last ran as. */
+export const ROOT_SESSION_FILE = "babysit-session.json";
 
 /** @param {string} state */
 export function isConfirmedTerminalState(state) {
@@ -126,17 +128,27 @@ function gcRootIsSafe(root, live) {
 		}
 	}
 
-	// A root's own sessions (owner "self", or metadata from before owners) keep
-	// it while they may still run: a local one while babysit lists it as live, a
-	// remote one until a terminal state (exited/killed, or dead when the host's
-	// registry no longer lists it) was persisted by listSessions. References
-	// (owner "user" or "foreign") never keep a root: their sessions do not
-	// belong to this pi session and outlive its metadata.
+	// The sessions a root's pi started keep it while they may still run: a
+	// local one while babysit lists it as live, a remote one until a terminal
+	// state (exited/killed, or dead when the host's registry no longer lists it)
+	// was persisted by listSessions. A session was started there when its
+	// recorded babysit parent is the session that pi ran as (ROOT_SESSION_FILE);
+	// metadata from before parents were recorded tells by its owner ("self", or
+	// none before owners). References never keep a root: their sessions do not
+	// belong to that pi session and outlive its metadata.
+	let rootSession;
+	try {
+		rootSession = JSON.parse(fs.readFileSync(path.join(root, ROOT_SESSION_FILE), "utf8")).babysitSessionId;
+	} catch {
+		rootSession = undefined;
+	}
 	try {
 		for (const file of fs.readdirSync(path.join(root, "meta"))) {
 			if (!file.endsWith(".json")) continue;
 			const meta = JSON.parse(fs.readFileSync(path.join(root, "meta", file), "utf8"));
-			if (meta.owner === "user" || meta.owner === "foreign") continue;
+			if ("parent" in meta) {
+				if (typeof rootSession !== "string" || meta.parent !== rootSession) continue;
+			} else if (meta.owner === "user" || meta.owner === "foreign") continue;
 			const remoteState = meta.remoteTerminalState;
 			if (remoteState && (isConfirmedTerminalState(remoteState) || remoteState === "dead")) continue;
 			if (meta.host) return false;

@@ -71,7 +71,7 @@ console.log('remote zombie scenario passed');
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
+			env: { ...process.env, BABYSIT_SESSION_ID: "pi-test", PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
 			encoding: "utf8",
 			timeout: 60_000,
 		});
@@ -114,7 +114,7 @@ assert.equal(readMeta('dropped').host, 'dropped');
 const ok = await call('run', { host: 'good', name: 'good', command: 'true', cwd: '/srv/app', continueAfterStart: true });
 assert(!ok.isError, JSON.stringify(ok));
 assert.equal(readMeta('good').host, 'good');
-assert.equal(readMeta('good').owner, 'self');
+assert.equal(readMeta('good').parent, 'pi-test');
 assert.equal(readMeta('good').namespace, undefined);
 assert.equal(readMeta('good').registryDir, undefined);
 assert.equal(readMeta('good').timeoutMs, 60_000);
@@ -138,9 +138,9 @@ if (args[0] === 'events') await events([]);
 console.error('error: session not found'); process.exit(1);
 `,
 		{
-			"timed-out": { kind: "process", host: "beta", namespace: "pi/fake", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
-			"still-bounded": { kind: "process", host: "beta", namespace: "pi/fake", notified: false, startedAt: now, timeoutMs: 3_600_000 },
-			unbounded: { kind: "process", host: "beta", namespace: "pi/fake", notified: false, startedAt: now - 300_000 },
+			"timed-out": { kind: "process", host: "beta", parent: "pi-test", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
+			"still-bounded": { kind: "process", host: "beta", parent: "pi-test", notified: false, startedAt: now, timeoutMs: 3_600_000 },
+			unbounded: { kind: "process", host: "beta", parent: "pi-test", notified: false, startedAt: now - 300_000 },
 		},
 		`
 await new Promise(r => setTimeout(r, 4_000));

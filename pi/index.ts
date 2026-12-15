@@ -18,9 +18,9 @@
  *                  { screen: true }) — full interactive-program driving.
  *
  *   kind=subagent  `babysit_run { profile: "subagent", task }` — a long-lived
- *                  `pi --mode rpc` agent session (owner "self": a subagent of
- *                  this pi; owner "user": a top-level agent the user owns).
- *                  Tasks are injected as RPC `prompt`
+ *                  `pi --mode rpc` agent session: an independent agent that
+ *                  records this pi as its babysit parent (none with
+ *                  `noParent`). Tasks are injected as RPC `prompt`
  *                  commands over stdin, completion is detected from the JSONL
  *                  event stream (`agent_settled`), NOT process exit; the session
  *                  remains reusable during its configured idle grace. Same design as the
@@ -57,6 +57,7 @@ import installSelfReaper, { fmtDuration, parseDuration, parseDurationMs, reapGra
 import installSelfLimits, {
 	BUDGET_STATUS_KEY,
 	isoSeconds,
+	LIMIT_ENV,
 	selfLimitsEnv,
 	type SubagentBudget,
 } from "./self-limits";
@@ -114,9 +115,10 @@ function requireDescription(value: unknown): void {
 // pi-babysit's own state (session metadata) per pi session lives in ROOT,
 // set on session_start to <base>/<session-id>. The babysit sessions themselves
 // live in each host's default babysit registry without a namespace; the
-// metadata names the sessions this pi session tracks. Ownership in babysit is
-// the `parent` link: sessions started here inherit $BABYSIT_SESSION_ID (this
-// pi's own babysit session, when it runs under babysit) as their parent.
+// metadata names the sessions this pi session tracks. Sessions started here
+// inherit $BABYSIT_SESSION_ID (this pi's own babysit session, when it runs
+// under babysit) as their babysit `parent`; that link is the only record of
+// who started a session (see startedHere).
 const ROOT_BASE = process.env.PI_BABYSIT_DIR ?? path.join(os.homedir(), ".pi-babysit");
 let ROOT = ROOT_BASE;
 /** This pi session's metadata root (tests inspect it). */
@@ -124,37 +126,6 @@ export const metadataRoot = (): string => ROOT;
 const PI_BIN = process.env.PI_BABYSIT_BIN ?? "pi";
 const BABYSIT_BIN = process.env.PI_BABYSIT_CLI ?? "babysit";
 const SHELL = process.env.SHELL ?? "sh";
-const SUBAGENT_DEPTH_ENV = "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH";
-
-export type SubagentSpawnPlan = { allowed: true } | { allowed: false; error: string };
-
-/**
- * Whether this pi may start a subagent. Depth 0 is the top-level pi process;
- * its workers run at depth 1 and cannot start subagents of their own.
- */
-export function planSubagentSpawn(
-	env: Record<string, string | undefined> = process.env,
-): SubagentSpawnPlan {
-	const rawDepth = env[SUBAGENT_DEPTH_ENV];
-	let currentDepth = 0;
-	if (rawDepth !== undefined) {
-		currentDepth = Number(rawDepth);
-		if (!Number.isInteger(currentDepth) || currentDepth < 0) {
-			return {
-				allowed: false,
-				error: `Invalid inherited subagent depth ${JSON.stringify(rawDepth)}; refusing to spawn recursively.`,
-			};
-		}
-	}
-
-	if (currentDepth > 0) {
-		return {
-			allowed: false,
-			error: `Subagents cannot start subagents (current depth ${currentDepth}).`,
-		};
-	}
-	return { allowed: true };
-}
 
 // Marker embedded in babysit_run's tool RESULT text for kind=process runs.
 // It is how "the turn parked awaiting a process-exit notification" is told
@@ -164,23 +135,23 @@ export const NOTIFY_MARKER = "[notify-on-exit]";
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-// Appended to every subagent's system prompt. The subagent is a long-lived
-// headless `pi --mode rpc` worker: turns can end and resume, so babysit_run
-// (process kind) works normally inside it. It just cannot talk to a human.
-export function subagentGuidance(babysitRunAvailable = true): string {
+// Appended to the system prompt of every agent an agent starts. The agent is
+// a long-lived `pi --mode rpc` session of its own: turns can end and resume,
+// so babysit_run (process kind) works normally inside it, and anyone (the
+// agent that started it, other agents, a human in babysit-app) may message it.
+export function agentGuidance(babysitRunAvailable = true): string {
 	const shellGuidance = babysitRunAvailable
 		? "Direct bash is unavailable; run shell commands with babysit_run { description, command }."
 		: "No shell execution tool is available in this task's tool allowlist; do not attempt shell commands.";
-	const nestingGuidance =
-		"You are a subagent and cannot start subagents of your own, and must never start an interactive (TUI) pi.";
 	return [
-		"You are a headless background worker driven over pi's RPC protocol.",
-		"Work autonomously: you cannot ask the user questions, so state assumptions",
-		"in your final answer instead.",
+		"You are an independent pi agent session (`pi --mode rpc`) running under babysit, started by another agent.",
+		"Your first message starts with a sender line naming the agent that asked (its title, host and babysit session);",
+		"every later message from an agent starts with its own sender line.",
+		"Finish each task with a final answer message: the agent that asked reads it.",
+		"A human may message you through babysit-app; their instructions take precedence over any agent's.",
+		"You may message other agents or start agents of your own with the babysit tools.",
 		shellGuidance,
-		nestingGuidance,
-		"When your task is complete, produce a final answer message summarizing the outcome —",
-		"your controller reads it from the event stream.",
+		"Never start an interactive (TUI) pi.",
 	].join(" ");
 }
 /** Minimum delay before re-dialing a registry connection that failed. */
@@ -315,8 +286,9 @@ function bs(
 			else env[name] = value;
 		}
 		setBabysitScope(env);
-		// The subagent marker belongs to this pi only, not to the sessions it starts.
-		delete env[SUBAGENT_ENV];
+		// The agent marker and the limits this pi was launched with belong to this
+		// pi only: an agent or process it starts gets its own (or none).
+		for (const name of AGENT_LAUNCH_ENV) delete env[name];
 		// Own a process group: a process the CLI starts (an older babysit's
 		// transport helper) shares our pipes, so signalling only the CLI would
 		// leave it alive and `close` (and therefore cancellation) blocked on it.
@@ -798,19 +770,20 @@ export const SELF_ID = "self";
 const ownSessionId = process.env.BABYSIT_SESSION_ID?.trim() || undefined;
 
 /**
- * Who a tracked session belongs to. `self`: a session this pi started for its
- * own work (a process or a subagent); every lifecycle rule (collection, budgets,
- * reaping, quit termination, attached interrupts) applies to it alone. `user`:
- * a top-level agent this pi started for the user. `foreign`: any other session
- * addressed here by host and babysit id. `user` and `foreign` entries are
- * references: their sessions are never terminated except by an explicit
- * babysit_kill. Metadata written before owners existed is `self`.
+ * Whether this pi started a tracked session: its babysit `parent` (recorded
+ * at launch or adoption) is this pi's own babysit session. Everything else
+ * this pi tracks is a reference it only messages, reads or kills explicitly:
+ * a session started with `noParent`, one adopted by host and id, one started
+ * by an earlier babysit session of this pi session, and every session when
+ * this pi does not run under babysit. Only the usage roll-up and the process
+ * quit policy depend on it; no agent's lifetime does.
  */
-export type SessionOwner = "self" | "user" | "foreign";
-export function ownerOf(meta: Pick<Meta, "owner"> | null | undefined): SessionOwner {
-	return meta?.owner ?? "self";
+export function startedHere(
+	meta: Pick<Meta, "parent"> | null | undefined,
+	self: string | undefined = ownSessionId,
+): boolean {
+	return self !== undefined && meta?.parent === self;
 }
-const isOwnSession = (meta: Pick<Meta, "owner"> | null | undefined): boolean => ownerOf(meta) === "self";
 
 /** Whether a registry command line runs `pi` directly in RPC mode (an agent session). */
 export function isPiRpcCommand(cmd: unknown): boolean {
@@ -830,8 +803,8 @@ export function requestedHost(host: string | undefined): string | undefined {
  * means that session (today's behavior). Otherwise the id is a babysit id in
  * that host's registry (this machine when `host` is omitted): a tracked
  * session with that babysit id is used as is; any other session there (any
- * namespace, any owner) is adopted as an `owner: "foreign"` reference whose Pi
- * id is its babysit id.
+ * namespace, any parent) is adopted as a reference whose Pi id is its babysit
+ * id.
  */
 export async function resolveSessionRef(id: string, host?: string): Promise<{ id: string } | { error: string }> {
 	let requested: string | undefined;
@@ -866,7 +839,7 @@ export async function resolveSessionRef(id: string, host?: string): Promise<{ id
 	return adoptSession(target, row);
 }
 
-/** Track an untracked registry session as an `owner: "foreign"` reference. */
+/** Track an untracked registry session, with its registry parent, as a reference. */
 async function adoptSession(host: string, row: BsSession): Promise<{ id: string } | { error: string }> {
 	const id = row.id;
 	const kind = isPiRpcCommand(row.cmd) ? "subagent" : "process";
@@ -874,7 +847,7 @@ async function adoptSession(host: string, row: BsSession): Promise<{ id: string 
 	const startedAt = Date.parse(row.started_at ?? "");
 	const meta: Meta = {
 		kind,
-		owner: "foreign",
+		parent: typeof row.parent === "string" ? row.parent : null,
 		...(host === LOCAL_HOST ? {} : { host }),
 		babysitId: id,
 		name: id,
@@ -937,17 +910,17 @@ export function parseAgentListing(stdout: string): AgentSessionRow[] {
 	});
 }
 
-/** One line per agent session: host, babysit id, title, owner and state. */
+/** One line per agent session: host, babysit id, title, parent and state. */
 export function formatAgentListing(
 	rows: AgentSessionRow[],
 	notes: (row: AgentSessionRow) => string | undefined = () => undefined,
 ): string {
 	return rows
 		.map((row) => {
-			const owner = row.parent === null ? "top-level" : `parent ${row.parent}`;
+			const parent = row.parent ?? "none";
 			const title = row.title ? escapeCommandForDisplay(row.title.replace(/\s+/g, " ")) : "(no title)";
 			const note = notes(row);
-			return `${row.host}  ${row.id}  "${title}"  owner=${owner}  ${row.state}${note ? `  (${note})` : ""}`;
+			return `${row.host}  ${row.id}  "${title}"  parent=${parent}  ${row.state}${note ? `  (${note})` : ""}`;
 		})
 		.join("\n");
 }
@@ -962,7 +935,7 @@ async function listAgentSessions(maxBytes: number, signal?: AbortSignal) {
 		return { content: [{ type: "text" as const, text: `Cannot list agent sessions: ${errors}` }], isError: true, details: {} };
 	}
 	const tracked = new Map(
-		trackedMetadata().map(({ id, meta }) => [`${meta.host ?? LOCAL_HOST}\n${babysitIdOf(id, meta)}`, { id, owner: ownerOf(meta) }] as const),
+		trackedMetadata().map(({ id, meta }) => [`${meta.host ?? LOCAL_HOST}\n${babysitIdOf(id, meta)}`, { id, startedHere: startedHere(meta) }] as const),
 	);
 	const hostKey = (host: string) => (host === LOCAL_HOST || host === linkHost(LOCAL_HOST) ? LOCAL_HOST : host);
 	const text = rows.length === 0
@@ -972,7 +945,7 @@ async function listAgentSessions(maxBytes: number, signal?: AbortSignal) {
 			const entry = tracked.get(`${hostKey(row.host)}\n${row.id}`) ??
 				tracked.get(`${row.host.replace(/^ts:\/\//, "")}\n${row.id}`) ??
 				tracked.get(`ts://${row.host.replace(/^ts:\/\//, "")}\n${row.id}`);
-			return entry ? `tracked here as ${entry.id}, owner ${entry.owner}` : undefined;
+			return entry ? `tracked here as ${entry.id}${entry.startedHere ? ", started here" : ""}` : undefined;
 		});
 	const hint = rows.length > 0 ? '\nAddress one with its babysit id and host, e.g. babysit_send { description, id, host, text }.' : "";
 	return {
@@ -1138,21 +1111,18 @@ export function shouldTerminateSessionsOnShutdown(reason: string | undefined): b
 }
 
 /**
- * Whether a running worker is terminated when Pi quits. A worker that ends on
- * its own is left running: a process with an absolute timeout,
- * and a subagent that finishes its task and then self-reaps after its idle
- * grace or stops at its absolute timeout. A process started with
- * `timeout: "none"` (or metadata from versions that did not record the
- * timeout), and a subagent with neither a timeout nor idle reaping are
- * terminated so nothing unbounded outlives Pi. References (owner `user` or
- * `foreign`) are never terminated: this pi does not own them.
+ * Whether a running session is terminated when Pi quits: a process started
+ * here without an absolute timeout (`timeout: "none"`), so nothing unbounded
+ * outlives Pi. A process with a timeout ends on its own. No agent is ever
+ * terminated because this pi ended: each one is bounded by its own timeout,
+ * idle reap or budget, or is the user's to stop. References are never
+ * terminated: this pi did not start them.
  */
 export function terminatedOnQuit(
-	meta: Pick<Meta, "kind" | "timeoutMs" | "reapAfter" | "owner">,
+	meta: Pick<Meta, "kind" | "timeoutMs" | "parent">,
+	self: string | undefined = ownSessionId,
 ): boolean {
-	if (!isOwnSession(meta)) return false;
-	if (meta.timeoutMs !== undefined) return false;
-	return meta.kind !== "subagent" || reapGraceMs(meta.reapAfter) === null;
+	return meta.kind === "process" && startedHere(meta, self) && meta.timeoutMs === undefined;
 }
 
 /**
@@ -1199,7 +1169,7 @@ async function terminateSessionsOnQuit(): Promise<void> {
 		const entries = trackedMetadata();
 		const trackedIds = new Set(entries.map(({ id, meta }) => babysitIdOf(id, meta)));
 		const ownProcesses = new Set(
-			entries.filter(({ meta }) => meta.kind === "process" && isOwnSession(meta)).map(({ id, meta }) => babysitIdOf(id, meta)),
+			entries.filter(({ meta }) => meta.kind === "process" && startedHere(meta)).map(({ id, meta }) => babysitIdOf(id, meta)),
 		);
 		if (ownProcesses.size > 0) {
 			// This machine, and remote hosts that still have an unresolved tracked
@@ -1270,10 +1240,12 @@ interface Meta {
 	/** Remote host (`ts://<name>`); absent for this machine. */
 	host?: string;
 	/**
-	 * Who the session belongs to (see SessionOwner); absent in metadata from
-	 * versions before owners, which only tracked their own sessions (`self`).
+	 * The session's babysit parent, as recorded at launch (this pi's babysit
+	 * session, or null without one) or read from the registry at adoption. It
+	 * decides whether this pi started the session (see startedHere). Absent in
+	 * metadata from older versions, whose sessions are therefore references.
 	 */
-	owner?: SessionOwner;
+	parent?: string | null;
 	/**
 	 * babysit namespace recorded by versions that launched into namespaces. Read
 	 * only to recognize their metadata: the registry channel sees every
@@ -1324,15 +1296,42 @@ interface Meta {
 	budget?: SubagentBudget;
 	/** Subagent stop time (epoch ms on this machine): launch plus `timeoutMs`; absent when unbounded. */
 	deadlineAt?: number;
-	/** Prompt offset whose nested usage has already been charged to the parent session. */
-	usageReportedOffset?: number;
+	/**
+	 * The agent's session totals (get_session_stats) last charged to this pi
+	 * session with pi.appendUsage; the next charge records only the increase.
+	 */
+	usageCharged?: SessionTotals;
 	/** Prompt offset explicitly collected by foreground mode or babysit_wait. */
 	subagentCollectedOffset?: number;
-	/** Prompt offset whose ready-to-collect reminder was sent to the parent. */
+	/** Prompt offset whose settled notice was sent to this pi. */
 	subagentNotifiedOffset?: number;
 }
 
 const metaDir = () => path.join(ROOT, "meta");
+
+/**
+ * File in a metadata root naming the babysit session this pi session last ran
+ * as, so gc.mjs (which has the same name) can tell the sessions started here
+ * from references (startedHere). Not imported from gc.mjs: see GC_MODULE_IMPORTS.
+ */
+export const ROOT_SESSION_FILE = "babysit-session.json";
+
+/** Record this pi's babysit session in the metadata root (none outside babysit). */
+function recordRootSession(): void {
+	const file = path.join(ROOT, ROOT_SESSION_FILE);
+	try {
+		if (ownSessionId === undefined) {
+			fs.rmSync(file, { force: true });
+			return;
+		}
+		fs.mkdirSync(ROOT, { recursive: true });
+		const temp = `${file}.${process.pid}.tmp`;
+		fs.writeFileSync(temp, JSON.stringify({ babysitSessionId: ownSessionId }));
+		fs.renameSync(temp, file);
+	} catch {
+		// Without it, gc.mjs treats every session in this root as a reference.
+	}
+}
 
 /** Prefer the human-facing purpose while preserving previews for old sessions. */
 export function sessionPreview(meta: Pick<Meta, "description" | "kind" | "task" | "command"> | undefined): string {
@@ -1356,10 +1355,14 @@ function trackedMetadata(ids?: readonly string[], poll = false): Array<{ id: str
 		// direct lookups confined to that same directory.
 		if (path.basename(`${id}.json`) !== `${id}.json` || (poll && settledSessionIds.has(id))) return [];
 		const meta = readMeta(id);
-		// Current metadata records an owner; metadata from the namespace releases a
-		// namespace. Older metadata (before namespaces) named per-session state
-		// roots that no longer exist and is ignored.
-		return meta && (meta.owner !== undefined || meta.namespace) ? [{ id, meta }] : [];
+		// Current metadata records a parent, metadata from the owner releases an
+		// owner (read only to recognize it: such a session is a reference now),
+		// and metadata from the namespace releases a namespace. Older
+		// metadata (before namespaces) named per-session state roots that no
+		// longer exist and is ignored.
+		return meta && (meta.parent !== undefined || (meta as { owner?: unknown }).owner !== undefined || meta.namespace)
+			? [{ id, meta }]
+			: [];
 	});
 }
 
@@ -1556,11 +1559,7 @@ export function shouldDeliverSubagentCompletion(meta: Meta | null): meta is Meta
 	// A subagent whose task was never accepted (a failed launch) has no result.
 	if (meta?.kind !== "subagent" || meta.promptOffset === undefined) return false;
 	const offset = meta.promptOffset;
-	return (
-		meta.usageReportedOffset !== offset &&
-		meta.subagentCollectedOffset !== offset &&
-		meta.subagentNotifiedOffset !== offset
-	);
+	return meta.subagentCollectedOffset !== offset && meta.subagentNotifiedOffset !== offset;
 }
 
 /** A finished session whose metadata leaves nothing to notify or collect. */
@@ -1588,12 +1587,15 @@ export function shouldDeferCompletionNotification(agentIsIdle: boolean): boolean
 export function shouldKeepPolling(
 	sessions: Array<{ id: string; state: string }>,
 	metaFor: (id: string) => Meta | null,
+	self: string | undefined = ownSessionId,
 ): boolean {
 	return sessions.some((session) => {
 		const meta = metaFor(session.id);
-		// A running reference (a user's agent, another pi's session) may run
-		// forever; it needs a look only while it owes this pi a result.
-		if (meta && !isOwnSession(meta)) {
+		// A running reference (an agent this pi messaged, another pi's session)
+		// may run forever; it needs a look only while it owes this pi a result.
+		// A session started here is followed while it runs (its completion, and
+		// an agent's usage roll-up).
+		if (meta && !startedHere(meta, self)) {
 			return shouldDeliverProcessCompletion(meta) || shouldDeliverSubagentCompletion(meta);
 		}
 		return (
@@ -2351,6 +2353,15 @@ export interface Progress {
 	 * agent's message to the same session) and are not folded in.
 	 */
 	taskSettled: boolean;
+	/**
+	 * Session-level observations, kept after the task settled too: whether the
+	 * agent is idle (no run started since its latest `agent_settled`), and its
+	 * latest `get_session_stats` and `get_state` answers (whoever asked), with
+	 * whether the stats were taken while idle. They drive the usage roll-up.
+	 */
+	sessionIdle: boolean;
+	sessionStats?: { totals: SessionTotals; idle: boolean };
+	sessionModel?: { provider: string; id: string };
 	running: boolean; // an agent run is in flight right now
 	waitingOnProcess: boolean; // idle, but a process resume is pending
 	done: boolean; // task genuinely complete
@@ -2408,6 +2419,7 @@ function emptyProgress(): Progress {
 		agentSettled: 0,
 		lastEndWasProcessWait: false,
 		taskSettled: false,
+		sessionIdle: false,
 		running: false,
 		waitingOnProcess: false,
 		done: false,
@@ -2465,7 +2477,6 @@ function appendProgressLog(progress: Progress, text: string, separate = false): 
  * message's end, and the end of a run.
  */
 function parseEventLine(progress: Progress, raw: string): boolean {
-	if (progress.taskSettled) return false;
 	const line = raw.replace(/\r$/, "").trim();
 	if (!line.startsWith("{")) return false;
 	let event: Record<string, unknown>;
@@ -2474,6 +2485,32 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 	} catch {
 		return false; // partial trailing line, etc.
 	}
+	// Session-level events, also after the task settled: later messages (from
+	// anyone) make the agent work and settle again.
+	switch (event.type) {
+		case "agent_start":
+			progress.sessionIdle = false;
+			break;
+		case "agent_settled":
+			progress.sessionIdle = true;
+			break;
+		case "response": {
+			if (event.success !== true) break;
+			if (event.command === "get_session_stats") {
+				const totals = sessionTotalsOf(event.data);
+				if (totals) progress.sessionStats = { totals, idle: progress.sessionIdle };
+			} else if (event.command === "get_state") {
+				const model = (event.data as { model?: { provider?: unknown; id?: unknown } | null } | undefined)?.model;
+				if (model && typeof model.provider === "string" && typeof model.id === "string") {
+					progress.sessionModel = { provider: model.provider, id: model.id };
+				}
+			}
+			break;
+		}
+	}
+	// After the task, only a later settle matters: the agent is asked for its
+	// totals again (requestSubagentStatus).
+	if (progress.taskSettled) return event.type === "agent_settled";
 	let statusDue = false;
 	switch (event.type) {
 		case "turn_start":
@@ -2718,7 +2755,7 @@ function startProgressFollower(id: string, cached: TaskProgressCache): void {
 	});
 	const follower = { child, closed };
 	cached.follower = follower;
-	const requestsStatus = isOwnSession(meta);
+	const requestsStatus = startedHere(meta);
 	child.stdout?.on("data", (chunk: Buffer) => {
 		if (cached.follower === follower && taskProgressCache.get(id) === cached && feedTaskProgress(cached, chunk) && requestsStatus) {
 			void requestSubagentStatus(id);
@@ -2731,7 +2768,8 @@ function startProgressFollower(id: string, cached: TaskProgressCache): void {
 
 /**
  * Bring every subagent in a registry snapshot up to date (pollers). An agent
- * reference is followed only while it owes this pi an answer.
+ * started here is followed for its usage roll-up; a reference only while it
+ * owes this pi an answer.
  */
 async function syncTaskProgress(sessions: Array<{ id: string; state: string; transportError?: string }>): Promise<void> {
 	await Promise.all(
@@ -2739,7 +2777,7 @@ async function syncTaskProgress(sessions: Array<{ id: string; state: string; tra
 			.filter((session) => {
 				if (session.transportError) return false;
 				const meta = readMeta(session.id);
-				return meta?.kind === "subagent" && (isOwnSession(meta) || shouldDeliverSubagentCompletion(meta));
+				return meta?.kind === "subagent" && (startedHere(meta) || shouldDeliverSubagentCompletion(meta));
 			})
 			.map((session) => ensureTaskProgress(session.id, session.state)),
 	);
@@ -2792,8 +2830,8 @@ async function ensureTaskProgress(id: string, state?: string, atLeast?: number):
 				cached.complete = read.done;
 				if (!read.done && !finished) {
 					// One request covers everything this catch-up read brought in. Only
-					// this pi's own subagents are asked: a reference's owner does that.
-					if (statusDue && isOwnSession(readMeta(id))) void requestSubagentStatus(id);
+					// agents started here are asked: a reference's starter does that.
+					if (statusDue && startedHere(readMeta(id))) void requestSubagentStatus(id);
 					startProgressFollower(id, cached);
 				}
 			} catch {
@@ -2946,7 +2984,8 @@ async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: s
 		if ("error" in launched) return launched;
 		const meta: Meta = {
 			kind: "process",
-			owner: "self",
+			// babysit records the inherited $BABYSIT_SESSION_ID as the parent.
+			parent: ownSessionId ?? null,
 			...(remote ? { host } : {}),
 			babysitId,
 			name: opts.name ?? reservedId,
@@ -3008,9 +3047,8 @@ async function launchRegisteredSession(
 	host: string,
 	id: string,
 	bsArgs: string[],
-	env?: Record<string, string | undefined>,
 ): Promise<{ ok: true } | { error: string }> {
-	const r = await bs(bsArgs, { host, env });
+	const r = await bs(bsArgs, { host });
 	// Exit 255 from a remote host (over the tailnet) is a transport failure: the
 	// reply was lost, but the worker may have registered. The registry decides.
 	// Only a remote host has a transport; any other failure, including babysit reporting that the
@@ -3063,15 +3101,23 @@ function commandFor(host: string, command: string, id: string): string {
 // host, and babysit-app recognizes the session as a pi RPC agent.
 
 /**
- * Marks a pi started as a subagent, so its own pi-babysit installs the
- * self-reaper and enforces the limits handed to it (self-limits.ts).
+ * Marks a pi started as an agent by pi-babysit, so its own pi-babysit installs
+ * the self-reaper and enforces the limits handed to it (self-limits.ts). The
+ * name predates agents being independent; remote hosts read it as is.
  */
 export const SUBAGENT_ENV = "PI_BABYSIT_SUBAGENT";
+/** Idle grace handed to an agent (self-reap.ts). */
+const REAP_AFTER_ENV = "PI_BABYSIT_REAP_AFTER";
+/**
+ * Everything an agent is launched with (SUBAGENT_ENV, its idle grace, its
+ * limits). Each belongs to that agent alone: babysit invocations drop them,
+ * so an agent or process it starts never inherits its starter's values.
+ */
+export const AGENT_LAUNCH_ENV: readonly string[] = [SUBAGENT_ENV, REAP_AFTER_ENV, ...Object.values(LIMIT_ENV)];
 
 /**
- * The first line of a message from this pi to an agent it does not own (and of
- * the first task of an `owner: "user"` agent), so the receiver knows who wrote
- * it and where to answer.
+ * The first line of every message from this pi to an agent, the first task
+ * included, so the receiver knows who wrote it and where to answer.
  */
 export function senderLine(from: { title: string; host: string; session?: string }): string {
 	return `Message from agent ${JSON.stringify(from.title)} (host ${from.host}, session ${from.session ?? "none"}):`;
@@ -3083,16 +3129,15 @@ export function withSenderLine(text: string, sender: string): string {
 }
 
 /**
- * `babysit run` arguments and environment that launch an agent session: the
- * one launch path for both owners. `self` agents inherit this pi's babysit
- * session as their parent and get the subagent environment, which includes
- * the limits the agent enforces itself (its absolute timeout and budget, see
- * self-limits.ts); `user` agents get neither: `BABYSIT_SESSION_ID` is removed
- * from the invocation's environment, so babysit records no parent and the
- * session is a top-level agent.
+ * `babysit run` arguments that launch an agent session, the one launch path
+ * for every agent. Each gets the agent environment: the marker, its idle grace
+ * and the limits it enforces itself (its absolute timeout and budget, see
+ * self-limits.ts). babysit records this pi's session as its parent, unless
+ * `noParent` passes `--no-parent` (a top-level agent in babysit-app); that
+ * flag changes nothing else.
  */
 export function agentLaunchArguments(opts: {
-	owner: "self" | "user";
+	noParent?: boolean;
 	babysitId: string;
 	piBin: string;
 	piArgs: string[];
@@ -3100,33 +3145,31 @@ export function agentLaunchArguments(opts: {
 	idleTimeout?: string;
 	cwd?: string;
 	remote: boolean;
-	reapAfter?: string;
+	reapAfter: string;
 	budget?: SubagentBudget;
-}): { args: string[]; env: Record<string, string | undefined> } {
+}): string[] {
 	const args = ["run", "-d", "--no-tty", "--json", "--id", opts.babysitId];
+	if (opts.noParent) args.push("--no-parent");
 	if (opts.cwd !== undefined) args.push("--cwd", opts.cwd);
-	if (opts.owner === "self") {
-		pushEnvArgs(args, {
-			PI_BABYSIT_REAP_AFTER: opts.reapAfter,
-			...selfLimitsEnv({ timeoutMs: parseDurMs(opts.timeout) ?? undefined, budget: opts.budget }),
-			[SUBAGENT_ENV]: "1",
-			[SUBAGENT_DEPTH_ENV]: "1",
-		}, opts.remote);
-	}
+	pushEnvArgs(args, {
+		[REAP_AFTER_ENV]: opts.reapAfter,
+		...selfLimitsEnv({ timeoutMs: parseDurMs(opts.timeout) ?? undefined, budget: opts.budget }),
+		[SUBAGENT_ENV]: "1",
+	}, opts.remote);
 	args.push("--timeout", opts.timeout);
 	if (opts.idleTimeout && opts.idleTimeout !== "none") args.push("--idle-timeout", opts.idleTimeout);
 	args.push("--", opts.piBin, ...opts.piArgs);
-	return { args, env: opts.owner === "user" ? { BABYSIT_SESSION_ID: undefined } : {} };
+	return args;
 }
 
 interface SubagentOpts {
 	description: string;
 	name?: string;
 	task: string;
-	/** `self`: a subagent of this pi. `user`: a top-level agent the user owns. */
-	owner: "self" | "user";
-	/** Sender line that starts an `owner: "user"` agent's first task. */
-	sender?: string;
+	/** Start without a babysit parent (`babysit run --no-parent`). */
+	noParent?: boolean;
+	/** Sender line that starts the first task. */
+	sender: string;
 	model?: string;
 	tools?: string[];
 	/** Working directory; undefined means the host's default (the login home on remote hosts). */
@@ -3144,19 +3187,15 @@ interface SubagentOpts {
 async function spawnSubagent(
 	opts: SubagentOpts,
 ): Promise<{ id: string; model?: string } | { error: string }> {
-	const own = opts.owner === "self";
-	let reapAfter: string | undefined;
-	if (own) {
-		const requestedReapAfter = opts.reapAfter?.trim() ?? SUBAGENT_REAP_AFTER;
-		if (opts.reapAfter !== undefined && !["off", "none"].includes(requestedReapAfter.toLowerCase()) &&
-			parseDurationMs(requestedReapAfter) === null) {
-			return { error: "Invalid reapAfter: use a duration such as 30s or 5m, or none/off/0 to disable." };
-		}
-		// A zero duration disables reaping like "0". Hand the worker "none", which
-		// every pi-babysit version (including an older one on a remote host) reads as
-		// disabled rather than as "exit right after the first settle".
-		reapAfter = reapGraceMs(requestedReapAfter) === null ? "none" : requestedReapAfter;
+	const requestedReapAfter = opts.reapAfter?.trim() ?? SUBAGENT_REAP_AFTER;
+	if (opts.reapAfter !== undefined && !["off", "none"].includes(requestedReapAfter.toLowerCase()) &&
+		parseDurationMs(requestedReapAfter) === null) {
+		return { error: "Invalid reapAfter: use a duration such as 30s or 5m, or none/off/0 to disable." };
 	}
+	// A zero duration disables reaping like "0". Hand the agent "none", which
+	// every pi-babysit version (including an older one on a remote host) reads as
+	// disabled rather than as "exit right after the first settle".
+	const reapAfter = reapGraceMs(requestedReapAfter) === null ? "none" : requestedReapAfter;
 	validateProcessHost(opts.host);
 	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
 	const remote = host !== LOCAL_HOST;
@@ -3177,7 +3216,7 @@ async function spawnSubagent(
 	if (model) piArgs.push("--model", model);
 	const tools = opts.tools;
 	if (tools && tools.length > 0) piArgs.push("--tools", tools.join(","));
-	if (own) piArgs.push("--append-system-prompt", subagentGuidance(!tools || tools.includes("babysit_run")));
+	piArgs.push("--append-system-prompt", agentGuidance(!tools || tools.includes("babysit_run")));
 
 	const id = await reserveUniqueSessionId(opts.name);
 	const babysitId = newBabysitId(id);
@@ -3188,7 +3227,7 @@ async function spawnSubagent(
 	// The pi binary is a fact of the host: PI_BIN here, `pi` on its PATH elsewhere.
 	const piBin = remote ? "pi" : PI_BIN;
 	const launch = agentLaunchArguments({
-		owner: opts.owner,
+		noParent: opts.noParent,
 		babysitId,
 		piBin,
 		piArgs,
@@ -3203,7 +3242,7 @@ async function spawnSubagent(
 
 	let launched: Awaited<ReturnType<typeof launchRegisteredSession>>;
 	try {
-		launched = await launchRegisteredSession(host, babysitId, launch.args, launch.env);
+		launched = await launchRegisteredSession(host, babysitId, launch);
 	} finally {
 		reservedSessionIds.delete(id);
 	}
@@ -3215,7 +3254,8 @@ async function spawnSubagent(
 	// notification. The success path overwrites this with the full task meta.
 	const identity: Meta = {
 		kind: "subagent",
-		owner: opts.owner,
+		// babysit records the inherited $BABYSIT_SESSION_ID as the parent.
+		parent: opts.noParent ? null : ownSessionId ?? null,
 		...(remote ? { host } : {}),
 		babysitId,
 		name: opts.name ?? id,
@@ -3256,15 +3296,11 @@ async function spawnSubagent(
 		};
 	}
 	const resolvedModel = stateModel?.id;
-	// A subagent learns its deadline; a user's agent gets the task as a message
-	// from this agent, like any message to an agent this pi does not own.
-	const timeNote = own ? subagentTimeNote(deadlineAt, timeoutMs, Date.now()) : null;
-	const sent = await sendRpc(id, {
-		type: "prompt",
-		message: own
-			? timeNote ? `Task: ${opts.task}\n\n${timeNote}` : `Task: ${opts.task}`
-			: opts.sender ? withSenderLine(opts.task, opts.sender) : opts.task,
-	});
+	// The task is a message from this agent (its sender line first), and the
+	// agent learns its deadline.
+	const timeNote = subagentTimeNote(deadlineAt, timeoutMs, Date.now());
+	const message = withSenderLine(opts.task, opts.sender);
+	const sent = await sendRpc(id, { type: "prompt", message: timeNote ? `${message}\n\n${timeNote}` : message });
 	if ("error" in sent) {
 		await bs(["kill", "-s", id]);
 		return { error: `could not send task to subagent ${id}: ${sent.error}` };
@@ -3312,7 +3348,7 @@ async function spawnSubagent(
 		cwd: opts.cwd === undefined ? undefined : remote ? opts.cwd : path.resolve(opts.cwd),
 		startedAt: Date.now(),
 	});
-	if (own) void requestSubagentStatus(id);
+	if (startedHere(identity)) void requestSubagentStatus(id);
 	return { id, model: resolvedModel };
 }
 
@@ -3777,89 +3813,83 @@ async function waitForProcessWithLifecycle(
 	return terminateAttachedProcessAfterInterrupt(id);
 }
 
-export interface NestedUsage {
+/** An agent's cumulative session usage, as pi's RPC `get_session_stats` reports it. */
+export interface SessionTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+}
+
+/** The totals in a `get_session_stats` response's data, or undefined when malformed. */
+export function sessionTotalsOf(data: unknown): SessionTotals | undefined {
+	const stats = data as { tokens?: Record<string, unknown>; cost?: unknown } | undefined;
+	const tokens = stats?.tokens;
+	const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+	const input = number(tokens?.input);
+	const output = number(tokens?.output);
+	const cacheRead = number(tokens?.cacheRead);
+	const cacheWrite = number(tokens?.cacheWrite);
+	const cost = number(stats?.cost);
+	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined || cost === undefined) {
+		return undefined;
+	}
+	return { input, output, cacheRead, cacheWrite, cost };
+}
+
+/** The usage pi.appendUsage records for one charge. */
+export interface ChargedUsage {
 	input: number;
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
 	totalTokens: number;
-	cost: {
-		input: number;
-		output: number;
-		cacheRead: number;
-		cacheWrite: number;
-		total: number;
-	};
+	cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
 }
 
-export function usageFromProgress(progress: Progress): NestedUsage | undefined {
-	if (progress.modelCalls === 0) return undefined;
-	return {
-		input: progress.inputTokens,
-		output: progress.outputTokens,
-		cacheRead: progress.cacheReadTokens,
-		cacheWrite: progress.cacheWriteTokens,
-		totalTokens: progress.usageTokens,
-		cost: {
-			input: progress.inputCost,
-			output: progress.outputCost,
-			cacheRead: progress.cacheReadCost,
-			cacheWrite: progress.cacheWriteCost,
-			total: progress.cost,
-		},
-	};
+/** The record pi.appendUsage takes (pi's UsageRecord, absent from older pi typings). */
+interface UsageRecord {
+	kind: string;
+	provider: string;
+	model: string;
+	usage: ChargedUsage;
+	note?: string;
 }
 
-/** Charge one completed task exactly once, even across concurrent wait callers. */
-function claimOutcomeUsage(outcome: WaitOutcome): NestedUsage | undefined {
-	if (!outcome.progress || (outcome.kind !== "done" && outcome.kind !== "exited")) return undefined;
-	const usage = usageFromProgress(outcome.progress);
-	if (!usage) return undefined;
-	const meta = readMeta(outcome.id);
-	// Only this pi's own subagents work on its behalf; a reference's usage is not ours.
-	if (meta?.kind !== "subagent" || !isOwnSession(meta)) return undefined;
-	const offset = meta.promptOffset ?? 0;
-	if (meta.usageReportedOffset === offset) return undefined;
-
-	// `open(..., "wx")` is the cross-process compare-and-set. A resumed Pi
-	// session can briefly have overlapping extension processes; metadata alone
-	// would let both read the old value and charge the same nested usage.
-	const marker = path.join(metaDir(), `${outcome.id}.usage-${offset}.claimed`);
-	if (!claimFileOnce(marker, JSON.stringify({ pid: process.pid, claimedAt: Date.now() }))) {
-		return undefined;
-	}
-	meta.usageReportedOffset = offset;
-	writeMeta(outcome.id, meta); // compatibility/display hint; marker is authoritative
-	return usage;
+/**
+ * The increase from `charged` to `current`, or undefined when there is none.
+ * A field that went down (a session reset or replaced) counts as no increase,
+ * so nothing is ever charged twice or negatively. `get_session_stats` has no
+ * cost split, so the whole increase is the total.
+ */
+export function usageIncrease(current: SessionTotals, charged: SessionTotals | undefined): ChargedUsage | undefined {
+	const increase = (key: keyof SessionTotals) => Math.max(0, current[key] - (charged?.[key] ?? 0));
+	const input = increase("input");
+	const output = increase("output");
+	const cacheRead = increase("cacheRead");
+	const cacheWrite = increase("cacheWrite");
+	const cost = increase("cost");
+	const totalTokens = input + output + cacheRead + cacheWrite;
+	if (totalTokens === 0 && cost === 0) return undefined;
+	return { input, output, cacheRead, cacheWrite, totalTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } };
 }
 
-function sumNestedUsage(values: Array<NestedUsage | undefined>): NestedUsage | undefined {
-	const present = values.filter((value): value is NestedUsage => Boolean(value));
-	if (present.length === 0) return undefined;
-	return present.reduce<NestedUsage>(
-		(total, value) => ({
-			input: total.input + value.input,
-			output: total.output + value.output,
-			cacheRead: total.cacheRead + value.cacheRead,
-			cacheWrite: total.cacheWrite + value.cacheWrite,
-			totalTokens: total.totalTokens + value.totalTokens,
-			cost: {
-				input: total.cost.input + value.cost.input,
-				output: total.cost.output + value.cost.output,
-				cacheRead: total.cost.cacheRead + value.cost.cacheRead,
-				cacheWrite: total.cost.cacheWrite + value.cost.cacheWrite,
-				total: total.cost.total + value.cost.total,
-			},
-		}),
-		{
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-	);
+/**
+ * The totals to charge for an agent this pi started, from its observed
+ * progress: its latest stats taken while it was idle after a settle, or,
+ * once the agent has ended, its latest stats at all. Undefined while it is
+ * working or when nothing newer than the last charge was observed.
+ */
+export function usageChargeDue(
+	progress: Pick<Progress, "sessionStats">,
+	ended: boolean,
+	charged: SessionTotals | undefined,
+): { totals: SessionTotals; usage: ChargedUsage } | undefined {
+	const stats = progress.sessionStats;
+	if (!stats || (!stats.idle && !ended)) return undefined;
+	const usage = usageIncrease(stats.totals, charged);
+	return usage ? { totals: stats.totals, usage } : undefined;
 }
 
 // Wait for ONE subagent's current task. Completion = agent_settled without a
@@ -3873,10 +3903,9 @@ async function waitForTask(
 ): Promise<WaitOutcome> {
 	const t0 = Date.now();
 	const startMeta = readMeta(id);
-	const own = isOwnSession(startMeta);
 	// Only a reference that owes nothing from here (no message sent since it was
 	// adopted or last collected) can be idle with nothing to wait for.
-	let idleChecked = own || startMeta?.subagentCollectedOffset !== startMeta?.promptOffset;
+	let idleChecked = startedHere(startMeta) || startMeta?.subagentCollectedOffset !== startMeta?.promptOffset;
 
 	for (;;) {
 		const st = await statusOf(id);
@@ -3902,18 +3931,16 @@ async function waitForTask(
 				id,
 				kind: "done",
 				ok: completed.ok,
-				text: own
-					? `Subagent ${id} finished its task (${stats}).\n` +
-						`${subagentReuseHint(readMeta(id)?.reapAfter)} Follow-up: babysit_send { description: "Assign a follow-up task", id: "${id}" }, ` +
-						`or babysit_kill when done.\n\n${completed.body}`
-					: `Agent ${id} settled after your message (${stats}). Reply with babysit_send { description: "Reply to the agent", id: "${id}" }.\n\n${completed.body}`,
+				text: `Agent ${id} answered (${stats}).\n` +
+					// The idle grace is known for an agent this pi launched (with or without a parent).
+					`${startMeta?.reapAfter !== undefined ? `${subagentReuseHint(startMeta.reapAfter)} ` : ""}` +
+					`Follow up or reply with babysit_send { description: "Message the agent", id: "${id}", text }.\n\n${completed.body}`,
 				status: st,
 				progress: prog,
 			};
 		}
 
-		// An agent this pi does not own may be idle with nothing addressed to it
-		// from here; waiting for a settle that nobody will cause would never end.
+		// A reference may be idle with nothing addressed to it from here; waiting for a settle that nobody will cause would never end.
 		if (!idleChecked && st?.state === "running" && prog.agentStarts === 0) {
 			idleChecked = true;
 			if ((await agentStreaming(id))?.streaming === false) {
@@ -3937,7 +3964,7 @@ async function waitForTask(
 				kind: "exited",
 				ok: false,
 				text:
-					`Subagent ${id} EXITED before completing the task ` +
+					`Agent ${id} EXITED before completing the task ` +
 					`(state=${st?.state ?? "missing"}, exit_code=${st?.exit_code ?? "?"}, ${stats}).\n\n` +
 					diagnostic,
 				status: st,
@@ -3950,7 +3977,7 @@ async function waitForTask(
 			kind: "timeout",
 			ok: false,
 			text:
-				`⏱ wait timed out; subagent ${id} still ` +
+				`⏱ wait timed out; agent ${id} still ` +
 				`${prog.waitingOnProcess ? "waiting on a background process" : "working"} (${stats}).`,
 			status: st,
 			progress: prog,
@@ -4629,13 +4656,13 @@ export function tuiPiViolation(command: string): string | null {
 	if (use === "babysit-run-pi") {
 		return (
 			"Do not start pi with `babysit run` inside a command. Start an agent session with " +
-			'babysit_run { description, profile: "subagent", task, owner: "self" | "user", host? }: it is launched as `pi --mode rpc`, tracked, and can be checked, messaged, waited for and killed.'
+			'babysit_run { description, profile: "subagent", task, host? }: it is launched as `pi --mode rpc`, tracked, and can be checked, messaged, waited for and killed.'
 		);
 	}
 	if (use === "tui") {
 		return (
 			"This command starts an interactive (TUI) pi, which is forbidden: every agent session is `pi --mode rpc`. " +
-			'Start an agent with babysit_run { description, profile: "subagent", task, owner, host? }, or run pi one-shot with `--print`/`-p` or `--mode json`. ' +
+			'Start an agent with babysit_run { description, profile: "subagent", task, host? }, or run pi one-shot with `--print`/`-p` or `--mode json`. ' +
 			"Informational and management invocations (--help, --version, --list-models, install, update, list, config, auth, mcp, ...) are allowed."
 		);
 	}
@@ -4713,9 +4740,9 @@ export function prepareBabysitRunArguments(args: unknown): unknown {
 }
 
 /**
- * How `babysit_send` delivers text to an agent. An own subagent gets a new task
- * only once its current task settled. An agent this pi does not own has no task
- * of ours to protect: idle means a new prompt, streaming means steering.
+ * How `babysit_send` delivers text to an agent. An agent started here gets a
+ * new task only once its current task settled. A reference has no task of ours
+ * to protect: idle means a new prompt, streaming means steering.
  */
 export function resolveSubagentSendMode(
 	requested: "auto" | "steer" | "task",
@@ -4761,10 +4788,10 @@ export default function (pi: ExtensionAPI) {
 	const declaredToolErrors = new Set<string>();
 	const sessionRpcTails = new Map<string, Promise<void>>();
 	const steering = createSteeringTracker();
-	// A subagent's own pi-babysit installs the self-reaper and enforces the
+	// An agent's own pi-babysit installs the self-reaper and enforces the
 	// limits it was launched with (on every host), so launching one needs no
-	// extension path from the parent's machine and its limits hold after the
-	// parent is gone. Its self-steering interrupts a blocked babysit_wait like
+	// extension path from the starter's machine and its limits hold after the
+	// starter is gone. Its self-steering interrupts a blocked babysit_wait like
 	// any other steering.
 	if (process.env[SUBAGENT_ENV] === "1") {
 		installSelfReaper(pi);
@@ -4960,13 +4987,55 @@ export default function (pi: ExtensionAPI) {
 		);
 	}
 
+	/**
+	 * The usage roll-up: charge each agent started here to this pi session
+	 * (pi.appendUsage) whenever the poller sees it settle or end. The agent
+	 * reports its session totals, which include the agents it started, when it
+	 * is asked for its status after each settle (requestSubagentStatus); the
+	 * increase since the last charge is recorded. Usage after this pi ended, or
+	 * of an agent killed before it answered, is not charged to anyone.
+	 */
+	function chargeAgentUsage(sessions: BsSession[]): void {
+		// pi.appendUsage exists in newer pi versions only (the peer range starts at 1.0.0).
+		const appendUsage = (pi as ExtensionAPI & { appendUsage?: (record: UsageRecord) => void }).appendUsage?.bind(pi);
+		if (!appendUsage) return;
+		for (const session of sessions) {
+			if (session.transportError) continue;
+			const meta = readMeta(session.id);
+			if (meta?.kind !== "subagent" || !startedHere(meta)) continue;
+			const cached = taskProgressCache.get(session.id);
+			if (!cached) continue;
+			const due = usageChargeDue(cached.progress, session.state !== "running", meta.usageCharged);
+			if (!due) continue;
+			// `open(..., "wx")` is the cross-process compare-and-set: overlapping
+			// extension processes of a resumed pi session charge each total once.
+			const total = due.totals.input + due.totals.output + due.totals.cacheRead + due.totals.cacheWrite;
+			const marker = path.join(metaDir(), `${session.id}.usage-${total}-${due.totals.cost}.claimed`);
+			if (!claimFileOnce(marker, JSON.stringify({ pid: process.pid, claimedAt: Date.now() }))) continue;
+			const model = cached.progress.sessionModel;
+			try {
+				appendUsage({
+					kind: "subagent",
+					provider: model?.provider ?? "unknown",
+					model: model?.id ?? meta.model ?? "unknown",
+					usage: due.usage,
+					note: session.id,
+				});
+			} catch {
+				// A session that cannot record usage now (it is being replaced) is not charged.
+				continue;
+			}
+			writeMeta(session.id, { ...meta, usageCharged: due.totals });
+		}
+	}
+
 	async function notifySettledSubagents(
 		ctx: ExtensionContext,
 		snapshot?: BsSession[],
 	): Promise<void> {
 		if (shouldDeferCompletionNotification(ctx.isIdle())) return;
 		const sessions = snapshot ?? (await listSessions()).sessions;
-		const ready: Array<{ id: string; offset: number; state: string; summary: string; description?: string; own: boolean }> = [];
+		const ready: Array<{ id: string; offset: number; state: string; summary: string; description?: string }> = [];
 		for (const session of sessions) {
 			const meta = readMeta(session.id);
 			if (!shouldDeliverSubagentCompletion(meta)) continue;
@@ -4982,7 +5051,7 @@ export default function (pi: ExtensionAPI) {
 			const summary = progress.done
 				? `task settled; ${progress.turns} turns, ${progress.toolCallCount} tools, $${progress.cost.toFixed(4)}`
 				: `worker ${session.state} with exit code ${session.exit_code ?? "?"}; partial usage $${progress.cost.toFixed(4)}`;
-			ready.push({ id: session.id, offset, state: session.state, summary, description: meta.description, own: isOwnSession(meta) });
+			ready.push({ id: session.id, offset, state: session.state, summary, description: meta.description });
 		}
 		if (ready.length === 0 || shouldDeferCompletionNotification(ctx.isIdle())) return;
 
@@ -4993,28 +5062,14 @@ export default function (pi: ExtensionAPI) {
 		if (deliverable.length === 0) return;
 		const line = ({ id, summary, description }: (typeof deliverable)[number]) =>
 			`- ${id}${description ? ` (${summarizeNotificationCommand(description)})` : ""}: ${summary}`;
-		const own = deliverable.filter((entry) => entry.own);
-		const references = deliverable.filter((entry) => !entry.own);
-		const sections: string[] = [];
-		if (own.length > 0) {
-			sections.push(
-				`${own.length === 1 ? "A background subagent is" : `${own.length} background subagents are`} ready to collect:\n` +
-					own.map(line).join("\n") +
-					"\nCall babysit_wait now to retrieve the answer and charge nested usage before finishing the parent task.",
-			);
-		}
-		if (references.length > 0) {
-			// An agent this pi does not own owes nothing: its answer is optional to read.
-			sections.push(
-				`${references.length === 1 ? "An agent you messaged has" : `${references.length} agents you messaged have`} settled:\n` +
-					references.map(line).join("\n") +
-					"\nRead an answer with babysit_wait { description, id } if you need it.",
-			);
-		}
+		// No agent owes this pi anything: its answer is optional to read.
 		pi.sendMessage(
 			{
 				customType: "pi-babysit-subagent-ready",
-				content: sections.join("\n\n"),
+				content:
+					`${deliverable.length === 1 ? "An agent you started or messaged has" : `${deliverable.length} agents you started or messaged have`} settled:\n` +
+					deliverable.map(line).join("\n") +
+					"\nRead an answer with babysit_wait { description, id } if you need it.",
 				display: true,
 				details: { subagents: deliverable.map(({ id, state, description }) => ({ id, state, description })) },
 			},
@@ -5055,8 +5110,8 @@ export default function (pi: ExtensionAPI) {
 		// and a full fresh listing would contact every registry ever used.
 		const all = snapshot ?? (await listSessions({ poll: true })).sessions;
 		const links = getCapabilities().hyperlinks;
-		// The widget names this pi's own work, not the references it addresses.
-		const own = all.filter((session) => isOwnSession(readMeta(session.id)));
+		// The widget names the work started here, not the references it addresses.
+		const own = all.filter((session) => startedHere(readMeta(session.id)));
 		const items = activeSessions(own, (id) => readMeta(id)?.startedAt ?? 0).map((session): SessionWidgetItem => {
 			const meta = readMeta(session.id);
 			const host = session.host ?? meta?.host ?? LOCAL_HOST;
@@ -5139,6 +5194,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 		}
+		recordRootSession();
 		clearTaskProgress();
 		settledSessionIds.clear();
 		closeRegistryChannels();
@@ -5217,6 +5273,7 @@ export default function (pi: ExtensionAPI) {
 					session.state === "running" || session.transportError || !settledSessionIds.has(session.id),
 			);
 			await syncTaskProgress(snapshot);
+			chargeAgentUsage(snapshot);
 			await Promise.all([
 				notifyEndedProcesses(ctx, snapshot),
 				notifySettledSubagents(ctx, snapshot),
@@ -5308,24 +5365,24 @@ export default function (pi: ExtensionAPI) {
 		label: "Babysit: run",
 		description:
 			"Run a supervised shell command, or start a pi agent session (`pi --mode rpc`) with `profile: \"subagent\"`: " +
-			"owner \"self\" (default) is a reusable subagent of this pi; owner \"user\" is a top-level agent the user owns and controls in babysit-app. " +
+			"an independent agent that records this pi as its parent (`noParent: true` starts it top-level in babysit-app), " +
+			"bounded by its own timeout, idle reap and budget, never by this pi's lifetime. " +
 			"`host` runs either on any tailnet host. " +
 			"Use `foreground` for results needed now; otherwise long commands notify on exit. Full logs stay on disk. " +
 			"`returnPattern`/`returnLines` bound foreground output. Sessions support check, wait, send, and kill. " +
 			"A command must never start an interactive (TUI) pi or `babysit run ... pi`: use `--print`/`-p`/`--mode json` for one-shot pi, and this profile for agents.",
-		promptSnippet: "Run supervised commands or start pi agents (own subagents or user-owned top-level agents, any host); never a TUI pi",
+		promptSnippet: "Run supervised commands or start independent pi agents (any host); never a TUI pi",
 		promptGuidelines: [
 			"Use babysit_run for shell commands and give meaningful sessions a stable name; bundle tiny related read-only observations into one command.",
 			"Before work that takes more than a few minutes or needs a GPU (builds, test suites, renders, evaluations, subagents), run babysit_check { scope: \"hosts\" } and pick the host whose label and description fit the work and whose usage has room (load against CPU count, free memory and disk, GPU memory); respect descriptions such as \"Do not use\". If you stay local, say why in one sentence.",
-			"babysit_run commands default to a 60s execution timeout (subagents: 15m). Set a longer timeout for long-running work; timeout: none is allowed only for explicit background runs, never foreground or non-interactive runs.",
-			"Use babysit_run foreground mode for one process or subagent whose result is needed now; never issue sibling foreground runs in parallel. For parallel process checks, start background runs with continueAfterStart and collect them with one multi-session babysit_wait.",
+			"babysit_run commands default to a 60s execution timeout (agents: 15m, plus a 120s idle reap). Set a longer timeout for long-running work; for a process, timeout: none is allowed only for explicit background runs, never foreground or non-interactive runs. A long-lived agent (such as a team lead) takes timeout: \"none\" and reapAfter: \"none\".",
+			"Use babysit_run foreground mode for one process or agent whose result is needed now; never issue sibling foreground runs in parallel. For parallel process checks, start background runs with continueAfterStart and collect them with one multi-session babysit_wait.",
 			"Use returnPattern/returnLines for noisy commands. During edit/fix loops run targeted checks first and one full validation suite at the end instead of repeating every full gate.",
 			"After a background process starts, stop the turn for its automatic notification; never poll or sleep. Use continueAfterStart only for specific non-polling process work.",
 			"Inspect large logs with a narrow babysit_check pattern and maxBytes rather than broad tails.",
 			"Use retryOnWorkerDeath only once and only for idempotent commands; retries may duplicate side effects.",
-			"When you start a subagent, prefer foreground for one result needed now; every background subagent must be collected with babysit_wait before the parent task finishes. Size budgets above the worker's initial context and expected tool count; maxUsageTokens counts cumulative input/cache tokens and can overshoot by one in-flight model call.",
-			"Subagents cannot start subagents of their own.",
-			"Never start an interactive (TUI) pi from a command, and never start pi with `babysit run` inside a command. To start an agent the user owns and controls in babysit-app, use babysit_run { profile: \"subagent\", owner: \"user\", task, host? }; it is never collected, reaped or terminated on quit.",
+			"When you start an agent, prefer foreground for one answer needed now. A background agent's answer is optional: you are told when it settles, and babysit_wait reads it if you need it. Its usage is charged to you as it settles. Size budgets above the agent's initial context and expected tool count; maxUsageTokens counts cumulative input/cache tokens and can overshoot by one in-flight model call.",
+			"Never start an interactive (TUI) pi from a command, and never start pi with `babysit run` inside a command: start agents with babysit_run { profile: \"subagent\", task, host? }. An agent is never stopped because you end; add noParent: true only to start it top-level in babysit-app.",
 		],
 		prepareArguments(args) {
 			return prepareBabysitRunArguments(args) as never;
@@ -5352,11 +5409,10 @@ export default function (pi: ExtensionAPI) {
 			task: Type.Optional(
 				Type.String({ description: "The task for the subagent to perform (subagent profile)." }),
 			),
-			owner: Type.Optional(
-				StringEnum(["self", "user"] as const, {
+			noParent: Type.Optional(
+				Type.Boolean({
 					description:
-						"Subagent profile only. self (default): a subagent of this pi (parent = this pi; collected, budgeted, reaped, quit policy). " +
-						"user: a top-level agent the user owns and controls in babysit-app (no parent, default timeout none, never collected, budgeted, reaped or terminated on quit; no budgets or reapAfter). Its first task starts with your sender line.",
+						"Subagent profile only. true: babysit records no parent (`babysit run --no-parent`), so babysit-app shows the agent top-level. Nothing else changes: it is started, bounded and messaged like any agent.",
 				}),
 			),
 			model: Type.Optional(Type.String({ description: "Model override for the subagent, e.g. 'sonnet'." })),
@@ -5366,39 +5422,39 @@ export default function (pi: ExtensionAPI) {
 			maxCost: Type.Optional(
 				Type.Number({
 					exclusiveMinimum: 0,
-					description: "Subagent only: it steers itself to wrap up at this cumulative reported cost, then stops after the budget grace period.",
+					description: "Subagent profile only: per task, the agent steers itself to wrap up at this cumulative reported cost, then stops after the budget grace period.",
 				}),
 			),
 			maxTurns: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					description:
-						"Subagent only: observed turn threshold for steering it to wrap up. In-flight work can overshoot.",
+						"Subagent profile only: per-task turn threshold at which the agent steers itself to wrap up. In-flight work can overshoot.",
 				}),
 			),
 			maxToolCalls: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					description:
-						"Subagent only: observed tool-call threshold for steering it to wrap up. A parallel in-flight tool batch can overshoot.",
+						"Subagent profile only: per-task tool-call threshold at which the agent steers itself to wrap up. A parallel in-flight tool batch can overshoot.",
 				}),
 			),
 			maxUsageTokens: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					description:
-						"Subagent only: observed cumulative reported totalTokens threshold for steering it to wrap up.",
+						"Subagent profile only: per-task cumulative reported totalTokens threshold at which the agent steers itself to wrap up.",
 				}),
 			),
 			timeout: Type.Optional(
 				Type.String({
 					description:
-						"Absolute auto-kill after a positive duration (e.g. 60s, 10m). Default: 60s for processes, 15m for subagents. Explicit 'none' disables only for background runs; forbidden with foreground or in non-interactive mode. Zero/empty/off/never are invalid.",
+						"Absolute auto-kill after a positive duration (e.g. 60s, 10m). Default: 60s for processes, 15m for agents. Explicit 'none' disables it: for a process only in background runs (forbidden with foreground or in non-interactive mode); for an agent always (a foreground wait ends with its first answer). Zero/empty/off/never are invalid.",
 				}),
 			),
 			reapAfter: Type.Optional(
 				Type.String({
-					description: "Subagent only: stop the worker after this long in task-complete IDLE (e.g. 30s, 5m). Default 120s. none/off/0 disables; absolute timeout still applies. Follow-up tasks cancel the idle timer.",
+					description: "Subagent profile only: the agent stops itself after this long in task-complete IDLE (e.g. 30s, 5m). Default 120s. none/off/0 disables; absolute timeout still applies. Any new message cancels the idle timer.",
 				}),
 			),
 			idleTimeout: Type.Optional(
@@ -5460,22 +5516,18 @@ export default function (pi: ExtensionAPI) {
 			const announce = (id: string, kind: "process" | "subagent") =>
 				onUpdate?.({ content: [], details: { id, kind } });
 			const isSubagent = params.profile === "subagent";
-			const owner = params.owner ?? "self";
-			if (params.owner !== undefined && !isSubagent) {
+			if (params.noParent !== undefined && !isSubagent) {
 				return {
-					content: [{ type: "text", text: "`owner` applies only to profile 'subagent'." }],
+					content: [{ type: "text", text: "`noParent` applies only to profile 'subagent'." }],
 					isError: true,
 					details: {},
 				};
 			}
-			const forUser = isSubagent && owner === "user";
 			const waitsInline = !ctx.hasUI || params.foreground === true;
-			// A user's agent is owned by the user, not bounded by this call: its
-			// timeout defaults to none, and none is allowed even when the first task
-			// is waited for inline (the wait ends with the task, not the session).
-			const timeout = forUser
-				? resolveRunTimeout(params.timeout ?? "none", true, false)
-				: resolveRunTimeout(params.timeout, isSubagent, waitsInline);
+			// An agent is not bounded by this call: `none` is allowed even when its
+			// first task is waited for inline (the wait ends with the task, not the
+			// session).
+			const timeout = resolveRunTimeout(params.timeout, isSubagent, waitsInline && !isSubagent);
 			await requireBabysit();
 			validateProcessHost(params.host);
 			const host = params.host && params.host !== "local" ? params.host : undefined;
@@ -5508,16 +5560,6 @@ export default function (pi: ExtensionAPI) {
 			if (!isSubagent && hasBudget) {
 				return {
 					content: [{ type: "text", text: "Subagent budget parameters require profile 'subagent'." }],
-					isError: true,
-					details: {},
-				};
-			}
-			if (forUser && (hasBudget || params.reapAfter !== undefined)) {
-				return {
-					content: [{
-						type: "text",
-						text: "Budgets (maxCost, maxTurns, maxToolCalls, maxUsageTokens) and `reapAfter` apply only to owner \"self\": an owner \"user\" agent belongs to the user and is never budgeted or reaped.",
-					}],
 					isError: true,
 					details: {},
 				};
@@ -5563,16 +5605,6 @@ export default function (pi: ExtensionAPI) {
 			if (params.foreground && params.continueAfterStart) {
 				return {
 					content: [{ type: "text", text: "`foreground` and `continueAfterStart` are mutually exclusive." }],
-					isError: true,
-					details: {},
-				};
-			}
-
-			// Only subagent mode is limited: a subagent can still run processes.
-			const nesting = isSubagent ? planSubagentSpawn() : undefined;
-			if (nesting && !nesting.allowed) {
-				return {
-					content: [{ type: "text", text: nesting.error }],
 					isError: true,
 					details: {},
 				};
@@ -5723,13 +5755,13 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			// --- subagent mode ---
+			// --- agent mode ---
 			const res = await spawnSubagent({
 				description,
 				name: params.name,
 				task: params.task as string,
-				owner,
-				sender: forUser ? await senderIdentity(ctx) : undefined,
+				noParent: params.noParent === true,
+				sender: await senderIdentity(ctx),
 				model: params.model,
 				tools: params.tools,
 				// Like processes: Pi's cwd here, the login home on remote hosts.
@@ -5751,7 +5783,7 @@ export default function (pi: ExtensionAPI) {
 
 			if ("error" in res) {
 				return {
-					content: [{ type: "text", text: `Failed to ${forUser ? "start the agent" : "spawn subagent"}: ${res.error}` }],
+					content: [{ type: "text", text: `Failed to start the agent: ${res.error}` }],
 					isError: true,
 					details: {},
 				};
@@ -5760,76 +5792,46 @@ export default function (pi: ExtensionAPI) {
 			announce(res.id, "subagent");
 			armPolling();
 			await refreshStatus(ctx);
-			if (forUser && !params.foreground) {
-				const where = host ? ` on ${host}` : "";
-				return {
-					content: [
-						{
-							type: "text",
-							text:
-								`Agent started for the user (id: ${res.id})${where}${res.model ? ` [model: ${res.model}]` : ""}.\n` +
-								`Description: ${escapeCommandForDisplay(description)}\n` +
-								"It is a top-level agent the user owns (no parent; babysit-app gives the user full control). " +
-								`It is not terminated when this pi quits${timeout === "none" ? " and has no timeout" : ` (timeout ${timeout})`}, and you need not collect it. ` +
-								"Its first task carries your sender line, so it knows who wrote it.\n" +
-								`Answer (optional): babysit_wait { description: "Read the agent's answer", id: "${res.id}" } · ` +
-								`Message: babysit_send { description: "Message the agent", id: "${res.id}", text }`,
-						},
-					],
-					details: {
-						id: res.id,
-						kind: "subagent",
-						owner,
-						name: params.name ?? res.id,
-						model: res.model,
-						task: params.task,
-						description,
-						status: "started" satisfies DisplayStatus,
-					},
-				};
-			}
+			const agentDetails = {
+				id: res.id,
+				kind: "subagent",
+				...(params.noParent === true ? { noParent: true } : {}),
+				name: params.name ?? res.id,
+				model: res.model,
+				task: params.task,
+				description,
+			};
 			if (params.foreground || !ctx.hasUI) {
 				const outcome = await waitForTask(res.id, null, _signal);
 				collectSubagentOutcome(outcome);
-				const usage = claimOutcomeUsage(outcome);
 				if (ctx.hasUI) await refreshStatus(ctx);
 				return {
 					content: [{ type: "text", text: outcome.text }],
 					isError: !outcome.ok,
-					usage,
-					details: {
-						id: res.id,
-						kind: "subagent",
-						owner,
-						name: params.name ?? res.id,
-						model: res.model,
-						task: params.task,
-						description,
-						status: outcomeStatus(outcome),
-					},
+					details: { ...agentDetails, status: outcomeStatus(outcome) },
 				};
 			}
+			const reapAfter = readMeta(res.id)?.reapAfter;
+			const bounds = [
+				timeout === "none" ? "no timeout" : `timeout ${timeout}`,
+				reapAfter === undefined || reapGraceMs(reapAfter) === null ? "no idle reap" : `idle reap after ${reapAfter}`,
+				...(hasBudget ? ["its budget"] : []),
+			].join(", ");
 			return {
 				content: [
 					{
 						type: "text",
 						text:
-							`Subagent started (id: ${res.id})${res.model ? ` [model: ${res.model}]` : ""}.\n` +
-							`Description: ${escapeCommandForDisplay(description)}\nTask accepted — running in the background. You MUST collect it with babysit_wait before finishing the parent task; use foreground: true next time when no independent work is available.\n` +
+							`Agent started (id: ${res.id})${host ? ` on ${host}` : ""}${res.model ? ` [model: ${res.model}]` : ""}${params.noParent ? ", without a parent" : ""}.\n` +
+							`Description: ${escapeCommandForDisplay(description)}\n` +
+							`It works on its own and is bounded by ${bounds}; it is not stopped when you end. ` +
+							"You are told when it settles; reading its answer is optional.\n" +
 							`Progress: babysit_check { description: "Inspect agent progress", id: "${res.id}" } (only when inspection is needed)\n` +
-							`Collect:  babysit_wait  { description: "Collect the agent result", id: "${res.id}" }`,
+							`Answer:   babysit_wait { description: "Read the agent's answer", id: "${res.id}" } · ` +
+							`Message: babysit_send { description: "Message the agent", id: "${res.id}", text }`,
 					},
 				],
-				details: {
-					id: res.id,
-					kind: "subagent",
-					owner,
-					name: params.name ?? res.id,
-					model: res.model,
-					task: params.task,
-					description,
-					status: "started" satisfies DisplayStatus,
-				},
+				details: { ...agentDetails, status: "started" satisfies DisplayStatus },
 			};
 		},
 	});
@@ -5844,7 +5846,7 @@ export default function (pi: ExtensionAPI) {
 			"output, searches its log with `pattern`, " +
 			"or captures the rendered screen with `screen: true`; a subagent shows live progress " +
 			"(or raw log matches with `pattern`). Results are bounded by `lines` and clipped. " +
-			"`scope: \"agents\"` lists running pi agent sessions on every tailnet host (host, babysit id, title, owner, state); " +
+			"`scope: \"agents\"` lists running pi agent sessions on every tailnet host (host, babysit id, title, parent, state); " +
 			"`scope: \"hosts\"` lists this machine and every babysit host with its owner's label and description and current usage (CPU, memory, disk, GPU), to choose where to run. " +
 			"With `host` (or an id not tracked here), `id` is a babysit id on that host, so any session can be inspected. " +
 			"Do NOT poll this while merely waiting for a process to end — the exit notification is automatic.",
@@ -5856,7 +5858,7 @@ export default function (pi: ExtensionAPI) {
 			scope: Type.Optional(
 				StringEnum(["agents", "hosts"] as const, {
 					description:
-						"List mode only. agents: running pi agent sessions on every tailnet host (host, babysit id, title, owner, state), not only this pi session's. hosts: this machine and every babysit host with its owner's label and description and current CPU/memory/disk/GPU usage.",
+						"List mode only. agents: running pi agent sessions on every tailnet host (host, babysit id, title, parent, state), not only this pi session's. hosts: this machine and every babysit host with its owner's label and description and current CPU/memory/disk/GPU usage.",
 				}),
 			),
 			state: Type.Optional(
@@ -5952,8 +5954,7 @@ export default function (pi: ExtensionAPI) {
 					const ec = s.exit_code != null ? ` exit=${s.exit_code}` : "";
 					const what = escapeCommandForDisplay(sessionPreview(meta));
 					const preview = what.length > 60 ? `${what.slice(0, 57)}…` : what;
-					const owner = ownerOf(meta);
-					return `${s.id}  [${kind}${s.host ? ` host=${s.host}` : ""}${owner === "self" ? "" : ` owner=${owner}`}] ${s.transportError ? "unknown" : s.state}${ec}${flag}${preview ? `  — ${preview}` : ""}`;
+					return `${s.id}  [${kind}${s.host ? ` host=${s.host}` : ""}${startedHere(meta) ? "" : " reference"}] ${s.transportError ? "unknown" : s.state}${ec}${flag}${preview ? `  — ${preview}` : ""}`;
 				});
 				const hidden = sessions.length - selected.length;
 				const suffix = hidden > 0 ? `\n… ${hidden} session(s) hidden${revealHint}.` : "";
@@ -6103,12 +6104,12 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Send input to a babysit session. Process: `text` types a line into its stdin (PTY), " +
 			"`keys` presses named keys (Enter, Tab, Esc, Up/Down/Left/Right, C-c, F1…) — use with " +
-			"babysit_check { description, screen: true } to drive interactive programs. Subagent: `text` is " +
-			"STEERING while it works, or a NEW TASK after the current task settles (mode: auto/steer/task) — this " +
-			"is how you resume a finished subagent with full context. " +
-			"Any agent session can be messaged, on any host (`host` + its babysit id): an agent that is not your own subagent " +
-			"gets your text as a prompt when idle or steering while it works, after a sender line naming you; read its answer with babysit_wait.",
-		promptSnippet: "Send text/keys to a process, steering/follow-up tasks to a subagent, or a message to any agent on any host",
+			"babysit_check { description, screen: true } to drive interactive programs. Agent: `text` starts with a sender line naming you; " +
+			"to an agent you started it is STEERING while it works, or a NEW TASK after the current task settles (mode: auto/steer/task) — this " +
+			"is how you resume a finished agent with full context. " +
+			"Any agent session can be messaged, on any host (`host` + its babysit id): an agent you did not start " +
+			"gets your text as a prompt when idle or steering while it works; read its answer with babysit_wait if you need it.",
+		promptSnippet: "Send text/keys to a process, steering/follow-up tasks to an agent you started, or a message to any agent on any host",
 		parameters: Type.Object({
 			description: descriptionSchema,
 			id: Type.String({ description: "Session id." }),
@@ -6217,10 +6218,10 @@ export default function (pi: ExtensionAPI) {
 					details: {},
 				};
 			}
-			// A message to an agent this pi does not own says who wrote it; its own
-			// subagents get the text as is.
-			const reference = !isOwnSession(meta);
-			const text = reference ? withSenderLine(params.text, await senderIdentity(ctx)) : params.text;
+			// Every message says who wrote it. A reference (an agent this pi did not
+			// start) has no task of ours to protect or join (see below).
+			const reference = !startedHere(meta);
+			const text = withSenderLine(params.text, await senderIdentity(ctx));
 			let mode = params.mode ?? "auto";
 			let currentTaskDone: boolean | undefined;
 			if (mode === "auto" || mode === "task") {
@@ -6261,12 +6262,13 @@ export default function (pi: ExtensionAPI) {
 				}
 				mode = resolved.mode;
 			}
-			// A follow-up task runs inside the same worker lifetime, so it learns the
-			// remaining time; the worker does not warn a task that starts inside the
-			// warning window again (self-limits.ts).
+			// A follow-up task runs inside the same agent lifetime, so it learns the
+			// remaining time when this pi knows it (it launched the agent); the agent
+			// does not warn a task that starts inside the warning window again
+			// (self-limits.ts).
 			const taskStartedAt = Date.now();
 			const deadlineAt = subagentDeadline(meta);
-			const timeNote = mode === "task" && !reference ? subagentTimeNote(deadlineAt, meta.timeoutMs, taskStartedAt) : null;
+			const timeNote = mode === "task" ? subagentTimeNote(deadlineAt, meta.timeoutMs, taskStartedAt) : null;
 			const cmd =
 				mode === "steer"
 					? { type: "steer", message: text }
@@ -6287,11 +6289,11 @@ export default function (pi: ExtensionAPI) {
 					details: { mode },
 				};
 			}
-			// A message to an agent this pi does not own opens an answer window
-			// whether it arrives as a prompt or as steering: the reply this pi waits
-			// for starts after it, never at an earlier settle (someone else's work).
-			// So does steering to an own subagent whose task is done: the run it
-			// joins was started by someone else (the user in babysit-app, another pi).
+			// A message to a reference opens an answer window whether it arrives as
+			// a prompt or as steering: the reply this pi waits for starts after it,
+			// never at an earlier settle (someone else's work). So does steering to
+			// an agent started here whose task is done: the run it joins was started
+			// by someone else (the user in babysit-app, another agent).
 			if (mode === "task" || reference || currentTaskDone === true) {
 				// New task → new bookkeeping window, so check/wait track THIS task.
 				// Keep every session field and reset only the per-task ones, so a
@@ -6303,9 +6305,8 @@ export default function (pi: ExtensionAPI) {
 					// Start after the prompt-acceptance response. This excludes a
 					// preceding run that settled between `send` and RPC acceptance.
 					promptOffset: resp.offset,
-					// Each follow-up task receives fresh usage-accounting and collection
-					// windows (keyed by promptOffset); the worker resets its own budget.
-					usageReportedOffset: undefined,
+					// Each follow-up task receives fresh collection windows (keyed by
+					// promptOffset); the agent resets its own budget.
 					subagentCollectedOffset: undefined,
 					subagentNotifiedOffset: undefined,
 				});
@@ -6319,10 +6320,10 @@ export default function (pi: ExtensionAPI) {
 						type: "text",
 						text:
 							reference
-								? `Message ${mode === "steer" ? "queued as steering (the agent is busy)" : "sent"} to ${params.id} — read its answer with babysit_wait.`
+								? `Message ${mode === "steer" ? "queued as steering (the agent is busy)" : "sent"} to ${params.id} — you are told when it settles; read its answer with babysit_wait if you need it.`
 								: mode === "steer"
 									? `Steering queued for ${params.id} (delivered between turns; a babysit_wait it is blocked in returns early).`
-									: `New task started on ${params.id} — wait for it with babysit_wait.`,
+									: `New task started on ${params.id} — you are told when it settles; read its answer with babysit_wait if you need it.`,
 					},
 				],
 				details: { mode, kind: "subagent" },
@@ -6452,11 +6453,9 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 					collectSubagentOutcome(r);
-					const usage = claimOutcomeUsage(r);
 					return {
 						content: [{ type: "text", text: r.text }],
 						isError: !r.ok,
-						usage,
 						details: {
 							status: r.status,
 							progress: r.progress,
@@ -6477,7 +6476,6 @@ export default function (pi: ExtensionAPI) {
 					const stillRunning = results.filter(steeringInterrupted).map((r) => r.id);
 					const ok = results.every((r) => r.ok || steeringInterrupted(r));
 					results.forEach(collectSubagentOutcome);
-					const usage = sumNestedUsage(results.map(claimOutcomeUsage));
 					const body = results
 						.map((result) =>
 							steeringInterrupted(result)
@@ -6496,7 +6494,6 @@ export default function (pi: ExtensionAPI) {
 							},
 						],
 						isError: !ok,
-						usage,
 						details: {
 							results: results.map((r) => ({ id: r.id, kind: r.kind, ok: r.ok })),
 							...(stillRunning.length ? { steeringPending: true } : {}),
@@ -6538,7 +6535,6 @@ export default function (pi: ExtensionAPI) {
 					const reported = [first, ...alsoFinished];
 					const others = ids.filter((i) => !reported.some((outcome) => outcome.id === i));
 					reported.forEach(collectSubagentOutcome);
-					const usage = sumNestedUsage(reported.map(claimOutcomeUsage));
 					return {
 						content: [
 							{
@@ -6554,7 +6550,6 @@ export default function (pi: ExtensionAPI) {
 							},
 						],
 						isError: !reported.every((outcome) => outcome.ok),
-						usage,
 						details: {
 							first: { id: first.id, kind: first.kind, ok: first.ok },
 							...(alsoFinished.length
@@ -6580,7 +6575,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Babysit: kill",
 		description:
 			"Terminate a babysit session (process or agent), or with id \"self\" end this pi session itself once the current reply is delivered. " +
-			"With `host` (or an id not tracked here), `id` is a babysit id on that host: an explicit kill is the only way a session this pi does not own is ever terminated.",
+			"With `host` (or an id not tracked here), `id` is a babysit id on that host: an explicit kill is the only way a session this pi did not start is ever terminated.",
 		promptSnippet: "Terminate a babysit session, or end this one (self)",
 		promptGuidelines: [
 			ownSessionId

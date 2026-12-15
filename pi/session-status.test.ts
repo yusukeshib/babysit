@@ -15,11 +15,12 @@ test("TUI session widget lists the active sessions, links their ids when support
 	const localId = "process'quoted";
 	const agentId = "local-agent";
 	const remoteId = "remote-process";
-	const namespace = "pi/status-test";
+	// Sessions this pi (babysit session pi-status) started: the widget lists those.
+const parent = "pi-status";
 	for (const [id, value] of [
-		[localId, { kind: "process", description: "Build locally", namespace }],
-		[agentId, { kind: "subagent", task: "Legacy agent task", namespace }],
-		[remoteId, { kind: "process", description: "Remote build", host: "user@server", namespace, babysitId: "remote-it's" }],
+		[localId, { kind: "process", description: "Build locally", parent }],
+		[agentId, { kind: "subagent", task: "Legacy agent task", parent }],
+		[remoteId, { kind: "process", description: "Remote build", host: "user@server", parent, babysitId: "remote-it's" }],
 	] as const) writeFileSync(path.join(meta, `${id}.json`), JSON.stringify(value));
 	writeFileSync(state, JSON.stringify({ calls: [] }));
 	writeFileSync(cli, `#!/usr/bin/env bun
@@ -101,7 +102,7 @@ assert.equal(widgets.length,2);
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0", FAKE_LOG_STATE: state },
+			env: { ...process.env, BABYSIT_SESSION_ID: parent, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0", FAKE_LOG_STATE: state },
 			encoding: "utf8", timeout: 20_000,
 		});
 		expect(result.status, result.stdout + result.stderr).toBe(0);

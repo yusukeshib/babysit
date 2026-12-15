@@ -30,12 +30,12 @@ assert.equal(commands('kill').length, killsBefore);
 const badHost = await call('check', { id: 'build', host: '--help' });
 assert(badHost.isError && /Invalid host/.test(text(badHost)), JSON.stringify(badHost));
 
-// An untracked session on another host is adopted as a foreign reference.
+// An untracked session on another host is adopted as a reference, with its registry parent.
 const foreign = await call('check', { id: 'other-proc', host: 'ts://alpha' });
 assert(!foreign.isError, JSON.stringify(foreign));
 assert.deepEqual(
-  { kind: meta('other-proc').kind, owner: meta('other-proc').owner, host: meta('other-proc').host, babysitId: meta('other-proc').babysitId, notified: meta('other-proc').notified, description: meta('other-proc').description },
-  { kind: 'process', owner: 'foreign', host: 'ts://alpha', babysitId: 'other-proc', notified: true, description: 'Other build' },
+  { kind: meta('other-proc').kind, parent: meta('other-proc').parent, host: meta('other-proc').host, babysitId: meta('other-proc').babysitId, notified: meta('other-proc').notified, description: meta('other-proc').description },
+  { kind: 'process', parent: 'x', host: 'ts://alpha', babysitId: 'other-proc', notified: true, description: 'Other build' },
 );
 assert(commands('log').some((c) => c.host === 'ts://alpha' && c.args.includes('other-proc')), 'the log came from the session host');
 
@@ -43,13 +43,14 @@ assert(commands('log').some((c) => c.host === 'ts://alpha' && c.args.includes('o
 const agent = await call('check', { id: 'other-agent' });
 assert(!agent.isError, JSON.stringify(agent));
 assert.equal(meta('other-agent').kind, 'subagent');
-assert.equal(meta('other-agent').owner, 'foreign');
+assert.equal(meta('other-agent').parent, null);
 assert.equal(meta('other-agent').promptOffset, Buffer.byteLength(read().logs['other-agent']));
 assert.equal(meta('other-agent').subagentCollectedOffset, meta('other-agent').promptOffset);
 
-// The default listing shows references with their owner.
+// The default listing marks references; sessions started here are not marked.
 const listed = await call('check', { state: 'all' });
-assert.match(text(listed), /other-proc +\\[process host=ts:\\/\\/alpha owner=foreign\\]/);
+assert.match(text(listed), /other-proc +\\[process host=ts:\\/\\/alpha reference\\]/);
+assert.match(text(listed), /build +\\[process\\] /);
 
 // Explicit kill reaches a reference (and only then).
 const killed = await call('kill', { id: 'other-proc', host: 'ts://alpha' });
