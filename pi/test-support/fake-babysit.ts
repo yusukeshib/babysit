@@ -17,7 +17,10 @@ import { spawnSync } from "node:child_process";
  * - `status -s ID --json` reports the record with `output_bytes` (log size).
  * - `list --all-hosts --json` prints every host's records with a `host` field;
  *   `listErrors` (host labels) are reported on stderr with exit 1, like babysit.
- * - `logs[babysitId]`: log text (default "output of <id>").
+ * - `logs[babysitId]`: log text (default "output of <id>"). `--since` reads
+ *   honor `--until` and `--skip-json` (top-level K=V rules, complete lines
+ *   become babysit's length markers); `--timestamps` returns
+ *   `timestamps[babysitId]` rows `[start, length, ms]` overlapping the range.
  * - `run`: `{ code, stderr, record? }` makes `run -d` fail; `record` is
  *   registered first (babysit keeps a record of a command that could not
  *   start).
@@ -164,7 +167,21 @@ if (command === 'log') {
 	}
 	const bytes = Buffer.from(text);
 	const since = Math.max(0, Number(flagValue('--since') ?? 0) || 0);
-	if (before.includes('--json')) { console.log(JSON.stringify({ text: bytes.subarray(since).toString(), offset: bytes.length, done: session.state !== 'running' })); process.exit(0); }
+	if (before.includes('--json')) {
+		let end = bytes.length;
+		const until = flagValue('--until');
+		if (until !== undefined) { const lf = bytes.indexOf(10, Math.max(0, Number(until) - 1)); end = Number(until) <= since ? since : lf < 0 ? bytes.length : lf + 1; }
+		let out = bytes.subarray(since, end).toString();
+		const rules = before.flatMap((arg, i) => arg === '--skip-json' ? [Object.fromEntries(before[i + 1].split(',').map((kv) => kv.split('=')))] : []);
+		if (rules.length) {
+			const parts = out.split('\\n');
+			const tail = parts.pop();
+			out = parts.map((line) => { let event; try { event = JSON.parse(line); } catch { return line; } return rules.some((rule) => Object.entries(rule).every(([k, v]) => event[k] === v)) ? '\\x1b_babysit-skip:' + (Buffer.byteLength(line) + 1) + '\\x1b\\\\' : line; }).map((line) => line + '\\n').join('') + tail;
+		}
+		const timestamps = before.includes('--timestamps') ? (read().timestamps?.[id] ?? []).filter(([start, length]) => start + length > since && start < end) : undefined;
+		console.log(JSON.stringify({ text: out, offset: end, done: session.state !== 'running', ...(timestamps ? { timestamps } : {}) }));
+		process.exit(0);
+	}
 	if (before.includes('--follow')) { process.stdout.write(bytes.subarray(since), () => process.exit(0)); await new Promise(() => {}); }
 	const split = read().splitLogAt;
 	if (split === undefined) { process.stdout.write(bytes); process.exit(0); }
