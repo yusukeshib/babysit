@@ -9,6 +9,12 @@
 //! NEVER reads the environment to discover its state root: the embedder passes
 //! it in via [`Babysit::new`]. The CLI always uses `~/.babysit`
 //! ([`Babysit::from_home`]); tests isolate it with a temporary `$HOME`.
+//!
+//! The socket directory does come from `$HOME` (through `directories`), on
+//! purpose: tests and separate users of one account isolate sockets the same
+//! way as the CLI's root, and `serve.sock` is not keyed by the root. So every
+//! process that shares a root must see the same `$HOME`; a client with a
+//! different one computes other socket paths and finds no worker.
 
 use anyhow::{Context, Result};
 use directories::BaseDirs;
@@ -38,8 +44,9 @@ pub struct Babysit {
 
 impl Babysit {
     /// Open a context rooted at `root`. Per-session state lives under
-    /// `<root>/sessions/<id>/`. This is the explicit, env-free constructor that
-    /// embedders use.
+    /// `<root>/sessions/<id>/`. This is the explicit constructor that
+    /// embedders use: the root never comes from the environment, but the
+    /// socket directory does come from `$HOME` (see the module docs).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let uid = nix::unistd::Uid::effective().as_raw();
         let sockets = BaseDirs::new()
