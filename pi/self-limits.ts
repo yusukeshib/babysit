@@ -10,7 +10,10 @@
  *   - A task starts with a prompt (a run started by a user message). Its
  *     counters are reset then; steering, follow-ups, retries and process-exit
  *     notifications belong to the running task. The task ends at its first
- *     `agent_settled` that does not park on a background process.
+ *     `agent_settled` that neither parks on a background process nor ends an
+ *     aborted run. An aborted run (an Esc, a compaction, another client's
+ *     `abort`) interrupts the task: whatever run starts next, whoever started
+ *     it, continues the same task with the same counters.
  *   - Turns count `turn_start`, tool calls `tool_execution_start`, cost and
  *     usage tokens each assistant `message_end` with usage: the same events the
  *     starter counts in an agent's log, so check/wait show the same numbers.
@@ -220,6 +223,8 @@ export function installSelfLimits(
 
 	let usage: BudgetUsage = { cost: 0, turns: 0, toolCallCount: 0, usageTokens: 0 };
 	let taskActive = false;
+	/** The active task's latest run was aborted; the next run continues it. */
+	let interrupted = false;
 	let lastEndWasParked = false;
 	let softWarned = false;
 	let hardReason: string | undefined;
@@ -264,6 +269,7 @@ export function installSelfLimits(
 
 	function stopTask(): void {
 		taskActive = false;
+		interrupted = false;
 		hardTimer?.cancel();
 		hardTimer = undefined;
 	}
@@ -315,7 +321,12 @@ export function installSelfLimits(
 	pi.on("before_agent_start", (event, ctx) => {
 		remember(ctx);
 		// A run started by a custom message (a process-exit notification) resumes
-		// the current task; a prompt starts a new one.
+		// the current task, as does any run after an interruption; otherwise a
+		// prompt starts a new one.
+		if (taskActive && interrupted) {
+			interrupted = false;
+			return;
+		}
 		if ((event as { messageType?: string }).messageType === "custom") return;
 		stopTask();
 		taskActive = true;
@@ -357,8 +368,13 @@ export function installSelfLimits(
 		lastEndWasParked = isParked((event as { messages?: Parameters<typeof isParked>[0] }).messages);
 	});
 
-	pi.on("agent_settled", (_event, ctx) => {
+	pi.on("agent_settled", (event, ctx) => {
 		remember(ctx);
+		// An aborted run interrupts the task; it does not end it.
+		if ((event as { aborted?: boolean } | undefined)?.aborted === true) {
+			if (taskActive) interrupted = true;
+			return;
+		}
 		// A settle that only parks on a background process does not end the task.
 		if (!lastEndWasParked) stopTask();
 	});

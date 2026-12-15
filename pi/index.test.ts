@@ -48,6 +48,8 @@ import extension, {
 	ROOT_SESSION_FILE,
 	processRuntime,
 	parseEvents,
+	interruptionNote,
+	unfinishedTaskState,
 	parseRpcResponseBytes,
 	prepareBabysitRunArguments,
 	persistedSession,
@@ -907,6 +909,91 @@ test("self-reaper exits an already-idle RPC worker when its grace elapses", () =
 	expect(child.status, child.stderr).toBe(0);
 });
 
+test("self-reaper pauses while compacting and reaps an agent still idle after it", () => {
+	const script = `
+		process.env.PI_BABYSIT_REAP_AFTER = "50ms";
+		const { default: installReaper } = await import("./self-reap.ts");
+		const handlers = new Map();
+		installReaper({ on: (name, handler) => handlers.set(name, handler) });
+		let over = false;
+		const exit = process.exit.bind(process);
+		process.exit = (code) => exit(over ? code : 43);
+		// compact_context: the run is aborted, then the session compacts.
+		handlers.get("agent_end")({ messages: [] });
+		handlers.get("agent_settled")({ aborted: true });
+		handlers.get("session_before_compact")({});
+		setTimeout(() => {
+			over = true;
+			handlers.get("session_compact")({});
+		}, 200);
+		setTimeout(() => process.exit(42), 600);
+	`;
+	const child = spawnSync("bun", ["--eval", script], {
+		cwd: path.dirname(import.meta.path),
+		encoding: "utf8",
+	});
+	expect(child.status, child.stderr).toBe(0);
+});
+
+test("an aborted run interrupts the task; the first settle that is not aborted ends it", () => {
+	const log = (events: unknown[]) => events.map((event) => JSON.stringify(event)).join("\n");
+	const first = [
+		{ type: "agent_start" },
+		{ type: "message_end", message: { role: "user", content: [{ type: "text", text: "Message from agent \"lead\" (host h, session s):\n\ntask" }] } },
+		{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Let me pull the files." }] } },
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled", aborted: true },
+	];
+	const interrupted = parseEvents(log(first));
+	expect(interrupted).toMatchObject({ done: false, taskSettled: false, interrupted: true, interruptions: 1, running: false, resumedBy: [] });
+	expect(unfinishedTaskState(interrupted)).toStartWith("interrupted:");
+
+	// A compaction after the abort (compact_context).
+	const compacting = parseEvents(log([...first, { type: "compaction_start", reason: "manual" }]));
+	expect(compacting).toMatchObject({ done: false, interrupted: true, compacting: true });
+	expect(unfinishedTaskState(compacting)).toStartWith("compacting after an interruption");
+
+	// Someone else's prompt resumes the task: it is the same task.
+	const resumed = [
+		...first,
+		{ type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+		{ type: "agent_start" },
+		{ type: "message_end", message: { role: "user", content: [{ type: "text", text: "what is the status?\nsecond line" }] } },
+	];
+	const working = parseEvents(log(resumed));
+	expect(working).toMatchObject({ done: false, running: true, interrupted: false, interruptions: 1, resumedBy: ["what is the status?"] });
+	expect(unfinishedTaskState(working)).toBe("working after 1 interruption");
+
+	const done = parseEvents(log([
+		...resumed,
+		{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "status answer" }] } },
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled", aborted: false },
+		// Later runs belong to later messages.
+		{ type: "agent_start" },
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled", aborted: true },
+	]));
+	expect(done).toMatchObject({ done: true, taskSettled: true, interruptions: 1, finalText: "status answer" });
+	expect(interruptionNote(done)).toBe("after 1 interruption; resumed by: \"what is the status?\"");
+	expect(done.firstMessageLine).toStartWith("Message from agent");
+
+	// A run resumed by a custom message (a process-exit notification) is named by its type.
+	const byCustom = parseEvents(log([
+		...first,
+		{ type: "agent_start" },
+		{ type: "message_end", message: { role: "custom", customType: "pi-babysit-process-end", content: "exited" } },
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled", aborted: true },
+		{ type: "agent_start" },
+		{ type: "agent_end", messages: [] },
+		{ type: "agent_settled" },
+	]));
+	expect(byCustom).toMatchObject({ done: true, interruptions: 2 });
+	expect(interruptionNote(byCustom)).toBe("after 2 interruptions; resumed by: \"(pi-babysit-process-end message)\"");
+	expect(interruptionNote(parseEvents(log([{ type: "agent_start" }, { type: "agent_end", messages: [] }, { type: "agent_settled" }])))).toBeUndefined();
+});
+
 test("RPC logs track parked, resumed, and failed RPC state", () => {
 	const parkedEnd = {
 		type: "agent_end",
@@ -999,6 +1086,14 @@ test("new subagent tasks require a confirmed settled worker", () => {
 	expect(resolveSubagentSendMode("task", undefined, undefined)).toEqual({ error: "unknown" });
 	expect(resolveSubagentSendMode("task", false, false)).toEqual({ error: "unsettled" });
 	expect(resolveSubagentSendMode("task", false, true)).toEqual({ mode: "task" });
+	// An interrupted task (an aborted run, the agent idle): auto resumes it with a
+	// prompt (steering would only queue); a new task is refused. While it streams
+	// again, auto steers.
+	expect(resolveSubagentSendMode("auto", false, false, false, true)).toEqual({ mode: "resume" });
+	expect(resolveSubagentSendMode("task", false, false, false, true)).toEqual({ error: "interrupted" });
+	expect(resolveSubagentSendMode("steer", false, false, false, true)).toEqual({ mode: "steer" });
+	expect(resolveSubagentSendMode("auto", true, false, false, true)).toEqual({ mode: "steer" });
+	expect(resolveSubagentSendMode("auto", false, false, true, true)).toEqual({ mode: "task" });
 	// An agent this pi does not own: idle means a prompt, streaming means steering,
 	// whatever its task state (it is not ours to protect).
 	expect(resolveSubagentSendMode("auto", false, false, true)).toEqual({ mode: "task" });

@@ -200,6 +200,36 @@ test("a parked task stays under its budget until it really settles", () => {
 	expect(h.exits).toEqual([BUDGET_EXIT_CODE]);
 });
 
+test("an aborted run interrupts the task: the next run, whoever started it, continues it with the same counters", () => {
+	const h = harness({ budget: { maxTurns: 5 } });
+	h.prompt();
+	h.emit("turn_start");
+	h.emit("turn_start");
+	// An Esc (or a compaction) aborts the run.
+	h.emit("agent_end", { messages: [] });
+	h.emit("agent_settled", { aborted: true });
+	// The re-sent prompt (or the compaction's continuation) continues the task.
+	h.prompt();
+	for (let i = 0; i < 3; i++) h.emit("turn_start");
+	expect(h.steered.map((s) => s.limit)).toEqual(["budget-soft", "budget-hard"]);
+	h.advance(SUBAGENT_BUDGET_GRACE_MS + 10);
+	expect(h.exits).toEqual([BUDGET_EXIT_CODE]);
+
+	// The first settle that is not aborted ends the task; the next prompt starts fresh.
+	const g = harness({ budget: { maxTurns: 3 } });
+	g.prompt();
+	g.emit("turn_start");
+	g.emit("turn_start");
+	g.emit("agent_end", { messages: [] });
+	g.emit("agent_settled", { aborted: true });
+	g.prompt();
+	g.settle();
+	g.prompt();
+	g.emit("turn_start");
+	g.emit("turn_start");
+	expect(g.steered).toEqual([]);
+});
+
 test("a running task is warned once at 80% of the timeout; a task starting later is not", () => {
 	const timeoutMs = 10 * 60_000;
 	const h = harness({ timeoutMs }, 1_000_000);
