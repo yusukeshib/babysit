@@ -136,16 +136,55 @@ machines address it (`ts://<name>`, as `babysit hosts` lists it). pi-babysit
 uses it in `babysit://` links to sessions on this machine, so the links work
 wherever they are opened; without it they name `local`.
 
-### Host labels
+### Host labels and descriptions
 
 A host is addressed by its `ts://<name>` (the tailnet node name), which is an
-identifier. `babysit host-label "Work Mac"` gives this machine a label: a
-human-readable name for people and for telling an agent which machine you
-mean. The host keeps it itself (`~/.babysit/host-label`), so every client
-that asks sees the same label: `babysit hosts` shows it in a `LABEL` column
-(`--json`: `label`, null without one, when the host could not be probed or
-runs a babysit older than 0.40.0), and `babysit tailnet status --json` has
-this machine's as `label`. `babysit host-label` prints it, `--clear` removes
-it, and `--host ts://<name>` sets or shows another host's. Labels are for
-display; commands still take the host (`--host ts://<name>`). The label is
-normalized as a session title is (one line, at most 200 characters).
+identifier. Each host can also carry two lines of text about itself, so people
+and agents can tell hosts apart and choose one by more than its name:
+
+- a **label**: a human-readable name for people and for telling an agent which
+  machine you mean ("Work Mac");
+- a **description**: what the host is for and how it may be used ("T4 GPU; GPU
+  builds and tests").
+
+```sh
+babysit host-label "Work Mac"                                  # this host
+babysit host-description "T4 GPU; GPU builds and tests"       # this host
+babysit --host ts://devbox-04 host-description "Shared; no long jobs"
+babysit host-description              # print it
+babysit host-description --clear      # remove it
+```
+
+The host keeps them itself (`~/.babysit/host-label`,
+`~/.babysit/host-description`), so every client that asks sees the same, and
+they are read on every request, so no restart is needed. Both are normalized
+as a session title is (one line, at most 200 characters); `--json` prints
+`{"label": …}` / `{"description": …}`. `babysit hosts` shows them in the LABEL
+and DESCRIPTION columns (`--json`: `label` and `description`, null without
+one, when the host could not be probed, or when it runs a babysit older than
+0.40.0 for labels or 0.41.0 for descriptions), and `babysit tailnet status
+--json` has this machine's. Commands still take the host (`--host
+ts://<name>`).
+
+### Usage
+
+`babysit hosts --usage` also asks every reachable host for a snapshot of its
+specs and current usage, printed as an indented line under each host:
+
+```
+HOST                LABEL   ADDRESS          STATUS               DESCRIPTION
+ts://yusuke-t4      T4 box  100.116.113.22   ok (babysit 0.41.0)  T4 GPU; GPU builds and tests
+    Linux (Ubuntu 22.04) x86_64 · cpu 3% of 4 (load 0.10) · mem 2.1/15.6 GiB · disk 80.0 GiB free of 193.7 GiB · gpu Tesla T4 0% 0.0/15.0 GiB
+```
+
+The snapshot has the OS and architecture, the CPU count, CPU usage sampled
+over about 200 ms and the load averages, memory used and total, the free and
+total space of the volume that holds the home directory, and each NVIDIA GPU's
+utilization and memory (from `nvidia-smi`, with a 3 second limit; Apple GPUs
+are not reported). `--json` rows gain `usage` (the snapshot, or `null`) and
+`usage_error` (why there is none: the host is not reachable, or runs babysit
+older than 0.41.0). There is no history: it is a snapshot for choosing a host.
+`--include-self` lists this machine first (`--json`: `"self": true`); without
+it, `hosts` lists only the other hosts, as before. pi-babysit's
+`babysit_check { scope: "hosts" }` runs `babysit hosts --json --usage
+--include-self`.

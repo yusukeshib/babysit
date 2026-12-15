@@ -88,6 +88,12 @@ async fn run() -> Result<()> {
     if matches!(cli.command, cli::Command::RemoteInfo) {
         return remote::print_info();
     }
+    if matches!(cli.command, cli::Command::HostInfo) {
+        #[cfg(feature = "tailnet")]
+        return babysit::tailnet::usage::print().await;
+        #[cfg(not(feature = "tailnet"))]
+        bail!("built without the tailnet feature");
+    }
 
     // Route non-local operational commands over the tailnet (through the local
     // `babysit serve`). The remote worker itself is invoked without --host and
@@ -247,6 +253,7 @@ async fn run() -> Result<()> {
             cli::Command::Config { .. }
             | cli::Command::Pi { .. }
             | cli::Command::RemoteInfo
+            | cli::Command::HostInfo
             | cli::Command::RemoteBridge { .. }
             | cli::Command::TailnetExec { .. }
             | cli::Command::Serve { .. }
@@ -370,14 +377,18 @@ async fn run() -> Result<()> {
             bs.list(&ns.filter()?, recent, json, cmd_max, watch, interval)
                 .await
         }
-        cli::Command::Hosts { json } => {
+        cli::Command::Hosts {
+            json,
+            usage,
+            include_self,
+        } => {
             #[cfg(feature = "tailnet")]
             {
-                babysit::tailnet::serve::hosts_command(&bs, json).await
+                babysit::tailnet::serve::hosts_command(&bs, json, usage, include_self).await
             }
             #[cfg(not(feature = "tailnet"))]
             {
-                let _ = json;
+                let _ = (json, usage, include_self);
                 bail!("built without the tailnet feature");
             }
         }
@@ -498,7 +509,10 @@ async fn run() -> Result<()> {
             json,
         } => bs.title(sel.session, text, clear, json).await,
         cli::Command::HostLabel { text, clear, json } => {
-            babysit::host_label::command(&bs, text, clear, json)
+            babysit::host::command(&bs, babysit::host::Field::Label, text, clear, json)
+        }
+        cli::Command::HostDescription { text, clear, json } => {
+            babysit::host::command(&bs, babysit::host::Field::Description, text, clear, json)
         }
         cli::Command::Wait { sel, timeout } => {
             let code = bs.wait(sel.session, timeout).await?;
@@ -584,7 +598,10 @@ async fn run() -> Result<()> {
                     }
                     Some(cli::ServeAction::Install) => service::install(&bs, hostname),
                     Some(action) if hostname.is_some() => {
-                        bail!("--hostname applies to `serve` and `serve install`, not {action:?}")
+                        bail!(
+                            "--hostname applies to `serve` and `serve install`, not `serve {}`",
+                            action.name()
+                        )
                     }
                     Some(cli::ServeAction::Uninstall) => service::uninstall(),
                     Some(cli::ServeAction::Status) => service::status(&bs).await,
@@ -611,7 +628,7 @@ async fn run() -> Result<()> {
                 bail!("built without the tailnet feature");
             }
         }
-        cli::Command::RemoteInfo => unreachable!(),
+        cli::Command::RemoteInfo | cli::Command::HostInfo => unreachable!(),
     }
 }
 

@@ -17,7 +17,7 @@ _babysit() {
 	local cur prev words cword
 	_init_completion || return
 
-	local subcommands="run list hosts host-label events status log screenshot cat put wait restart kill send key expect wait-idle resize flag unflag title attach detach prune upgrade serve tailnet pi config help"
+	local subcommands="run list hosts host-label host-description events status log screenshot cat put wait restart kill send key expect wait-idle resize flag unflag title attach detach prune upgrade serve tailnet pi config help"
 	local keys="Enter Tab Esc Space Backspace Up Down Left Right Home End Insert Delete PageUp PageDown F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 C-c C-d C-z C-l"
 
 	# The subcommand follows an optional `--host H` (or `--host=H`, which
@@ -82,9 +82,9 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --cmd-max -w --watch --interval --all-hosts --recent --namespace --namespace-prefix" -- "$cur"))
 		;;
 	hosts)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--json --usage --include-self" -- "$cur"))
 		;;
-	host-label)
+	host-label|host-description)
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "--clear --json" -- "$cur"))
 		;;
 	events)

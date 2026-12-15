@@ -201,9 +201,15 @@ impl Babysit {
     }
 
     /// `<root>/host-label` — this host's human-readable label, set by
-    /// `babysit host-label` (see [`crate::host_label`]).
+    /// `babysit host-label` (see [`crate::host`]).
     pub fn host_label_path(&self) -> PathBuf {
         self.root.join("host-label")
+    }
+
+    /// `<root>/host-description` — one line on what this host is for, set by
+    /// `babysit host-description` (see [`crate::host`]).
+    pub fn host_description_path(&self) -> PathBuf {
+        self.root.join("host-description")
     }
 }
 

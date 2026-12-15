@@ -26,6 +26,8 @@ import { spawnSync } from "node:child_process";
  * - `expect`: `{ code, stderr }` result of `expect` (default exit 124), after
  *   `expectDelayMs`.
  * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
+ * - `hosts`: the rows `hosts --json` prints (default []).
+ * - `hostsError`: `{ code, stderr }` result of `hosts`.
  * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
  *   (default `{ state: 'killed', alive: false }`).
  * Every call ends once its parent process is gone (FAKE_NO_PARENT_GUARD=1
@@ -110,6 +112,12 @@ if (command === 'run') {
 	if (failure) exit(failure.code, failure.stderr);
 	console.log(JSON.stringify({ id: rid }));
 	process.exit(0);
+}
+if (command === 'hosts') {
+const state = read();
+if (state.hostsError) exit(state.hostsError.code, state.hostsError.stderr);
+console.log(JSON.stringify(state.hosts ?? []));
+process.exit(0);
 }
 if (command === 'list' && args.includes('--all-hosts')) {
 	const state = read();

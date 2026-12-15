@@ -562,82 +562,222 @@ async fn unless_offline<T>(
     contact.await
 }
 
+/// One row of `babysit hosts`.
+struct HostRow {
+    /// `ts://<name>`, or `local` for this machine when its node does not listen.
+    host: String,
+    /// The `<name>` of `ts://<name>` (`None`: this machine, not listening).
+    name: Option<String>,
+    node: String,
+    ipv4: Option<String>,
+    online: Option<bool>,
+    is_self: bool,
+    probe: Result<crate::remote::RemoteInfo>,
+    /// `--usage`: the snapshot, or why there is none.
+    usage: Option<Result<super::usage::HostUsage>>,
+}
+
+impl HostRow {
+    /// The STATUS column; why a host is unreachable goes on its own line.
+    fn status(&self) -> String {
+        match &self.probe {
+            Ok(info) => format!("ok (babysit {})", info.version),
+            Err(_) if self.online == Some(false) => "offline".into(),
+            Err(_) => "unreachable".into(),
+        }
+    }
+
+    /// The host's label (`babysit host-label`): `None` without one, when it
+    /// could not be probed, or from a babysit older than 0.40.0.
+    fn label(&self) -> Option<&str> {
+        self.probe.as_ref().ok()?.label.as_deref()
+    }
+
+    /// The host's description (`babysit host-description`): `None` without
+    /// one, when it could not be probed, or from a babysit older than 0.41.0.
+    fn description(&self) -> Option<&str> {
+        self.probe.as_ref().ok()?.description.as_deref()
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let mut row = serde_json::json!({
+            "name": self.name,
+            "host": self.host,
+            "label": self.label(),
+            "node": self.node,
+            "ipv4": self.ipv4,
+            "online": self.online,
+            "self": self.is_self,
+            "reachable": self.probe.is_ok(),
+            "version": self.probe.as_ref().ok().map(|info| info.version.clone()),
+            "description": self.description(),
+            "error": self.probe.as_ref().err().map(|e| format!("{e:#}")),
+        });
+        if let Some(usage) = &self.usage {
+            row["usage"] = match usage {
+                Ok(usage) => serde_json::to_value(usage).unwrap_or_default(),
+                Err(_) => serde_json::Value::Null,
+            };
+            row["usage_error"] = match usage {
+                Ok(_) => serde_json::Value::Null,
+                Err(error) => format!("{error:#}").into(),
+            };
+        }
+        row
+    }
+}
+
+/// The snapshot of `target`'s usage (`__host-info`).
+async fn remote_usage(bs: &Babysit, target: &str) -> Result<super::usage::HostUsage> {
+    let output = crate::remote::capture(bs, target, &["__host-info".to_string()]).await?;
+    if !output.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("__host-info") {
+            bail!("babysit there is older than 0.41.0 and does not report usage");
+        }
+        bail!("__host-info failed: {}", one_line(&stderr));
+    }
+    serde_json::from_slice(&output.stdout).context("invalid __host-info output")
+}
+
 /// `babysit hosts`: list babysit hosts and probe each with `__remote-info`
-/// (except those control reports offline).
-pub async fn hosts_command(bs: &Babysit, json: bool) -> Result<()> {
+/// (except those control reports offline); `usage` also asks each reachable
+/// one for its usage snapshot, and `include_self` lists this machine first.
+pub async fn hosts_command(
+    bs: &Babysit,
+    json: bool,
+    usage: bool,
+    include_self: bool,
+) -> Result<()> {
     let hosts = hosts(bs).await?;
+    // This machine is sampled while the other hosts are probed.
+    let this = async {
+        if !include_self {
+            return Ok(None);
+        }
+        let status = status(bs).await?;
+        let host = self_host(&status);
+        let name = host
+            .as_deref()
+            .and_then(super::host_name)
+            .map(str::to_string);
+        let snapshot = if usage {
+            let home = directories::BaseDirs::new()
+                .map(|base| base.home_dir().to_path_buf())
+                .context("could not determine home directory")?;
+            Some(Ok(super::usage::collect(&home).await))
+        } else {
+            None
+        };
+        anyhow::Ok(Some(HostRow {
+            host: host.unwrap_or_else(|| "local".into()),
+            name,
+            node: status.node,
+            ipv4: status.ipv4,
+            online: Some(status.listening),
+            is_self: true,
+            probe: Ok(crate::remote::RemoteInfo::local(bs)),
+            usage: snapshot,
+        }))
+    };
     let probes = futures_join(hosts.iter().map(|host| {
         let host = host.clone();
         let bs = bs.clone();
         async move {
             let target = format!("{}{}", super::HOST_SCHEME, host.name);
-            unless_offline(&host, crate::remote::verify(&bs, &target)).await
+            let probe = unless_offline(&host, crate::remote::verify(&bs, &target)).await;
+            let snapshot = match (&probe, usage) {
+                (_, false) => None,
+                (Ok(_), true) => Some(remote_usage(&bs, &target).await),
+                (Err(_), true) => Some(Err(anyhow::anyhow!("not reachable"))),
+            };
+            (probe, snapshot)
         }
-    }))
-    .await;
+    }));
+    let (this, probes) = tokio::join!(this, probes);
+    let rows: Vec<HostRow> = this?
+        .into_iter()
+        .chain(
+            hosts
+                .into_iter()
+                .zip(probes)
+                .map(|(host, (probe, snapshot))| HostRow {
+                    host: format!("{}{}", super::HOST_SCHEME, host.name),
+                    name: Some(host.name),
+                    node: host.node,
+                    ipv4: Some(host.ipv4),
+                    online: host.online,
+                    is_self: false,
+                    probe,
+                    usage: snapshot,
+                }),
+        )
+        .collect();
     if json {
-        let rows: Vec<serde_json::Value> = hosts
-            .iter()
-            .zip(&probes)
-            .map(|(host, probe)| {
-                serde_json::json!({
-                    "name": host.name,
-                    "host": format!("{}{}", super::HOST_SCHEME, host.name),
-                    // The host's own label (`babysit host-label`): null
-                    // without one, when it could not be probed, or from a
-                    // babysit older than 0.40.0.
-                    "label": probe.as_ref().ok().and_then(|info| info.label.clone()),
-                    "node": host.node,
-                    "ipv4": host.ipv4,
-                    "online": host.online,
-                    "reachable": probe.is_ok(),
-                    "version": probe.as_ref().ok().map(|info| info.version.clone()),
-                    "error": probe.as_ref().err().map(|e| format!("{e:#}")),
-                })
-            })
-            .collect();
+        let rows: Vec<serde_json::Value> = rows.iter().map(HostRow::json).collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
-    let width = hosts
+    print!("{}", hosts_table(&rows));
+    Ok(())
+}
+
+/// The text table of `babysit hosts`: one line per host, plus indented lines
+/// for why it is unreachable and, with `--usage`, its usage.
+fn hosts_table(rows: &[HostRow]) -> String {
+    let host_cell = |row: &HostRow| {
+        if row.is_self {
+            format!("{} (this host)", row.host)
+        } else {
+            row.host.clone()
+        }
+    };
+    let statuses: Vec<String> = rows.iter().map(HostRow::status).collect();
+    let host_width = rows
         .iter()
-        .map(|h| h.name.len() + 5)
+        .map(|row| host_cell(row).len())
         .max()
-        .unwrap_or(4)
+        .unwrap_or(0)
         .max(4);
-    let labels: Vec<String> = probes
+    let label_width = rows
         .iter()
-        .map(|p| {
-            p.as_ref()
-                .ok()
-                .and_then(|info| info.label.clone())
-                .unwrap_or_else(|| "-".into())
-        })
-        .collect();
-    let label_width = labels
-        .iter()
-        .map(|l| l.chars().count())
+        .map(|row| row.label().unwrap_or("-").chars().count())
         .max()
         .unwrap_or(0)
         .max(5);
-    println!(
-        "{:<width$}  {:<label_width$}  {:<15}  STATUS",
-        "HOST", "LABEL", "ADDRESS"
+    let status_width = statuses.iter().map(String::len).max().unwrap_or(0).max(6);
+    let mut out = format!(
+        "{:<host_width$}  {:<label_width$}  {:<15}  {:<status_width$}  DESCRIPTION\n",
+        "HOST", "LABEL", "ADDRESS", "STATUS"
     );
-    for ((host, probe), label) in hosts.iter().zip(&probes).zip(&labels) {
-        let status = match probe {
-            Ok(info) => format!("ok (babysit {})", info.version),
-            Err(_) if host.online == Some(false) => "offline".into(),
-            Err(error) => format!("unreachable: {}", one_line(&format!("{error:#}"))),
-        };
-        println!(
-            "{:<width$}  {:<label_width$}  {:<15}  {status}",
-            format!("{}{}", super::HOST_SCHEME, host.name),
-            label,
-            host.ipv4
+    for (row, status) in rows.iter().zip(&statuses) {
+        let line = format!(
+            "{:<host_width$}  {:<label_width$}  {:<15}  {:<status_width$}  {}",
+            host_cell(row),
+            row.label().unwrap_or("-"),
+            row.ipv4.as_deref().unwrap_or("-"),
+            status,
+            row.description().unwrap_or("-"),
         );
+        out.push_str(line.trim_end());
+        out.push('\n');
+        if let Err(error) = &row.probe
+            && row.online != Some(false)
+        {
+            out.push_str(&format!("    {}\n", one_line(&format!("{error:#}"))));
+        }
+        match &row.usage {
+            Some(Ok(usage)) => out.push_str(&format!("    {}\n", super::usage::summary(usage))),
+            Some(Err(error)) if row.probe.is_ok() => {
+                out.push_str(&format!(
+                    "    usage unavailable: {}\n",
+                    one_line(&format!("{error:#}"))
+                ));
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    out
 }
 
 fn one_line(text: &str) -> String {
@@ -1173,8 +1313,10 @@ pub async fn status_command(bs: &Babysit, json: bool) -> Result<()> {
         if let Some(host) = self_host(&status) {
             value["host"] = serde_json::Value::String(host);
         }
-        // This host's label (`babysit host-label`), null without one.
-        value["label"] = crate::host_label::read(bs).into();
+        // This host's label and description (`babysit host-label`,
+        // `babysit host-description`), null without one.
+        value["label"] = crate::host::read(bs, crate::host::Field::Label).into();
+        value["description"] = crate::host::read(bs, crate::host::Field::Description).into();
         println!("{}", serde_json::to_string(&value)?);
     } else {
         print_status(&status);
@@ -1250,6 +1392,57 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Errors and usage go on indented lines, so long ones do not widen the
+    /// STATUS column and push the descriptions away.
+    #[test]
+    fn hosts_table_keeps_errors_and_usage_off_the_columns() {
+        let row = |name: &str, online, probe, usage| HostRow {
+            host: format!("ts://{name}"),
+            name: Some(name.into()),
+            node: format!("babysit-{name}"),
+            ipv4: Some("100.64.0.2".into()),
+            online,
+            is_self: false,
+            probe,
+            usage,
+        };
+        let info = |label: Option<&str>, description: Option<&str>| crate::remote::RemoteInfo {
+            protocol: crate::remote::REMOTE_PROTOCOL,
+            version: "0.41.0".into(),
+            label: label.map(Into::into),
+            description: description.map(Into::into),
+        };
+        let rows = [
+            HostRow {
+                is_self: true,
+                ..row("me", Some(true), Ok(info(None, None)), None)
+            },
+            row(
+                "t4",
+                Some(true),
+                Ok(info(Some("T4 box"), Some("GPU tests"))),
+                Some(Err(anyhow::anyhow!("babysit there is older"))),
+            ),
+            row(
+                "far",
+                None,
+                Err(anyhow::anyhow!("timed out connecting to babysit-far")),
+                Some(Err(anyhow::anyhow!("not reachable"))),
+            ),
+            row("gone", Some(false), Err(anyhow::anyhow!("offline")), None),
+        ];
+        assert_eq!(
+            hosts_table(&rows),
+            "HOST                 LABEL   ADDRESS          STATUS               DESCRIPTION\n\
+             ts://me (this host)  -       100.64.0.2       ok (babysit 0.41.0)  -\n\
+             ts://t4              T4 box  100.64.0.2       ok (babysit 0.41.0)  GPU tests\n\
+             \x20   usage unavailable: babysit there is older\n\
+             ts://far             -       100.64.0.2       unreachable          -\n\
+             \x20   timed out connecting to babysit-far\n\
+             ts://gone            -       100.64.0.2       offline              -\n"
+        );
     }
 
     fn node(name: &str, user: i64, tagged: bool) -> (String, Identity) {

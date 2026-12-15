@@ -60,7 +60,18 @@ fn fake_serve(home: &Path) -> Arc<Mutex<Vec<String>>> {
                         frame::write_line(&mut stream, &hosts).await.unwrap();
                         return;
                     }
-                    other => panic!("unexpected request {other:?}"),
+                    LocalRequest::Status => {
+                        let status = babysit::tailnet::Status {
+                            node: "babysit-here".into(),
+                            version: env!("CARGO_PKG_VERSION").into(),
+                            auth: "authorized".into(),
+                            login_url: None,
+                            ipv4: Some("100.64.0.1".into()),
+                            listening: true,
+                        };
+                        frame::write_line(&mut stream, &status).await.unwrap();
+                        return;
+                    }
                 };
                 seen.lock().unwrap().push(peer.clone());
                 if peer != "babysit-box" {
@@ -357,6 +368,89 @@ async fn hosts_are_probed_and_list_all_hosts_merges_them() {
     assert_eq!(hosts, ["local", "ts://box"]);
     assert!(String::from_utf8_lossy(&list.stderr).contains("ts://gone"));
     let _ = cli(&home, &["kill", "-s", "alljob"]).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `host-label` and `host-description` set what `hosts` reports, also
+/// through `--host`; `--usage` adds each host's snapshot and `--include-self`
+/// this machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_report_descriptions_and_usage() {
+    let home = short_home("tsdesc");
+    fake_serve(&home);
+    let ok = |out: &Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let rows: Value =
+        serde_json::from_slice(&cli(&home, &["hosts", "--json"]).await.stdout).unwrap();
+    assert_eq!(rows[0]["label"], Value::Null);
+    assert_eq!(rows[0]["description"], Value::Null);
+    assert!(rows[0].get("usage").is_none(), "{rows}");
+
+    // Set through the gateway (ts://box shares this HOME), read back locally.
+    ok(&cli(
+        &home,
+        &["--host", "ts://box", "host-description", " T4 GPU box "],
+    )
+    .await);
+    ok(&cli(&home, &["--host", "ts://box", "host-label", "Box"]).await);
+    let shown = cli(&home, &["host-description"]).await;
+    ok(&shown);
+    assert_eq!(String::from_utf8_lossy(&shown.stdout), "T4 GPU box\n");
+
+    let out = cli(&home, &["hosts", "--json", "--usage", "--include-self"]).await;
+    ok(&out);
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let this = &rows[0];
+    assert_eq!(this["self"], true);
+    assert_eq!(this["host"], "ts://here");
+    assert_eq!(this["label"], "Box");
+    assert_eq!(this["description"], "T4 GPU box");
+    assert!(
+        this["usage"]["cpu"]["count"].as_u64().unwrap() > 0,
+        "{this}"
+    );
+    let boxed = &rows[1];
+    assert_eq!(boxed["host"], "ts://box");
+    assert_eq!(boxed["self"], false);
+    assert_eq!(boxed["label"], "Box");
+    assert_eq!(boxed["description"], "T4 GPU box");
+    assert!(
+        boxed["usage"]["memory"]["total_bytes"].as_u64().unwrap() > 0,
+        "{boxed}"
+    );
+    assert_eq!(boxed["usage_error"], Value::Null);
+    let gone = &rows[2];
+    assert_eq!(gone["usage"], Value::Null);
+    assert_eq!(gone["usage_error"], "not reachable");
+
+    let table = cli(&home, &["hosts", "--usage"]).await;
+    ok(&table);
+    let table = String::from_utf8_lossy(&table.stdout);
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines[0].ends_with("DESCRIPTION"), "{table}");
+    assert!(lines[0].contains(" LABEL "), "{table}");
+    assert!(
+        lines[1].starts_with("ts://box")
+            && lines[1].contains(" Box ")
+            && lines[1].ends_with("T4 GPU box"),
+        "{table}"
+    );
+    assert!(
+        lines[2].starts_with("    ") && lines[2].contains(" · cpu "),
+        "{table}"
+    );
+    assert!(lines[3].starts_with("ts://gone"), "{table}");
+
+    ok(&cli(&home, &["host-description", "--clear"]).await);
+    let rows: Value =
+        serde_json::from_slice(&cli(&home, &["hosts", "--json"]).await.stdout).unwrap();
+    assert_eq!(rows[0]["description"], Value::Null);
     let _ = std::fs::remove_dir_all(&home);
 }
 

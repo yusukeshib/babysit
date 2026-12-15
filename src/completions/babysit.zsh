@@ -109,6 +109,7 @@ _babysit() {
                 'list:List all babysit sessions'
                 'hosts:List babysit hosts on the tailnet'
                 'host-label:Set, clear or show this host label'
+                'host-description:Set, clear or show this host description'
                 'events:Stream session changes as JSON lines'
                 'status:Show status of a session'
                 'log:Show recent output from the wrapped command'
@@ -171,7 +172,10 @@ _babysit() {
                         '--namespace-prefix=[Only namespaces with this prefix]:prefix:'
                     ;;
                 hosts)
-                    _arguments '--json[Output as JSON]'
+                    _arguments \
+                        '--json[Output as JSON]' \
+                        '--usage[Also report specs and current usage]' \
+                        '--include-self[Also list this machine]'
                     ;;
                 host-label)
                     _arguments \
@@ -179,6 +183,13 @@ _babysit() {
                         '(1)--clear[Remove the label]' \
                         '--json[Emit a JSON result]' \
                         '(--clear)1:label:'
+                    ;;
+                host-description)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(1)--clear[Remove the description]' \
+                        '--json[Emit a JSON result]' \
+                        '(--clear)1:description:'
                     ;;
                 events)
                     _arguments \
@@ -353,7 +364,8 @@ _babysit() {
                         local -a helpcmds
                         # shellcheck disable=SC2034  # used by _describe below
                         helpcmds=(
-                            run list hosts host-label events status log screenshot cat put
+                            run list hosts host-label host-description events status log
+                            screenshot cat put
                             wait restart kill send key expect wait-idle resize
                             flag unflag title attach detach prune upgrade serve
                             tailnet pi config

@@ -117,6 +117,9 @@ pub enum Command {
     /// Internal: report remote transport compatibility
     #[command(name = "__remote-info", hide = true)]
     RemoteInfo,
+    /// Internal: report this host's specs and current usage as JSON
+    #[command(name = "__host-info", hide = true)]
+    HostInfo,
     /// Internal: bridge stdin/stdout to a session control socket
     #[command(name = "__remote-bridge", hide = true)]
     RemoteBridge {
@@ -243,10 +246,18 @@ pub enum Command {
         all_hosts: bool,
     },
     /// List babysit hosts on the tailnet reachable with `--host ts://<name>`,
-    /// with their labels (see `host-label`)
+    /// with their labels and descriptions (see `host-label`,
+    /// `host-description`)
     Hosts {
         #[arg(long)]
         json: bool,
+        /// Also report each host's specs and current usage (OS, CPU, memory,
+        /// disk, NVIDIA GPUs); slower, as each host samples its CPU
+        #[arg(long)]
+        usage: bool,
+        /// Also list this machine, first (JSON: `"self": true`)
+        #[arg(long = "include-self")]
+        include_self: bool,
     },
     /// Set, clear or show this host's label: a human-readable name for the
     /// machine ("Work Mac"), shown by `hosts` beside its `ts://<name>` and
@@ -262,6 +273,24 @@ pub enum Command {
         #[arg(long)]
         clear: bool,
         /// Print `{"label": …}` (null without one)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set, clear or show this host's description: one line on what the host
+    /// is for and how it may be used ("T4 GPU; GPU builds and tests"), shown
+    /// by `hosts` and babysit-app. With --host ts://<name>, that host's
+    /// description
+    #[command(name = "host-description")]
+    HostDescription {
+        /// New description. Control characters become spaces, whitespace runs
+        /// collapse, and it is cut to 200 characters; must not be empty.
+        /// Without it (and --clear), print the description
+        #[arg(value_name = "TEXT", conflicts_with = "clear")]
+        text: Option<String>,
+        /// Remove the description
+        #[arg(long)]
+        clear: bool,
+        /// Print `{"description": …}` (null without one)
         #[arg(long)]
         json: bool,
     },
@@ -749,6 +778,17 @@ pub enum ServeAction {
     Uninstall,
     /// Show whether the service is installed and the node's state
     Status,
+}
+
+impl ServeAction {
+    /// The subcommand name, for messages.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Uninstall => "uninstall",
+            Self::Status => "status",
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
