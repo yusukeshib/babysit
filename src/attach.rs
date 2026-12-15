@@ -23,6 +23,7 @@
 use crate::pane::{BACKLOG_CAP, ExitInfo};
 use crate::paths::Babysit;
 use crate::session::{self, State, Status};
+use crate::termquery::QueryScanner;
 use anyhow::{Context, Result, anyhow};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::IsTerminal;
@@ -329,7 +330,19 @@ async fn attach_since(bs: &Babysit, id: String, since: Option<u64>) -> Result<i3
     // Terminal cleanup is written only to a terminal: piped stdout carries
     // the session's output and nothing else.
     let clean_terminal = stdout_is_terminal;
-    let show = |bytes: &[u8]| -> bool {
+    // The terminal must not answer the session's status queries: the worker
+    // answers them for a PTY session, and a pipe session has no terminal to
+    // ask (see `termquery`). Piped stdout gets the bytes unchanged.
+    let mut queries = stdout_is_terminal.then(QueryScanner::default);
+    let mut show = |bytes: &[u8]| -> bool {
+        let stripped;
+        let bytes = match queries.as_mut() {
+            Some(queries) => {
+                stripped = queries.strip(bytes);
+                stripped.as_slice()
+            }
+            None => bytes,
+        };
         if translate_newlines {
             stdout_closed(&crate::render::onlcr(bytes))
         } else {
@@ -665,8 +678,25 @@ async fn fallback_finished(bs: &Babysit, id: &str, since: Option<u64>) -> Result
         };
         if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
             let mut out = tokio::io::stdout();
+            // As in a live attach, a terminal must not answer the recorded
+            // status queries.
+            let mut queries = std::io::stdout().is_terminal().then(QueryScanner::default);
+            let mut file = file.take(len - start);
+            let mut buf = vec![0u8; 64 * 1024];
             // Best effort, as before: a reader that went away just ends it.
-            let _ = tokio::io::copy(&mut file.take(len - start), &mut out).await;
+            loop {
+                let n = match file.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let written = match queries.as_mut() {
+                    Some(queries) => out.write_all(&queries.strip(&buf[..n])).await,
+                    None => out.write_all(&buf[..n]).await,
+                };
+                if written.is_err() {
+                    break;
+                }
+            }
             let _ = out.flush().await;
         }
     }

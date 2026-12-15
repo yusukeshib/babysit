@@ -50,9 +50,10 @@ pub enum Request {
         #[serde(default)]
         trim: bool,
     },
-    /// Send text to the wrapped command's stdin. A trailing newline is
-    /// appended unless `newline` is false (default true, for back-compat with
-    /// older clients that omit the field).
+    /// Send text to the wrapped command's stdin. A trailing Enter (see
+    /// [`crate::pane::Pane::enter`]) is appended unless `newline` is false
+    /// (default true, for back-compat with older clients that omit the
+    /// field).
     Send {
         text: String,
         #[serde(default = "default_true")]
@@ -532,7 +533,7 @@ async fn dispatch(
     }
 }
 
-/// Write `text` (and its newline) to the command's stdin; returns the bytes
+/// Write `text` (and its Enter) to the command's stdin; returns the bytes
 /// sent and the raw-log offset just before them.
 async fn send_text(
     handle: &Handle,
@@ -548,11 +549,11 @@ async fn send_text(
         .map(|m| m.len())
         .unwrap_or(0);
     let pane = handle.cmd_pane.lock().await.clone();
-    // One write, so no other input lands between the text and its newline;
+    // One write, so no other input lands between the text and its Enter;
     // report it only once the command has taken it.
     let mut bytes = text.into_bytes();
     if newline {
-        bytes.push(b'\n');
+        bytes.push(pane.enter());
     }
     let sent = bytes.len();
     pane.send_input(bytes, SEND_TIMEOUT).await?;

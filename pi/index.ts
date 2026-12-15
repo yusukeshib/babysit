@@ -6305,7 +6305,7 @@ export default function (pi: ExtensionAPI) {
 				}),
 			),
 			noNewline: Type.Optional(
-				Type.Boolean({ description: "Process only: don't append a trailing newline to `text`." }),
+				Type.Boolean({ description: "Process only: don't press Enter after `text`." }),
 			),
 		}),
 		async execute(_id, input, _signal, _onUpdate, ctx) {

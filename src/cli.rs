@@ -532,12 +532,13 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Send text to the wrapped command's stdin (newline appended)
+    /// Send text to the wrapped command's stdin (Enter appended)
     ///
-    /// The appended newline is a line feed (`\n`), which submits a line to
-    /// programs that read lines. Full-screen TUIs in raw mode read it as
-    /// Ctrl-J instead of Enter: for those, send the text with `--no-newline`,
-    /// then press Enter with `babysit key -s ID Enter`.
+    /// In a PTY session the text is followed by what a terminal sends for
+    /// Enter, a carriage return (`\r`): programs that read lines get it as a
+    /// line feed (the PTY translates it), and full-screen TUIs and Windows
+    /// programs (run from WSL) read it as Enter. A `--no-tty` session gets a
+    /// line feed (`\n`).
     #[command(alias = "type")]
     Send {
         #[command(flatten)]
@@ -545,7 +546,7 @@ pub enum Command {
         /// Text to send (may start with `-`)
         #[arg(allow_hyphen_values = true)]
         text: String,
-        /// Don't append a trailing newline
+        /// Don't append the trailing Enter
         #[arg(short = 'n', long = "no-newline")]
         no_newline: bool,
         /// Emit JSON `{sent, offset}`. `offset` is the raw-log byte position

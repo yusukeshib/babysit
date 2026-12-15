@@ -125,6 +125,48 @@ fn send_to_a_command_that_does_not_read_times_out() {
     assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }
 
+/// `send` ends the line with what a terminal sends for Enter in a PTY
+/// session (CR) and with LF on plain pipes. The command prints the bytes it
+/// read as hex; a raw-mode PTY does not translate the CR.
+#[test]
+fn send_ends_the_line_with_enter_in_a_pty_and_lf_on_pipes() {
+    let root = temp_root("send-enter");
+    let read_six = "echo ready; head -c 6 | od -An -tx1 | tr -s ' '";
+    let pty = start(
+        &root,
+        &["--", "sh", "-c", &format!("stty raw -echo; {read_six}")],
+    );
+    let pipe = start(&root, &["--no-tty", "--", "sh", "-c", read_six]);
+    for id in [&pty, &pipe] {
+        wait_for_output(&root, id, b"ready");
+        let sent = cli(&root, &["send", "-s", id, "hello"]);
+        assert!(sent.status.success(), "{}", stderr(&sent));
+    }
+    wait_for_output(&root, &pty, b"68 65 6c 6c 6f 0d");
+    wait_for_output(&root, &pipe, b"68 65 6c 6c 6f 0a");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The worker is the terminal of a PTY session: it answers a cursor position
+/// query from its virtual screen, without an attached client. ConPTY (a
+/// Windows program run from WSL) waits for this answer before any output.
+#[test]
+fn the_worker_answers_cursor_position_queries() {
+    let root = temp_root("cpr");
+    let id = start(
+        &root,
+        &[
+            "--",
+            "sh",
+            "-c",
+            "stty -icanon -echo; printf 'ab\\033[6n'; head -c 6 | od -An -tx1 | tr -s ' '",
+        ],
+    );
+    // ESC [ 1 ; 3 R: row 1, column 3 (after "ab").
+    wait_for_output(&root, &id, b"1b 5b 31 3b 33 52");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)))
