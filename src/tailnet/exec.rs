@@ -1,4 +1,5 @@
-//! The exec protocol: the `__tailnet-exec` helper (client) asks a remote
+//! The exec protocol: the exec client (the babysit process that runs
+//! `--host ts://<name>`, through the local serve's relay) asks a remote
 //! `babysit serve` (server) to run `babysit <args>` and relays stdio, exit
 //! code, and connection loss with ssh-like semantics.
 //!
@@ -8,7 +9,10 @@
 //! of letting either side buffer a whole stream. Liveness is kept apart from
 //! consumption: each side's writer sends `PING` frames by itself, and a side
 //! does not count the time it spends waiting for its own local consumer as
-//! silence from the peer.
+//! silence from the peer. With stdin credit (see `frame`), the server holds
+//! the client's input back with a window instead of by not reading, so it
+//! keeps reading the connection (and its keepalives) while the remote
+//! command does not read its stdin.
 
 use super::AbortOnDrop;
 use super::compress::{self, Compressor, Decompressor};
@@ -22,7 +26,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// Read buffer for the exec stream (see `serve`).
@@ -35,21 +39,42 @@ const QUEUE_FRAMES: usize = 32;
 /// `STDIN` payloads queued for the remote command's stdin.
 const STDIN_QUEUE: usize = 16;
 
-/// While the remote command does not take its stdin, the server stops reading
-/// the connection (that is the backpressure on the client's input), so it
-/// cannot see the client's keepalive either. It then waits this many
-/// keepalive timeouts before it treats the client as gone.
+/// The stdin window a server grants a client that asked for stdin credit:
+/// how much of the client's input it holds while the remote command does not
+/// take it. One round trip moves at most this much input.
+const STDIN_WINDOW: u32 = 1 << 20;
+
+/// Without stdin credit (a client that predates it), the server holds the
+/// client's input back by not reading the connection while the remote
+/// command does not take its stdin, so it cannot see the client's keepalive
+/// either. It then waits this many keepalive timeouts before it treats the
+/// client as gone.
 const STDIN_STALL_TIMEOUTS: u32 = 6;
+
+/// Variables of serve's own environment that are not passed to the commands
+/// it runs: the tailnet login key and control server (`TS_AUTHKEY`,
+/// `TS_CONTROL_URL`), serve's tracing filter (`BABYSIT_SERVE_TRACE`), and the
+/// lock descriptor serve hands to its restarted image
+/// (`BABYSIT_SERVE_LOCK_FD`). serve keeps them for itself (a restart
+/// re-executes it with the same environment).
+pub(crate) const SERVE_ONLY_ENV: &[&str] = &[
+    "TS_AUTHKEY",
+    "TS_CONTROL_URL",
+    "BABYSIT_SERVE_TRACE",
+    "BABYSIT_SERVE_LOCK_FD",
+];
 
 /// How long [`refuse`] may take to deliver its error.
 const REFUSE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Exit code for any transport failure, like ssh.
-pub const TRANSPORT_FAILURE: i32 = 255;
+/// Exit code for any transport failure, like ssh's (one constant for every
+/// remote path).
+pub use crate::remote::TRANSPORT_FAILURE;
 
-/// Keepalive timing. Matches the ssh options babysit uses
-/// (ServerAliveInterval=3, ServerAliveCountMax=2) closely enough that attach
-/// reconnects behave the same over both transports.
+/// Keepalive timing: a ping every 3 seconds, and a peer silent for 10
+/// seconds is gone (about what ssh's ServerAliveInterval=3 and
+/// ServerAliveCountMax=2 give), so a remote attach notices a lost network
+/// within roughly 10 seconds.
 #[derive(Debug, Clone, Copy)]
 pub struct Keepalive {
     pub interval: Duration,
@@ -97,14 +122,24 @@ where
 
 /// Spawn the single owner of the write half. It writes the queued frames and,
 /// every `ping` interval, a `PING`, so keepalives never wait behind a queue
-/// of output or input. Dropping every sender flushes the queue and shuts the
-/// writer down; dropping the guard stops it at once.
-fn spawn_frame_writer<W>(mut writer: W, ping: Duration) -> (mpsc::Sender<Frame>, AbortOnDrop)
+/// of output or input. `first`, when given, is written before anything else.
+/// Dropping every sender flushes the queue and shuts the writer down;
+/// dropping the guard stops it at once.
+fn spawn_frame_writer<W>(
+    mut writer: W,
+    ping: Duration,
+    first: Option<Frame>,
+) -> (mpsc::Sender<Frame>, AbortOnDrop)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_FRAMES);
     let task = tokio::spawn(async move {
+        if let Some(frame) = first
+            && frame::write_frame(&mut writer, &frame).await.is_err()
+        {
+            return;
+        }
         let mut ticker = tokio::time::interval(ping);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -224,6 +259,71 @@ fn home_dir() -> Option<std::path::PathBuf> {
         .filter(|home| home.is_dir())
 }
 
+/// The remote command for `header`: `<exe> <args>` in its own process group,
+/// with the client's `TERM`, in the home directory, and without the
+/// variables that belong to serve itself.
+fn remote_command(exe: &Path, header: &ExecHeader) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .args(&header.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(false)
+        // The client forwards the session it runs in (`--parent`) and its
+        // namespace itself; the server's own (it may run inside a babysit
+        // session) must not leak into the request.
+        .env_remove("BABYSIT_SESSION_ID")
+        .env_remove("BABYSIT_NAMESPACE");
+    for name in SERVE_ONLY_ENV {
+        command.env_remove(name);
+    }
+    match header.term.as_deref().filter(|term| !term.is_empty()) {
+        Some(term) => command.env("TERM", term),
+        None => command.env_remove("TERM"),
+    };
+    // Start in the home directory, as sshd does. A service manager starts
+    // serve in `/` (launchd always), and a command run without `--cwd`
+    // (`babysit run` starts there) would inherit it.
+    if let Some(home) = home_dir() {
+        command.current_dir(&home).env("PWD", &home);
+    }
+    command
+}
+
+/// The server's account of a credit client's stdin window: every byte the
+/// client sent is in exactly one of `pending`, `in_flight` and `owed` until
+/// it is granted back, so their sum is what the client has used of
+/// [`STDIN_WINDOW`].
+struct StdinCredit {
+    /// Received, waiting for room in the stdin queue.
+    pending: Vec<u8>,
+    /// Handed to the stdin writer, not yet reported written.
+    in_flight: usize,
+    /// Written to the command (or dropped because its stdin is closed), not
+    /// yet granted back.
+    owed: usize,
+    /// `STDIN_EOF` arrived while `pending` still held input: close the
+    /// command's stdin once that is queued.
+    eof: bool,
+    /// Byte counts the stdin writer has written; closed when it stops.
+    written: mpsc::UnboundedReceiver<usize>,
+    writer_running: bool,
+}
+
+impl StdinCredit {
+    fn used(&self) -> usize {
+        self.pending.len() + self.in_flight + self.owed
+    }
+
+    /// Input that will never reach the command: grant it back.
+    fn drop_pending(&mut self) {
+        self.owed += self.pending.len();
+        self.pending = Vec::new();
+    }
+}
+
 /// Server side: read the header, run `<exe> <args>`, relay until it exits or
 /// the connection is lost (then the process group gets SIGHUP, and SIGKILL
 /// two seconds later, like sshd).
@@ -239,48 +339,30 @@ where
         .await
         .context("timed out waiting for the exec header")??
         .context("connection closed before the exec header")?;
-    let (out, mut writer) = spawn_frame_writer(write_half, keepalive.interval);
-    let header: ExecHeader = match serde_json::from_str(&header) {
+    let header = match serde_json::from_str::<ExecHeader>(&header) {
+        Ok(header) if header.version != PROTOCOL_VERSION => Err(format!(
+            "remote babysit speaks tailnet protocol {PROTOCOL_VERSION}, client sent {}; upgrade babysit on both hosts",
+            header.version
+        )),
+        Ok(header) => Ok(header),
+        Err(error) => Err(format!("invalid exec header: {error}")),
+    };
+    // A credit client learns that this server grants credit from its very
+    // first frame (see `frame`).
+    let first = match &header {
+        Ok(header) if header.stdin_credit => Some(Frame::stdin_credit(STDIN_WINDOW)),
+        _ => None,
+    };
+    let (out, mut writer) = spawn_frame_writer(write_half, keepalive.interval, first);
+    let header = match header {
         Ok(header) => header,
-        Err(error) => {
-            let message = format!("invalid exec header: {error}");
+        Err(message) => {
             send_error(out, writer, &message, keepalive.timeout).await;
             bail!(message);
         }
     };
-    if header.version != PROTOCOL_VERSION {
-        let message = format!(
-            "remote babysit speaks tailnet protocol {PROTOCOL_VERSION}, client sent {}; upgrade babysit on both hosts",
-            header.version
-        );
-        send_error(out, writer, &message, keepalive.timeout).await;
-        bail!(message);
-    }
 
-    let mut command = Command::new(exe);
-    command
-        .args(&header.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(false)
-        // The client forwards the session it runs in (`--parent`) and its
-        // namespace itself; the server's own (it may run inside a babysit
-        // session) must not leak into the request.
-        .env_remove("BABYSIT_SESSION_ID")
-        .env_remove("BABYSIT_NAMESPACE");
-    match header.term.as_deref().filter(|term| !term.is_empty()) {
-        Some(term) => command.env("TERM", term),
-        None => command.env_remove("TERM"),
-    };
-    // Start in the home directory, as sshd does. A service manager starts
-    // serve in `/` (launchd always), and a command run without `--cwd`
-    // (`babysit run` starts there) would inherit it.
-    if let Some(home) = home_dir() {
-        command.current_dir(&home).env("PWD", &home);
-    }
-    let mut child = match command.spawn() {
+    let mut child = match remote_command(exe, &header).spawn() {
         Ok(child) => child,
         Err(error) => {
             let message = format!("starting remote babysit: {error}");
@@ -306,18 +388,32 @@ where
         out.clone(),
     ));
     let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
+    let (written_tx, written_rx) = mpsc::unbounded_channel::<usize>();
+    let mut credit = header.stdin_credit.then(|| StdinCredit {
+        pending: Vec::new(),
+        in_flight: 0,
+        owed: 0,
+        eof: false,
+        written: written_rx,
+        writer_running: true,
+    });
+    let written_tx = credit.is_some().then_some(written_tx);
     let mut child_stdin = child.stdin.take().unwrap();
     tokio::spawn(async move {
         while let Some(bytes) = stdin_rx.recv().await {
             if child_stdin.write_all(&bytes).await.is_err() {
                 return;
             }
+            if let Some(written) = &written_tx {
+                let _ = written.send(bytes.len());
+            }
         }
         // Sender dropped (STDIN_EOF or connection end): close the pipe.
     });
     let mut stdin_tx = Some(stdin_tx);
-    // A STDIN payload waiting for room in the stdin queue. While one waits,
-    // the connection is not read: that is the backpressure on the client.
+    // Without credit: a STDIN payload waiting for room in the stdin queue.
+    // While one waits, the connection is not read: that is the backpressure
+    // on the client.
     let mut stdin_pending: Option<Vec<u8>> = None;
 
     let done = async move {
@@ -337,6 +433,9 @@ where
     let mut exited = false;
     let mut exit: Option<Frame> = None;
     loop {
+        let credit_pending = credit.as_ref().is_some_and(|c| !c.pending.is_empty());
+        let credit_writer = credit.as_ref().is_some_and(|c| c.writer_running);
+        let credit_owed = credit.as_ref().is_some_and(|c| c.owed > 0);
         tokio::select! {
             status = &mut done, if !exited => {
                 exited = true;
@@ -347,6 +446,8 @@ where
                 exit = Some(Frame::exit(code));
                 stdin_tx = None;
                 stdin_pending = None;
+                // Nothing more is delivered, so nothing more is granted.
+                credit = None;
                 registered = None;
             }
             permit = reserve(out.clone()), if exit.is_some() => {
@@ -369,11 +470,93 @@ where
                 // The wait was on the command, not the client.
                 last_seen = Instant::now();
             }
+            permit = reserve(stdin_tx.clone()), if credit_pending => {
+                let credit = credit.as_mut().expect("credit_pending implies credit");
+                match permit {
+                    Some(permit) => {
+                        let bytes = std::mem::take(&mut credit.pending);
+                        credit.in_flight += bytes.len();
+                        permit.send(bytes);
+                        if credit.eof {
+                            stdin_tx = None;
+                        }
+                    }
+                    None => {
+                        credit.drop_pending();
+                        stdin_tx = None;
+                    }
+                }
+            }
+            written = async {
+                match credit.as_mut() {
+                    Some(credit) => credit.written.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if credit_writer => {
+                let credit = credit.as_mut().expect("credit_writer implies credit");
+                match written {
+                    Some(bytes) => {
+                        credit.in_flight -= bytes;
+                        credit.owed += bytes;
+                    }
+                    // The writer stopped (the command closed its stdin, or
+                    // the pipe was closed after STDIN_EOF): what it held and
+                    // what waits for it never reaches the command.
+                    None => {
+                        credit.writer_running = false;
+                        credit.owed += std::mem::take(&mut credit.in_flight);
+                        credit.drop_pending();
+                        stdin_tx = None;
+                    }
+                }
+            }
+            permit = reserve(out.clone()), if credit_owed && !exited => {
+                if let (Some(permit), Some(credit)) = (permit, credit.as_mut()) {
+                    let grant = std::mem::take(&mut credit.owed);
+                    // At most STDIN_WINDOW, which fits.
+                    permit.send(Frame::stdin_credit(grant as u32));
+                }
+            }
             frame = incoming.recv(), if stdin_pending.is_none() => match frame {
                 Some(Ok(frame)) => {
                     last_seen = Instant::now();
-                    match frame.kind {
-                        STDIN => {
+                    match (frame.kind, credit.as_mut()) {
+                        (STDIN, Some(credit)) => {
+                            let len = frame.payload.len();
+                            if credit.used() + len > STDIN_WINDOW as usize {
+                                hang_up(registered.take());
+                                bail!("the client sent more stdin than its window allows");
+                            }
+                            match &stdin_tx {
+                                Some(tx) if !credit.eof => {
+                                    if credit.pending.is_empty() {
+                                        match tx.try_send(frame.payload) {
+                                            Ok(()) => credit.in_flight += len,
+                                            Err(mpsc::error::TrySendError::Full(bytes)) => {
+                                                credit.pending = bytes;
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                credit.owed += len;
+                                                stdin_tx = None;
+                                            }
+                                        }
+                                    } else {
+                                        credit.pending.extend_from_slice(&frame.payload);
+                                    }
+                                }
+                                // Input after the end of input, or for a
+                                // command that closed its stdin.
+                                _ => credit.owed += len,
+                            }
+                        }
+                        (STDIN_EOF, Some(credit)) => {
+                            if credit.pending.is_empty() {
+                                stdin_tx = None;
+                            } else {
+                                credit.eof = true;
+                            }
+                        }
+                        (STDIN, None) => {
                             if let Some(tx) = &stdin_tx {
                                 match tx.try_send(frame.payload) {
                                     Ok(()) => {}
@@ -384,7 +567,7 @@ where
                                 }
                             }
                         }
-                        STDIN_EOF => stdin_tx = None,
+                        (STDIN_EOF, None) => stdin_tx = None,
                         _ => {}
                     }
                 }
@@ -487,9 +670,60 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// How much of its stdin a client may send (see `frame` for stdin credit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinWindow {
+    /// The client asked for credit and has not heard from the server yet.
+    Unknown,
+    /// No window: the server predates stdin credit (or was not asked), and
+    /// holds input back by not reading.
+    Unlimited,
+    /// The total the server has granted so far.
+    Granted(u64),
+}
+
+/// Forward the local stdin as `STDIN` frames, within the window. Returns
+/// at EOF (or once the connection is gone), and with the error when reading
+/// the local stdin fails.
+async fn pump_stdin<R: AsyncRead + Unpin>(
+    mut reader: R,
+    mut window: watch::Receiver<StdinWindow>,
+    tx: mpsc::Sender<Frame>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut sent: u64 = 0;
+    loop {
+        let room = loop {
+            match *window.borrow_and_update() {
+                StdinWindow::Unlimited => break buf.len(),
+                StdinWindow::Granted(total) if total > sent => {
+                    break buf.len().min((total - sent) as usize);
+                }
+                _ => {}
+            }
+            if window.changed().await.is_err() {
+                return Ok(());
+            }
+        };
+        let n = reader.read(&mut buf[..room]).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        sent += n as u64;
+        if tx.send(Frame::new(STDIN, buf[..n].to_vec())).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
 /// Client side: send the header, relay stdio, and return the remote exit code
 /// (or [`TRANSPORT_FAILURE`] when the connection fails or the server refuses).
 /// With no `stdin`, the remote stdin is closed at once (like `ssh -n`).
+///
+/// When reading `stdin` fails, the remote command must not take what it got
+/// for all of its input: the connection is dropped without `STDIN_EOF` (the
+/// server then hangs up the command), and the result is
+/// [`TRANSPORT_FAILURE`], as nothing tells how far the command got.
 pub async fn client<S, I, O, E>(
     stream: S,
     header: &ExecHeader,
@@ -511,16 +745,30 @@ where
     }
     // `out` lives until this returns: closing the queue would shut the
     // connection's write half, which the server takes for a disconnect.
-    let (out, _writer) = spawn_frame_writer(write_half, keepalive.interval);
+    let (out, _writer) = spawn_frame_writer(write_half, keepalive.interval, None);
+    let (window_tx, window_rx) = watch::channel(if header.stdin_credit {
+        StdinWindow::Unknown
+    } else {
+        StdinWindow::Unlimited
+    });
+    let (stdin_failed_tx, mut stdin_failed) = mpsc::channel::<std::io::Error>(1);
+    let mut stdin_watched = stdin.is_some();
     let _stdin_pump = match stdin {
         Some(stdin) => {
             let stdin_out = out.clone();
             Some(AbortOnDrop(tokio::spawn(async move {
-                pump(stdin, STDIN, None, stdin_out.clone()).await;
-                let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new())).await;
+                match pump_stdin(stdin, window_rx, stdin_out.clone()).await {
+                    Ok(()) => {
+                        let _ = stdin_out.send(Frame::new(STDIN_EOF, Vec::new())).await;
+                    }
+                    Err(error) => {
+                        let _ = stdin_failed_tx.send(error).await;
+                    }
+                }
             })))
         }
         None => {
+            drop((window_rx, stdin_failed_tx));
             let _ = out.send(Frame::new(STDIN_EOF, Vec::new())).await;
             None
         }
@@ -538,6 +786,16 @@ where
             // Frames already received go first: the deadline below is about
             // the server going quiet, not about frames waiting here.
             biased;
+            failed = stdin_failed.recv(), if stdin_watched => match failed {
+                Some(error) => {
+                    let message = format!(
+                        "reading local stdin failed: {error}; ending the connection without an end of input"
+                    );
+                    report(&mut stderr, &message).await;
+                    return TRANSPORT_FAILURE;
+                }
+                None => stdin_watched = false,
+            },
             frame = incoming.recv() => {
                 let frame = match frame {
                     Some(Ok(frame)) => frame,
@@ -551,6 +809,23 @@ where
                         return TRANSPORT_FAILURE;
                     }
                 };
+                // The server's first frame tells whether it grants stdin
+                // credit (see `frame`).
+                window_tx.send_if_modified(|window| match (*window, frame.credit()) {
+                    (StdinWindow::Unknown, Some(bytes)) => {
+                        *window = StdinWindow::Granted(u64::from(bytes));
+                        true
+                    }
+                    (StdinWindow::Unknown, None) => {
+                        *window = StdinWindow::Unlimited;
+                        true
+                    }
+                    (StdinWindow::Granted(total), Some(bytes)) => {
+                        *window = StdinWindow::Granted(total + u64::from(bytes));
+                        true
+                    }
+                    _ => false,
+                });
                 match frame.kind {
                     STDOUT => {
                         if stdout.write_all(&frame.payload).await.is_err() {
@@ -631,20 +906,31 @@ mod tests {
     use std::path::PathBuf;
     use tokio::net::UnixStream;
 
-    /// A current client's header: asks for zstd.
+    /// A current client's header: asks for zstd and stdin credit.
     fn header(script: &str) -> ExecHeader {
         ExecHeader {
             version: PROTOCOL_VERSION,
             args: vec!["-c".into(), script.into()],
             term: Some("xterm-test".into()),
             compress: vec![compress::ZSTD.into()],
+            stdin_credit: true,
         }
     }
 
-    /// A header without compression (what clients before 0.24 send).
+    /// A header without compression or stdin credit (what clients before
+    /// 0.24 send).
     fn plain_header(script: &str) -> ExecHeader {
         ExecHeader {
             compress: Vec::new(),
+            stdin_credit: false,
+            ..header(script)
+        }
+    }
+
+    /// A 0.24 to 0.47 client's header: zstd, no stdin credit.
+    fn uncredited_header(script: &str) -> ExecHeader {
+        ExecHeader {
+            stdin_credit: false,
             ..header(script)
         }
     }
@@ -817,7 +1103,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_asks_gets_compressed_output() {
-        let line = serde_json::to_string(&header(SCRIPT)).unwrap();
+        let line = serde_json::to_string(&uncredited_header(SCRIPT)).unwrap();
         let frames = server_frames(&line).await;
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (mut out_zstd, mut err_zstd) = (None, None);
@@ -832,6 +1118,19 @@ mod tests {
         assert_eq!(frames.last().unwrap().exit_code(), Some(4));
         assert_eq!(out, expected("line"));
         assert_eq!(err, expected("warn"));
+    }
+
+    /// A client that asks for stdin credit gets its window as the very first
+    /// frame; one that does not never sees a credit frame.
+    #[tokio::test]
+    async fn stdin_credit_is_granted_first_and_only_when_asked() {
+        let line = serde_json::to_string(&header("echo done")).unwrap();
+        let frames = server_frames(&line).await;
+        assert_eq!(frames[0], Frame::stdin_credit(STDIN_WINDOW));
+        for header in [uncredited_header("echo hi"), plain_header("echo hi")] {
+            let frames = server_frames(&serde_json::to_string(&header).unwrap()).await;
+            assert!(frames.iter().all(|frame| frame.kind != frame::STDIN_CREDIT));
+        }
     }
 
     #[tokio::test]
@@ -1239,29 +1538,247 @@ mod tests {
     /// more than a bounded amount.
     #[tokio::test]
     async fn stdin_is_read_only_as_fast_as_the_remote_command_takes_it() {
+        // With stdin credit the window bounds it (twice over: once the
+        // command has exited, its stdin is closed, and what the server held
+        // for it is granted back as dropped); without, the queues do.
+        for (header, limit) in [
+            (header("sleep 1"), 2 * STDIN_WINDOW as usize + 256 * 1024),
+            (plain_header("sleep 1"), 16 << 20),
+        ] {
+            let (server, client_end) = UnixStream::pair().unwrap();
+            let server = tokio::spawn(async move {
+                serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+            });
+            let bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stdin = CountingReader {
+                inner: tokio::io::repeat(b'x').take(64 << 20),
+                bytes: bytes.clone(),
+            };
+            let mut err = Vec::new();
+            let code = client(
+                client_end,
+                &header,
+                Some(stdin),
+                Vec::new(),
+                &mut err,
+                Keepalive::default(),
+            )
+            .await;
+            let read = bytes.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            assert!(read <= limit, "{read} bytes of stdin read ahead");
+            server.await.unwrap().unwrap();
+        }
+    }
+
+    /// A remote command that does not read its stdin for many keepalive
+    /// timeouts gets all of it afterwards: the server keeps reading the
+    /// connection (and its keepalives) while it holds the client back.
+    #[tokio::test]
+    async fn a_command_that_reads_its_stdin_late_gets_all_of_it() {
+        let len: u64 = 4 << 20;
+        let (server, client_end) = UnixStream::pair().unwrap();
+        let server =
+            tokio::spawn(async move { serve(server, &PathBuf::from("/bin/sh"), fast()).await });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        // Ten keepalive timeouts, longer than the stall limit without credit.
+        let code = client(
+            client_end,
+            &header("sleep 5; wc -c"),
+            Some(tokio::io::repeat(b'x').take(len)),
+            &mut out,
+            &mut err,
+            fast(),
+        )
+        .await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8_lossy(&out).trim(), len.to_string());
+        server.await.unwrap().unwrap();
+    }
+
+    /// Input that arrives after the command closed its stdin is granted back
+    /// (dropped), so the client is not held back forever.
+    #[tokio::test]
+    async fn input_for_a_closed_stdin_does_not_hold_the_client() {
         let (server, client_end) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
         });
-        let bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stdin = CountingReader {
-            inner: tokio::io::repeat(b'x').take(64 << 20),
-            bytes: bytes.clone(),
-        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = tokio::time::timeout(
+            Duration::from_secs(20),
+            client(
+                client_end,
+                &header("head -c 10 >/dev/null; exec 0<&-; sleep 2; echo done"),
+                Some(tokio::io::repeat(b'x').take(8 << 20)),
+                &mut out,
+                &mut err,
+                Keepalive::default(),
+            ),
+        )
+        .await
+        .expect("the client was held back");
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(out, b"done\n");
+        server.await.unwrap().unwrap();
+    }
+
+    /// A client that sends more than its window is cut off.
+    #[tokio::test]
+    async fn a_client_that_overruns_its_window_is_refused() {
+        let (server, mut client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+        });
+        frame::write_line(&mut client_end, &header("sleep 30"))
+            .await
+            .unwrap();
+        let first = frame::read_frame(&mut client_end).await.unwrap().unwrap();
+        assert_eq!(first.credit(), Some(STDIN_WINDOW));
+        let chunk = Frame::new(STDIN, vec![b'x'; 64 * 1024]);
+        // Far beyond the window and what the pipe to `sleep` absorbs (the
+        // server grants that back).
+        let chunks = 4 * STDIN_WINDOW as usize / chunk.payload.len();
+        let (mut read_half, mut write_half) = client_end.into_split();
+        // Keep reading, so the server's writes never block.
+        let drain = tokio::spawn(async move {
+            while let Ok(Some(_)) = frame::read_frame(&mut read_half).await {}
+        });
+        for _ in 0..chunks {
+            if frame::write_frame(&mut write_half, &chunk).await.is_err() {
+                break;
+            }
+        }
+        let error = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server accepted input beyond the window")
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("window"), "{error:#}");
+        drain.abort();
+    }
+
+    /// A credit client against a server that predates credit (its first
+    /// frame is something else) sends all of its input without a window.
+    #[tokio::test]
+    async fn a_credit_client_sends_all_of_its_input_to_an_old_server() {
+        let len = 3usize << 20;
+        let (mut server_end, client_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            frame::read_line(&mut server_end).await.unwrap().unwrap();
+            frame::write_frame(&mut server_end, &Frame::new(PING, Vec::new()))
+                .await
+                .unwrap();
+            let mut received = 0;
+            loop {
+                let frame = frame::read_frame(&mut server_end).await.unwrap().unwrap();
+                match frame.kind {
+                    STDIN => received += frame.payload.len(),
+                    STDIN_EOF => break,
+                    _ => {}
+                }
+            }
+            let reply = Frame::new(STDOUT, format!("{received}\n"));
+            frame::write_frame(&mut server_end, &reply).await.unwrap();
+            frame::write_frame(&mut server_end, &Frame::exit(0))
+                .await
+                .unwrap();
+        });
+        let mut out = Vec::new();
         let mut err = Vec::new();
         let code = client(
             client_end,
-            &plain_header("sleep 1"),
-            Some(stdin),
-            Vec::new(),
+            &header("ignored"),
+            Some(tokio::io::repeat(b'x').take(len as u64)),
+            &mut out,
             &mut err,
             Keepalive::default(),
         )
         .await;
-        let read = bytes.load(std::sync::atomic::Ordering::Relaxed);
+        server.await.unwrap();
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-        assert!(read < 16 << 20, "{read} bytes of stdin read ahead");
-        server.await.unwrap().unwrap();
+        assert_eq!(out, format!("{len}\n").into_bytes());
+    }
+
+    /// Yields `data`, then fails.
+    struct FailingReader {
+        data: Option<Vec<u8>>,
+    }
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.data.take() {
+                Some(data) => {
+                    buf.put_slice(&data);
+                    std::task::Poll::Ready(Ok(()))
+                }
+                None => std::task::Poll::Ready(Err(std::io::Error::other("disk on fire"))),
+            }
+        }
+    }
+
+    /// When the local stdin fails, the remote command never sees a clean end
+    /// of input: the connection ends without STDIN_EOF, so the server hangs
+    /// the command up instead of letting it finish on a truncated input.
+    #[tokio::test]
+    async fn a_failing_local_stdin_is_not_a_clean_end_of_input() {
+        let dir = tempfile_dir();
+        let marker = dir.join("finished");
+        for header in [
+            header(&format!("cat >/dev/null; touch '{}'", marker.display())),
+            plain_header(&format!("cat >/dev/null; touch '{}'", marker.display())),
+        ] {
+            let (server, client_end) = UnixStream::pair().unwrap();
+            let server = tokio::spawn(async move {
+                serve(server, &PathBuf::from("/bin/sh"), Keepalive::default()).await
+            });
+            let stdin = FailingReader {
+                data: Some(b"partial".to_vec()),
+            };
+            let mut err = Vec::new();
+            let code = client(
+                client_end,
+                &header,
+                Some(stdin),
+                Vec::new(),
+                &mut err,
+                Keepalive::default(),
+            )
+            .await;
+            let err = String::from_utf8_lossy(&err);
+            assert_eq!(code, TRANSPORT_FAILURE, "{err}");
+            assert!(err.contains("reading local stdin failed"), "{err}");
+            assert!(server.await.unwrap().is_err());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!marker.exists(), "the command took a failed read for EOF");
+        }
+    }
+
+    /// serve's own secrets and settings stay out of the commands it runs.
+    #[test]
+    fn the_remote_command_does_not_inherit_serve_only_variables() {
+        let command = remote_command(Path::new("/bin/sh"), &header("true"));
+        let removed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in SERVE_ONLY_ENV
+            .iter()
+            .chain(&["BABYSIT_SESSION_ID", "BABYSIT_NAMESPACE"])
+        {
+            assert!(removed.iter().any(|r| r == name), "{name} is passed on");
+        }
+        for name in ["TS_AUTHKEY", "TS_CONTROL_URL", "BABYSIT_SERVE_TRACE"] {
+            assert!(SERVE_ONLY_ENV.contains(&name));
+        }
     }
 
     /// Whether the server has dropped its end of `client_end`: writing to a
