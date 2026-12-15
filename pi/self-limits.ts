@@ -54,6 +54,12 @@ export interface BudgetUsage {
 export const SUBAGENT_BUDGET_SOFT_RATIO = 0.8;
 /** Time between reaching a hard budget limit and exiting a task still running. */
 export const SUBAGENT_BUDGET_GRACE_MS = 90_000;
+/**
+ * Internal, for tests only (the end-to-end tests): replaces
+ * SUBAGENT_BUDGET_GRACE_MS, in milliseconds. Not a user setting; not documented
+ * for users.
+ */
+export const TEST_BUDGET_GRACE_ENV = "PI_BABYSIT_TEST_BUDGET_GRACE_MS";
 /** Fraction of the absolute timeout after which a running task is steered to finish. */
 export const SUBAGENT_TIME_WARNING_RATIO = 0.8;
 
@@ -181,6 +187,8 @@ export interface SelfLimitsDeps {
 	/** Called just before a self-steering message is queued (its `customType`). */
 	onSteer?: (customType: string) => void;
 	exitFlushMs?: number;
+	/** Replaces SUBAGENT_BUDGET_GRACE_MS (tests). */
+	budgetGraceMs?: number;
 }
 
 type LimitKind = "budget-soft" | "budget-hard" | "time";
@@ -206,6 +214,7 @@ export function installSelfLimits(
 	const clearTimer = deps.clearTimer ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
 	const exit = deps.exit ?? ((code: number) => process.exit(code));
 	const exitFlushMs = deps.exitFlushMs ?? EXIT_FLUSH_MS;
+	const budgetGraceMs = deps.budgetGraceMs ?? SUBAGENT_BUDGET_GRACE_MS;
 	const startedAt = deps.startedAt ?? Date.now() - process.uptime() * 1000;
 	const deadlineAt = timeoutMs === undefined ? undefined : startedAt + timeoutMs;
 
@@ -267,7 +276,7 @@ export function installSelfLimits(
 			// delivered, so a wedged run cannot outlive it.
 			hardReason = hard;
 			steer("budget-hard", `Hard budget reached (${hard}). Stop calling tools and return your best answer now.`, hard);
-			hardTimer = scheduleAt(now() + SUBAGENT_BUDGET_GRACE_MS, () => {
+			hardTimer = scheduleAt(now() + budgetGraceMs, () => {
 				hardTimer = undefined;
 				if (!taskActive || exiting) return;
 				exiting = true;
@@ -366,5 +375,12 @@ export function installSelfLimits(
 
 /** Installs enforcement of the limits in this process's environment. */
 export default function (pi: ExtensionAPI, deps: SelfLimitsDeps = {}): boolean {
-	return installSelfLimits(pi, readSelfLimits(process.env), deps);
+	return installSelfLimits(pi, readSelfLimits(process.env), { budgetGraceMs: testBudgetGraceMs(process.env), ...deps });
+}
+
+/** The test-only grace override in `env` (TEST_BUDGET_GRACE_ENV), if it is a non-negative number. */
+export function testBudgetGraceMs(env: NodeJS.ProcessEnv): number | undefined {
+	const raw = env[TEST_BUDGET_GRACE_ENV]?.trim();
+	const value = raw ? Number(raw) : NaN;
+	return Number.isFinite(value) && value >= 0 ? value : undefined;
 }

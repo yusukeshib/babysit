@@ -8,11 +8,13 @@ import {
 	readSelfLimits,
 	SUBAGENT_BUDGET_GRACE_MS,
 	type SelfLimits,
+	type SelfLimitsDeps,
 	selfLimitsEnv,
+	testBudgetGraceMs,
 } from "./self-limits.ts";
 
 /** A subagent pi with a manual clock: events, self-steering, status and exit. */
-function harness(limits: SelfLimits, startedAt = 0) {
+function harness(limits: SelfLimits, startedAt = 0, extra: SelfLimitsDeps = {}) {
 	let clock = startedAt;
 	const hooks = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
 	const timers: Array<{ at: number; fn: () => void; cancelled: boolean }> = [];
@@ -44,6 +46,7 @@ function harness(limits: SelfLimits, startedAt = 0) {
 		exit: (code) => exits.push(code),
 		onSteer: (customType) => notified.push(customType),
 		exitFlushMs: 10,
+		...extra,
 	});
 	const emit = (name: string, event: Record<string, unknown> = {}) => {
 		for (const handler of hooks.get(name) ?? []) handler({ type: name, ...event }, ctx);
@@ -76,6 +79,22 @@ function harness(limits: SelfLimits, startedAt = 0) {
 		},
 	};
 }
+
+test("the test-only grace override replaces the hard budget grace", () => {
+	expect(testBudgetGraceMs({ PI_BABYSIT_TEST_BUDGET_GRACE_MS: "2000" })).toBe(2_000);
+	expect(testBudgetGraceMs({ PI_BABYSIT_TEST_BUDGET_GRACE_MS: "soon" })).toBeUndefined();
+	expect(testBudgetGraceMs({ PI_BABYSIT_TEST_BUDGET_GRACE_MS: "-1" })).toBeUndefined();
+	expect(testBudgetGraceMs({})).toBeUndefined();
+
+	const h = harness({ budget: { maxTurns: 1 } }, 0, { budgetGraceMs: 2_000 });
+	h.prompt();
+	h.emit("turn_start");
+	expect(h.steered.map((steer) => steer.limit)).toEqual(["budget-hard"]);
+	h.advance(1_999);
+	expect(h.exits).toEqual([]);
+	h.advance(11);
+	expect(h.exits).toEqual([BUDGET_EXIT_CODE]);
+});
 
 test("limits travel through the environment and back", () => {
 	const env = selfLimitsEnv({ timeoutMs: 900_000, budget: { maxCost: 0.25, maxTurns: 4, maxToolCalls: 10, maxUsageTokens: 50_000 } });
