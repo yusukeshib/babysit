@@ -1,0 +1,37 @@
+ts_derp: return an error instead of panicking when a region cannot be dialed
+
+Client::connect unwrapped the TLS dial result, so a TLS or I/O error while
+dialing panicked, and it unwrapped the Option the dial returns, so a region
+in which no server could be dialed (for example while the network is down)
+panicked too. Both are now errors the caller can retry.
+
+diff --git a/ts_derp/src/client.rs b/ts_derp/src/client.rs
+index 726ddb6..aafe4a0 100644
+--- a/ts_derp/src/client.rs
++++ b/ts_derp/src/client.rs
+@@ -34,7 +34,10 @@ pub struct Client<Io> {
+ pub async fn connect<'c>(
+     region: impl IntoIterator<Item = &'c ServerConnInfo>,
+ ) -> Result<Option<DefaultIo>, Error> {
+-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
++    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region)
++        .await
++        .map_err(std::io::Error::other)?
++    else {
+         return Ok(None);
+     };
+ 
+@@ -214,7 +217,12 @@ impl Client<DefaultIo> {
+         region: impl IntoIterator<Item = &'c ServerConnInfo>,
+         node_keypair: &NodeKeyPair,
+     ) -> Result<Self, Error> {
+-        let conn = connect(region).await?.unwrap();
++        let conn = connect(region).await?.ok_or_else(|| {
++            std::io::Error::new(
++                std::io::ErrorKind::NotConnected,
++                "no server in the derp region could be dialed",
++            )
++        })?;
+ 
+         Client::handshake(conn, node_keypair).await
+     }

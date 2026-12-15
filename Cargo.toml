@@ -1,6 +1,6 @@
 [package]
 name = "babysit"
-version = "0.44.0"
+version = "0.44.1"
 edition = "2024"
 description = "Wrap a shell command in a PTY and expose it to external AI agents (Claude / Codex) via subcommands"
 license = "MIT"
@@ -79,6 +79,7 @@ tailnet = ["dep:tailscale", "dep:rustls", "dep:zstd", "dep:tracing-subscriber", 
 tailscale = { path = "vendor/tailscale/tailscale" }
 ts_control = { path = "vendor/tailscale/ts_control" }
 ts_dataplane = { path = "vendor/tailscale/ts_dataplane" }
+ts_derp = { path = "vendor/tailscale/ts_derp" }
 ts_runtime = { path = "vendor/tailscale/ts_runtime" }
 ts_tunnel = { path = "vendor/tailscale/ts_tunnel" }
 # tailscale-rs's actor library, patched (see patches/kameo/).

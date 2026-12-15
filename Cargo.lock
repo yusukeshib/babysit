@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "babysit"
-version = "0.44.0"
+version = "0.44.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3480,8 +3480,6 @@ dependencies = [
 [[package]]
 name = "ts_derp"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ef7ce500f38225c92634a803ccf2aa4e9e506a66cb71c7d7eabeca752d7c5b0"
 dependencies = [
  "bytes",
  "crypto_box",

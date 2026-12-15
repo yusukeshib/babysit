@@ -69,9 +69,7 @@ impl Uniderp {
 }
 
 async fn start_runner(mut runner: Runner) {
-    if let Err(e) = runner.run().await {
-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
-    }
+    runner.run().await;
 }
 
 impl kameo::Actor for Uniderp {
@@ -228,20 +226,123 @@ struct Runner {
     keys: NodeKeyPair,
 }
 
+/// What [`Runner::wait_for_activity`] waited for.
+enum Activity {
+    /// This region is the home region: stay connected even without traffic.
+    Home,
+    /// A packet to send through this region.
+    Packet((DynEndpoint, Vec<PacketMut>)),
+    /// The dataplane closed the queue of packets to send: the runner is done.
+    QueueClosed,
+}
+
+/// How a DERP connection ended without an error.
+enum Ended {
+    /// Closed after [`Runner::INACTIVITY_TIMEOUT`] without traffic (not the home region).
+    Idle,
+    /// The dataplane closed the queue of packets to send: the runner is done.
+    QueueClosed,
+}
+
+/// Delay before the first reconnect after a failed DERP connection.
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Reconnect delays double up to this.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Capped exponential backoff between failed DERP connections.
+#[derive(Default)]
+struct RetryDelay(Option<Duration>);
+
+impl RetryDelay {
+    fn next(&mut self) -> Duration {
+        let delay = self
+            .0
+            .map_or(FIRST_RETRY_DELAY, |delay| (delay * 2).min(MAX_RETRY_DELAY));
+        self.0 = Some(delay);
+        delay
+    }
+}
+
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
+    /// Run this region's DERP connection until the dataplane closes its queue.
+    ///
+    /// A failed connection (dial, handshake, send or receive) is retried after a capped
+    /// exponential backoff: the home region reconnects at once, other regions on their next
+    /// packet. Before, the first error ended this loop for good while the [`Uniderp`] actor and
+    /// its transport stayed registered, so the region never reconnected and every peer homed
+    /// there was reachable only over a direct path.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
-    async fn run(&mut self) -> Result<(), ts_derp::Error> {
+    async fn run(&mut self) {
+        let mut retry = RetryDelay::default();
+
         loop {
-            let pending = self.wait_for_activity().await;
-            let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+            let pending = match self.wait_for_activity().await {
+                Activity::Home => None,
+                Activity::Packet(pending) => Some(pending),
+                Activity::QueueClosed => return,
+            };
+
+            let mut received = false;
+            let result = match self.connect(pending).await {
+                Ok(transport) => self.run_transport(transport, &mut received).await,
+                Err(e) => Err(e),
+            };
+
+            // A connection that got frames from the server worked; start the backoff over.
+            if received {
+                retry = RetryDelay::default();
+            }
+
+            match result {
+                Ok(Ended::Idle) => {}
+                Ok(Ended::QueueClosed) => return,
+                Err(e) => {
+                    let delay = retry.next();
+                    tracing::warn!(
+                        error = %e,
+                        region_id = %self.region_id,
+                        ?delay,
+                        "derp connection failed; reconnecting"
+                    );
+
+                    if !self.drop_queued_for(delay).await {
+                        return;
+                    }
+                }
+            }
         }
     }
 
+    /// Wait `delay`, dropping the packets queued for this region meanwhile (UDP may drop; a
+    /// queue that kept them would deliver them stale). Returns `false` if the queue closed.
+    async fn drop_queued_for(&mut self, delay: Duration) -> bool {
+        let mut from_dataplane = self.from_dataplane.lock().await;
+        let deadline = tokio::time::sleep(delay);
+        tokio::pin!(deadline);
+        let mut dropped = 0usize;
+
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+
+                from_net = from_dataplane.recv() => {
+                    if from_net.is_none() {
+                        return false;
+                    }
+                    dropped += 1;
+                }
+            }
+        }
+
+        tracing::trace!(dropped, "dropped packets queued while reconnecting");
+        true
+    }
+
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+    async fn wait_for_activity(&mut self) -> Activity {
         tracing::trace!("waiting for packet activity or for this to become home derp");
 
         let mut from_dataplane = self.from_dataplane.lock().await;
@@ -254,12 +355,12 @@ impl Runner {
 
                 from_net = from_dataplane.recv() => {
                     tracing::trace!("received packet to send");
-                    return from_net;
+                    return from_net.map_or(Activity::QueueClosed, Activity::Packet);
                 }
             }
         }
 
-        None
+        Activity::Home
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
@@ -283,7 +384,8 @@ impl Runner {
     async fn run_transport(
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
-    ) -> Result<(), ts_derp::Error> {
+        received: &mut bool,
+    ) -> Result<Ended, ts_derp::Error> {
         let mut last_activity = Instant::now();
         let mut from_dataplane = self.from_dataplane.lock().await;
 
@@ -299,6 +401,7 @@ impl Runner {
 
                     for ret in from_derp.batch_iter() {
                         let (ep, pkts) = ret?;
+                        *received = true;
                         let pkts = pkts.into_iter().collect::<Vec<_>>();
 
                         tracing::trace!(parent: &span, ?ep, len = pkts.len(), "packets from derp server");
@@ -315,7 +418,7 @@ impl Runner {
 
                     let Some((ep, pkts)) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
-                        return Ok(());
+                        return Ok(Ended::QueueClosed);
                     };
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
@@ -326,7 +429,7 @@ impl Runner {
                 _ = option_timeout(inactivity_timeout) => {
                     if !*self.home_derp_rx.borrow_and_update() {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
-                        return Ok(());
+                        return Ok(Ended::Idle);
                     }
                 },
 
@@ -342,5 +445,95 @@ async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur.into()).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use core::{
+        net::Ipv4Addr,
+        num::NonZeroU32,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use ts_derp::{IpUsage, RegionInfo, ServerConnInfo, TlsValidationConfig};
+
+    use super::*;
+
+    #[test]
+    fn retry_delay_doubles_up_to_the_cap() {
+        let mut retry = RetryDelay::default();
+        let delays: Vec<_> = (0..7).map(|_| retry.next().as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    /// A home region whose server drops every connection: the runner keeps reconnecting (it used
+    /// to stop for good after the first error) and ends once the dataplane closes its queue.
+    #[tokio::test]
+    async fn runner_reconnects_after_errors_until_the_queue_closes() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        tokio::spawn({
+            let accepts = accepts.clone();
+            async move {
+                loop {
+                    let (conn, _) = listener.accept().await.unwrap();
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    drop(conn);
+                }
+            }
+        });
+
+        let (_home_tx, home_derp_rx) = watch::channel(true);
+        let (to_dataplane, _from_runner) = tokio::sync::mpsc::unbounded_channel();
+        let (to_runner, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+        let mut runner = Runner {
+            region_id: RegionId(NonZeroU32::new(1).unwrap()),
+            region: DerpRegion {
+                info: RegionInfo {
+                    name: "test".into(),
+                    code: "test".into(),
+                    no_measure_no_home: false,
+                },
+                servers: vec![ServerConnInfo {
+                    hostname: "localhost".into(),
+                    ipv4: IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                    ipv6: IpUsage::Disable,
+                    tls_validation_config: TlsValidationConfig::CommonName {
+                        common_name: "localhost".into(),
+                    },
+                    https_port: port,
+                    stun_port: None,
+                    stun_only: false,
+                    supports_port_80: false,
+                }],
+            },
+            transport_id: UnderlayTransportId(1),
+            home_derp_rx,
+            to_dataplane,
+            from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            peer_db: Arc::new(RwLock::new(None)),
+            keys: NodeKeyPair::random(),
+        };
+        let run = tokio::spawn(async move { runner.run().await });
+
+        // The first attempt is immediate, the second after FIRST_RETRY_DELAY.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while accepts.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the runner did not reconnect after a failed connection");
+        assert!(!run.is_finished());
+
+        drop(to_runner);
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the runner did not stop after its queue closed")
+            .unwrap();
     }
 }
