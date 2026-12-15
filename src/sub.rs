@@ -91,12 +91,15 @@ impl Babysit {
         use std::io::Write as _;
         let color = is_tty;
         let mut ticker = tokio::time::interval(period);
+        // One listener for the whole loop, so a Ctrl-C pressed while a redraw
+        // runs is not lost.
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        // Redraws hide the cursor; show it again however the loop ends.
+        let _cursor = ShowCursorOnDrop(std::io::stdout());
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    // Show the cursor again and move below the cleared region.
-                    print!("\x1b[?25h");
-                    let _ = std::io::stdout().flush();
+                _ = sigint.recv() => {
+                    // Move below the cleared region.
                     println!();
                     return Ok(());
                 }
@@ -216,9 +219,8 @@ impl Babysit {
             skip_partial,
         };
         anyhow::ensure!(
-            until.is_none()
-                || (since.is_some() && !follow && re.is_none() && tail.is_none() && !timestamps),
-            "--until requires --since and cannot be combined with --follow, --grep, --tail or --timestamps"
+            until.is_none() || (since.is_some() && !follow && re.is_none() && tail.is_none()),
+            "--until requires --since and cannot be combined with --follow, --grep or --tail"
         );
         anyhow::ensure!(
             last_kept.is_none()
@@ -278,8 +280,13 @@ impl Babysit {
             }
             let text = decode(&bytes, raw);
             if timestamps {
-                let rows =
-                    capture_rows_in(&path.with_extension("timestamps.jsonl"), off, offset).await;
+                // Rows for exactly the returned range [--since, offset).
+                let rows = crate::logfile::capture_rows(
+                    path.with_extension("timestamps.jsonl"),
+                    off,
+                    offset,
+                )
+                .await;
                 let obj = serde_json::json!({ "text": text, "offset": offset, "done": done, "timestamps": rows });
                 println!("{}", serde_json::to_string(&obj)?);
                 return Ok(());
@@ -1081,6 +1088,16 @@ fn render_list_text(
     out
 }
 
+/// Writes the escape that shows the terminal cursor when dropped.
+struct ShowCursorOnDrop<W: std::io::Write>(W);
+
+impl<W: std::io::Write> Drop for ShowCursorOnDrop<W> {
+    fn drop(&mut self) {
+        let _ = self.0.write_all(b"\x1b[?25h");
+        let _ = self.0.flush();
+    }
+}
+
 /// Print log output, either as raw text or as JSON `{text, offset, done}`
 /// (so a poller can resume from `offset` and stop when `done`). `done` must
 /// have been checked before the text was read.
@@ -1092,38 +1109,6 @@ fn emit_log(text: String, offset: u64, json: bool, done: bool) -> Result<()> {
         print!("{text}");
     }
     Ok(())
-}
-
-/// Capture-time rows `[start, length, unix_ms]` overlapping raw bytes
-/// `[from, to)`, clipped to that range. The sidecar is optional metadata:
-/// missing, partial, malformed, or non-monotonic rows are skipped.
-async fn capture_rows_in(sidecar: &std::path::Path, from: u64, to: u64) -> Vec<[u64; 3]> {
-    let Ok(text) = tokio::fs::read_to_string(sidecar).await else {
-        return Vec::new();
-    };
-    clip_capture_rows(&text, from, to)
-}
-
-fn clip_capture_rows(text: &str, from: u64, to: u64) -> Vec<[u64; 3]> {
-    let mut rows = Vec::new();
-    let mut previous_end = 0u64;
-    for line in text.lines() {
-        let Ok([start, length, time]) = serde_json::from_str::<[u64; 3]>(line) else {
-            continue;
-        };
-        let Some(end) = start.checked_add(length) else {
-            continue;
-        };
-        if length == 0 || start < previous_end {
-            continue;
-        }
-        previous_end = end;
-        let (clipped_start, clipped_end) = (start.max(from), end.min(to));
-        if clipped_start < clipped_end {
-            rows.push([clipped_start, clipped_end - clipped_start, time]);
-        }
-    }
-    rows
 }
 
 /// Largest chunk `expect` and `log --follow` read from the log at once.
@@ -1626,8 +1611,8 @@ fn format_age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clip_capture_rows, complete_lines_end, grep_filter, keep_window, key_to_bytes,
-        keyed_report, last_visible_line, truncate_cols, worker_predates_send_keys,
+        ShowCursorOnDrop, complete_lines_end, grep_filter, keep_window, key_to_bytes, keyed_report,
+        last_visible_line, truncate_cols, worker_predates_send_keys,
     };
     use crate::control::{Request, Response};
 
@@ -1786,13 +1771,14 @@ mod tests {
     }
 
     #[test]
-    fn capture_rows_are_clipped_to_the_requested_raw_range() {
-        let sidecar = "[0,5,100]\n[5,5,200]\nnot json\n[3,1,250]\n[10,5,300]\n[15,2";
-        assert_eq!(
-            clip_capture_rows(sidecar, 3, 12),
-            vec![[3, 2, 100], [5, 5, 200], [10, 2, 300]]
-        );
-        assert!(clip_capture_rows(sidecar, 20, 30).is_empty());
+    fn cursor_guard_shows_the_cursor_on_an_early_return() {
+        fn redraw(out: &mut Vec<u8>) -> anyhow::Result<()> {
+            let _cursor = ShowCursorOnDrop(&mut *out);
+            anyhow::bail!("listing failed")
+        }
+        let mut out = b"\x1b[?25l".to_vec();
+        assert!(redraw(&mut out).is_err());
+        assert_eq!(out, b"\x1b[?25l\x1b[?25h");
     }
 
     #[test]

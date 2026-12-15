@@ -570,3 +570,45 @@ fn new_flags_reject_bad_combinations() {
     }
     fs::remove_dir_all(&home).ok();
 }
+
+#[test]
+fn timestamps_with_until_return_only_the_rows_of_the_range() {
+    let home = temp_home("timestamps");
+    // Lines [0,4), [4,10), [10,16), [16,18).
+    write_session(&home, "rpc", b"one\ntwo 2\nthree\nfo");
+    let sidecar = b"[0,6,100]\n[6,3,200]\n\xffjunk\n[9,4,300]\n[13,5,400]\n";
+    fs::write(
+        home.join(".babysit/sessions/rpc/output.timestamps.jsonl"),
+        sidecar,
+    )
+    .unwrap();
+    let read = |since: &str, until: Option<&str>| {
+        let mut args = vec!["--raw", "--json", "--timestamps", "--since", since];
+        if let Some(until) = until {
+            args.extend(["--until", until]);
+        }
+        let out = log(&home, &args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        read("4", Some("10")),
+        json!({
+            "text": "two 2\n",
+            "offset": 10,
+            "done": true,
+            "timestamps": [[4, 2, 100], [6, 3, 200], [9, 1, 300]],
+        })
+    );
+    // --until inside a line completes it; the rows follow the returned range.
+    assert_eq!(
+        read("10", Some("12"))["timestamps"],
+        json!([[10, 3, 300], [13, 3, 400]])
+    );
+    // Without --until: to the end of the log.
+    assert_eq!(
+        read("10", None)["timestamps"],
+        json!([[10, 3, 300], [13, 5, 400]])
+    );
+    fs::remove_dir_all(&home).ok();
+}
