@@ -110,7 +110,10 @@ session has none. Remote `run` forwards it, so a parent can be on another
 host; ids name sessions across hosts. The sessions of every host, joined by
 `parent`, form one tree. `list --json` and `events` include `parent` (`null`
 when there is none). A process that drops the environment (`env -i`, `sudo`)
-starts a session without a parent.
+starts a session without a parent. `run --no-parent` records none on purpose,
+even inside a session, and starts a top-level session; sessions started from
+within it still record it as their parent. With `--host`, it forwards no parent, so it works
+with a remote babysit of any version.
 
 ## Namespaces
 

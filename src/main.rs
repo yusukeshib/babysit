@@ -109,6 +109,7 @@ async fn run() -> Result<()> {
                 id,
                 namespace,
                 parent,
+                no_parent,
                 title,
                 detach,
                 detached_id,
@@ -146,8 +147,11 @@ async fn run() -> Result<()> {
                     babysit::session::validate_namespace(&namespace)?;
                     args.push(format!("--namespace={namespace}"));
                 }
-                // So is the session it is started from.
-                let parent = parent.or_else(env_parent);
+                // So is the session it is started from. The remote side
+                // records no parent unless one is forwarded (serve drops its
+                // own $BABYSIT_SESSION_ID), so `--no-parent` needs no flag
+                // there and works with any remote babysit.
+                let parent = run_parent(parent, no_parent);
                 if let Some(parent) = &parent {
                     session::validate_id(parent)?;
                     args.push(format!("--parent={parent}"));
@@ -293,6 +297,7 @@ async fn run() -> Result<()> {
             id,
             namespace,
             parent,
+            no_parent,
             title,
             detach,
             detached_id,
@@ -312,6 +317,14 @@ async fn run() -> Result<()> {
             if detached_id.is_some() || !detach {
                 babysit::run::catch_sigpipe();
             }
+            // The detached worker records exactly the parent its starter
+            // resolved and handed down: its environment is the starter's, so
+            // falling back to $BABYSIT_SESSION_ID would undo `--no-parent`.
+            let parent = if detached_id.is_some() {
+                parent
+            } else {
+                run_parent(parent, no_parent)
+            };
             let code = bs
                 .run_with_environment(
                     cmd,
@@ -327,7 +340,7 @@ async fn run() -> Result<()> {
                     cwd,
                     env,
                     namespace.or_else(env_namespace),
-                    parent.or_else(env_parent),
+                    parent,
                     title,
                 )
                 .await?;
@@ -632,9 +645,6 @@ async fn run() -> Result<()> {
     }
 }
 
-/// The inherited `$BABYSIT_NAMESPACE`, if set and non-empty. `run` uses it
-/// when `--namespace` is absent, so sessions started inside a namespaced
-/// session join the same namespace.
 /// Whether a remote `run` failed because that babysit predates `--parent`
 /// (clap's error for an unknown flag).
 fn rejects_parent_flag(stderr: &[u8]) -> bool {
@@ -650,8 +660,47 @@ fn env_parent() -> Option<String> {
         .filter(|id| session::validate_id(id).is_ok())
 }
 
+/// The parent a `run` records: `--parent`, else none with `--no-parent`,
+/// else the inherited `$BABYSIT_SESSION_ID` (clap rejects `--parent` with
+/// `--no-parent`).
+fn run_parent(parent: Option<String>, no_parent: bool) -> Option<String> {
+    resolve_parent(parent, no_parent, env_parent)
+}
+
+fn resolve_parent(
+    parent: Option<String>,
+    no_parent: bool,
+    inherited: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if no_parent {
+        None
+    } else {
+        parent.or_else(inherited)
+    }
+}
+
+/// The inherited `$BABYSIT_NAMESPACE`, if set and non-empty. `run` uses it
+/// when `--namespace` is absent, so sessions started inside a namespaced
+/// session join the same namespace.
 fn env_namespace() -> Option<String> {
     std::env::var("BABYSIT_NAMESPACE")
         .ok()
         .filter(|namespace| !namespace.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_parent;
+
+    #[test]
+    fn no_parent_ignores_the_inherited_session() {
+        let inherited = || Some("outer".to_string());
+        assert_eq!(resolve_parent(None, false, inherited), Some("outer".into()));
+        assert_eq!(
+            resolve_parent(Some("given".into()), false, inherited),
+            Some("given".into())
+        );
+        assert_eq!(resolve_parent(None, true, inherited), None);
+        assert_eq!(resolve_parent(None, false, || None), None);
+    }
 }

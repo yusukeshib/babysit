@@ -147,6 +147,7 @@ _babysit() {
                         '--id=[Session id to assign]:id:' \
                         '--namespace=[Group the session under this namespace]:namespace:' \
                         '--title=[Human-readable session title]:title:' \
+                        '--no-parent[Record no parent session (start a top-level session)]' \
                         '(-d --detach)'{-d,--detach}'[Run detached in the background]' \
                         '--no-tty[Use pipes instead of a PTY (clean line output)]' \
                         '--timeout=[Auto-terminate after e.g. 30s, 10m, 2h]:duration:' \
