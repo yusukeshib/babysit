@@ -79,14 +79,23 @@ fn color_str(c: vt100::Color) -> String {
 /// Color/attribute-only differences don't change it (it hashes plain text),
 /// which is what an agent wants for "did the screen content change?".
 fn text_hash(screen: &vt100::Screen) -> String {
-    use std::hash::{Hash, Hasher};
     let (_, cols) = screen.size();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for line in screen.rows(0, cols) {
-        line.hash(&mut hasher);
-        0u8.hash(&mut hasher); // row separator so "ab"+"" != "a"+"b"
+    rows_hash(screen.rows(0, cols))
+}
+
+/// The hash of the text rows of a screen: 64-bit FNV-1a over each row's
+/// UTF-8 bytes, each preceded by its length as 8 little-endian bytes (so
+/// "ab"+"" and "a"+"b" differ), as 16 lowercase hex digits. A specified
+/// function, unlike `DefaultHasher`: a running worker and a newer CLI that
+/// renders the same screen from the log agree on it.
+fn rows_hash(rows: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut bytes = Vec::new();
+    for row in rows {
+        let row = row.as_ref().as_bytes();
+        bytes.extend_from_slice(&(row.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(row);
     }
-    format!("{:016x}", hasher.finish())
+    format!("{:016x}", crate::paths::stable_hash(&bytes))
 }
 
 /// Index of the last row with any visible content (for trimming trailing
@@ -273,6 +282,18 @@ mod tests {
         let tty = render_log_sized(b"a\r\nb\r\n", None, true, ShotFormat::Plain, true);
         assert_eq!(tty["text"], "a\nb");
         assert_eq!(&*onlcr(b"x\ny"), b"x\r\ny");
+    }
+
+    /// The hash is a fixed function of the text: these values were computed
+    /// independently of this code and must never change.
+    #[test]
+    fn screen_hash_is_a_specified_function_of_the_text() {
+        assert_eq!(rows_hash(["ab", ""]), "a90e43d3aca7b890");
+        assert_eq!(rows_hash(["a", "b"]), "41c80da72d0aec94");
+        assert_eq!(rows_hash(Vec::<String>::new()), "cbf29ce484222325");
+        let p = screen_of(b"hello");
+        let out = render_screen(p.screen(), ShotFormat::Plain, true);
+        assert_eq!(out["screen_hash"], "211aa7a45084b878");
     }
 
     #[test]

@@ -231,8 +231,8 @@ fn fits_socket_path(dir: &Path) -> bool {
 
 /// Stable, dependency-free FNV-1a hash for compact socket names. This is not a
 /// security primitive; it only needs deterministic, negligible-collision names
-/// within one babysit root.
-fn stable_hash(bytes: &[u8]) -> u64 {
+/// within one babysit root. `screenshot`'s `screen_hash` uses it too.
+pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in bytes {
         hash ^= u64::from(*byte);

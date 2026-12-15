@@ -472,7 +472,8 @@ pub enum Command {
     /// bumps on every output chunk (even identical redraws); `screen_hash` only
     /// changes when the on-screen *text* changes — so equal hashes across two
     /// frames mean the screen is genuinely settled (useful for spinners/progress
-    /// bars that `wait-idle` can't detect).
+    /// bars that `wait-idle` can't detect). It is a fixed function of the text
+    /// (64-bit FNV-1a), so the session's worker and a newer CLI agree on it.
     #[command(alias = "shot")]
     Screenshot {
         #[command(flatten)]
