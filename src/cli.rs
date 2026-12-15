@@ -183,8 +183,14 @@ pub enum Command {
         /// Run with plain pipes instead of a PTY. Programs that detect a
         /// non-tty then emit clean, line-oriented output — nicer for log
         /// scraping (e.g. by an agent). Disables interactive/TUI rendering.
+        /// A foreground run whose stdin is piped or redirected (not a
+        /// terminal) uses pipes too, as the command's stdin is then that
+        /// input, like `cmd < file` in a shell; `--tty` keeps the PTY.
         #[arg(long = "no-tty")]
         no_tty: bool,
+        /// Run in a PTY even when stdin is not a terminal (see --no-tty).
+        #[arg(long, conflicts_with = "no_tty")]
+        tty: bool,
         /// Auto-terminate the command after this long (e.g. 30s, 10m, 2h).
         /// A safety valve for unattended runs that may hang.
         #[arg(long, value_name = "DUR")]

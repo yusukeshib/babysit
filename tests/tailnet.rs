@@ -526,23 +526,22 @@ async fn cli_stdin(home: &Path, args: &[&str], stdin: &'static [u8]) -> Output {
 }
 
 /// A foreground `run` whose piped stdin ends ends the command's input, so
-/// `babysit run -- sh -s < script` finishes, locally and over ts://, with a
-/// PTY and with pipes. The last line has no newline: it still runs.
+/// `babysit run -- sh -s < script` finishes, locally and over ts://, with
+/// `--tty`, `--no-tty` and neither (pipes, as stdin is piped: the script is
+/// not echoed). The last line has no newline: it still runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_ends_the_command_input_at_stdin_eof() {
     use tokio::io::AsyncWriteExt;
     let home = short_home("tseof");
     fake_serve(&home);
     for host in [None, Some("ts://box")] {
-        for tty in [true, false] {
+        for tty in [Some("--tty"), Some("--no-tty"), None] {
             let mut args = Vec::new();
             if let Some(host) = host {
                 args.extend(["--host", host]);
             }
             args.extend(["run", "--timeout", "30s"]);
-            if !tty {
-                args.push("--no-tty");
-            }
+            args.extend(tty);
             args.extend(["--", "sh", "-s"]);
             let mut child = Command::new(bin())
                 .env("HOME", &home)
@@ -560,18 +559,21 @@ async fn run_ends_the_command_input_at_stdin_eof() {
             let output =
                 tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
                     .await
-                    .unwrap_or_else(|_| panic!("{host:?} tty={tty}: run did not end"))
+                    .unwrap_or_else(|_| panic!("{host:?} tty={tty:?}: run did not end"))
                     .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 stdout.contains("sum-3"),
-                "{host:?} tty={tty}: {stdout:?} {}",
+                "{host:?} tty={tty:?}: {stdout:?} {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            if tty.is_none() {
+                assert!(!stdout.contains("exit 7"), "echoed: {stdout:?}");
+            }
             assert_eq!(
                 output.status.code(),
                 Some(7),
-                "{host:?} tty={tty}: {stdout:?} {}",
+                "{host:?} tty={tty:?}: {stdout:?} {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }

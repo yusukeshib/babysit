@@ -115,6 +115,7 @@ async fn run() -> Result<()> {
                 detached_id,
                 root,
                 no_tty,
+                tty,
                 timeout,
                 idle_timeout,
                 size,
@@ -162,7 +163,7 @@ async fn run() -> Result<()> {
                     let title = session::require_title(&title)?;
                     args.push(format!("--title={title}"));
                 }
-                if no_tty {
+                if run_without_tty(no_tty, tty, detach) {
                     args.push("--no-tty".into());
                 }
                 if let Some(value) = timeout {
@@ -302,6 +303,7 @@ async fn run() -> Result<()> {
             detach,
             detached_id,
             no_tty,
+            tty,
             timeout,
             idle_timeout,
             size,
@@ -325,6 +327,8 @@ async fn run() -> Result<()> {
             } else {
                 run_parent(parent, no_parent)
             };
+            // The worker (`detached_id`) gets the starter's resolved choice.
+            let no_tty = no_tty || (detached_id.is_none() && run_without_tty(false, tty, detach));
             let code = bs
                 .run_with_environment(
                     cmd,
@@ -658,6 +662,17 @@ fn env_parent() -> Option<String> {
     std::env::var("BABYSIT_SESSION_ID")
         .ok()
         .filter(|id| session::validate_id(id).is_ok())
+}
+
+/// Whether a `run` uses pipes instead of a PTY: `--no-tty`, or a foreground
+/// run whose stdin is not a terminal, unless `--tty`.
+fn run_without_tty(no_tty: bool, tty: bool, detach: bool) -> bool {
+    use std::io::IsTerminal;
+    // A foreground run's piped or redirected stdin is the command's stdin,
+    // so the command gets it as a pipe, as `cmd < file` would: it then
+    // reads EOF reliably (a line editor on a PTY may not, see
+    // `Pane::end_input`) and does not echo it.
+    no_tty || (!tty && !detach && !std::io::stdin().is_terminal())
 }
 
 /// The parent a `run` records: `--parent`, else none with `--no-parent`,

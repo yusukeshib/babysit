@@ -1854,7 +1854,10 @@ mod tests {
 
     /// A line editor in raw mode (bash's readline) reads Ctrl-D on an empty
     /// line as the end of input: `bash -s` with a script typed into its
-    /// terminal runs it and exits.
+    /// terminal runs it and exits. macOS only: Linux turns an end-of-file
+    /// queued in canonical mode into NUL when readline switches to raw mode,
+    /// which is why a foreground run with piped stdin uses pipes.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn end_input_ends_an_interactive_bash() {
         if std::process::Command::new("bash")
