@@ -98,8 +98,9 @@ fn write_session(root: &Path, id: &str, pid: u32, start: Option<u64>, state: &st
 }
 
 /// With a permissive umask, the state root, `sessions/`, the session
-/// directory and every session file are still private, and an existing
-/// root that others can read is tightened.
+/// directory and every session file are still private (the activity the
+/// command reports included), and an existing root that others can read is
+/// tightened.
 #[test]
 fn session_state_is_private_whatever_the_umask() {
     let root = temp_root("private");
@@ -107,7 +108,7 @@ fn session_state_is_private_whatever_the_umask() {
     std::fs::set_permissions(state_root(&root), std::fs::Permissions::from_mode(0o755)).unwrap();
     let launched = Command::new("sh")
         .arg("-c")
-        .arg(r#"umask 000; exec "$0" run -d --json --title secret -- sh -c 'echo hi'"#)
+        .arg(r#"umask 000; exec "$0" run -d --json --title secret -- "$0" activity busy"#)
         .arg(bin())
         .env("HOME", &root)
         .env_remove("BABYSIT_SESSION_ID")
@@ -145,6 +146,7 @@ fn session_state_is_private_whatever_the_umask() {
         "output.log",
         "output.timestamps.jsonl",
         "title",
+        "activity",
     ] {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
     }

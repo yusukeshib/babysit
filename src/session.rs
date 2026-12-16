@@ -1227,25 +1227,19 @@ pub(crate) fn live_activity(stored: Option<Activity>, alive: bool) -> Option<Act
     stored.filter(|_| alive)
 }
 
-/// Set a session's activity (`babysit activity`), atomically: a temp file in
-/// the session dir, then a rename, so every write gets a new inode and a stamp
-/// comparison sees it. The session dir must already exist.
+/// Set a session's activity (`babysit activity`), with [`write_atomic`]: a
+/// private temp file in the session dir, then a rename, so every write gets a
+/// new inode and a stamp comparison sees it. The session dir must already
+/// exist.
 ///
 /// The registry is not marked: only a live session reports its activity, and
 /// `babysit events` re-checks every live session's files on each scan, while a
 /// mark would make every stream re-check every finished session on each turn
 /// of a busy program.
 pub async fn write_activity(bs: &Babysit, id: &str, activity: Activity) -> Result<()> {
-    let path = bs.activity_path(id);
-    let tmp = unique_temp_path(&bs.session_dir(id), "activity");
-    tokio::fs::write(&tmp, activity.as_str().as_bytes())
+    write_atomic(&bs.activity_path(id), activity.as_str().as_bytes())
         .await
-        .with_context(|| format!("writing activity for {id}"))?;
-    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error).with_context(|| format!("writing activity for {id}"));
-    }
-    Ok(())
+        .with_context(|| format!("writing activity for {id}"))
 }
 
 /// Remove a session's activity. A missing one is fine.
@@ -2091,6 +2085,7 @@ mod tests {
         write_note(&bs, "p", "n").await.unwrap();
         write_title(&bs, "p", "t").await.unwrap();
         write_size(&bs, "p", (100, 30)).await.unwrap();
+        write_activity(&bs, "p", Activity::Busy).await.unwrap();
         let mut names = Vec::new();
         for entry in std::fs::read_dir(bs.session_dir("p")).unwrap() {
             let entry = entry.unwrap();
@@ -2099,7 +2094,17 @@ mod tests {
         }
         names.sort();
         // No temp file is left behind.
-        assert_eq!(names, ["meta.json", "note", "size", "status.json", "title"]);
+        assert_eq!(
+            names,
+            [
+                "activity",
+                "meta.json",
+                "note",
+                "size",
+                "status.json",
+                "title"
+            ]
+        );
         assert_eq!(read_size(&bs, "p").await, Some((100, 30)));
         assert_eq!(read_meta(&bs, "p").await.unwrap().id, "p");
         // A second claim of the same id fails.

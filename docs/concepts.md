@@ -68,11 +68,11 @@ starts, it creates the state root (`~/.babysit`) and `sessions/` with mode
 belong to you (a symlinked root is followed; a directory owned by another
 user is left as it is). Each session directory is 0700, and every file
 babysit writes in it (`meta.json`, `status.json`, `output.log`,
-`output.timestamps.jsonl`, `note`, `title`, `size`) is 0600. Session
-directories created by older versions keep their modes; the private root
-protects them. `meta.json`, `status.json`, `note`, `title` and `size` are
-replaced atomically (a temp file, then a rename), so a reader never sees a
-partial file.
+`output.timestamps.jsonl`, `note`, `title`, `size`, `activity`) is 0600.
+Session directories created by older versions keep their modes; the private
+root protects them. `meta.json`, `status.json`, `note`, `title`, `size` and
+`activity` are replaced atomically (a temp file, then a rename), so a reader
+never sees a partial file.
 
 A session is `dead` when its worker is gone without recording an exit: its
 status is still `starting` or `running`, or it has no status file at all.
