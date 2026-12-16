@@ -723,12 +723,13 @@ async fn pump_stdin<R: AsyncRead + Unpin>(
 /// When reading `stdin` fails, the remote command must not take what it got
 /// for all of its input: the connection is dropped without `STDIN_EOF` (the
 /// server then hangs up the command), and the result is
-/// [`TRANSPORT_FAILURE`], as nothing tells how far the command got.
+/// [`TRANSPORT_FAILURE`], as nothing tells how far the command got. An
+/// `EXIT` that had already arrived when the read failed wins, with its code.
 pub async fn client<S, I, O, E>(
     stream: S,
     header: &ExecHeader,
     stdin: Option<I>,
-    mut stdout: O,
+    stdout: O,
     mut stderr: E,
     keepalive: Keepalive,
 ) -> i32
@@ -778,26 +779,50 @@ where
         spawn_frame_reader(BufReader::with_capacity(READ_BUFFER, read_half));
     let mut ticker = tokio::time::interval(keepalive.interval);
     let mut last_seen = Instant::now();
-    // One zstd stream per output, started by its first compressed frame.
-    let mut stdout_zstd: Option<Decompressor> = None;
-    let mut stderr_zstd: Option<Decompressor> = None;
+    let mut output = Output {
+        stdout,
+        stderr,
+        stdout_zstd: None,
+        stderr_zstd: None,
+    };
     loop {
         tokio::select! {
-            // Frames already received go first: the deadline below is about
-            // the server going quiet, not about frames waiting here, and an
-            // `EXIT` already received wins over a local stdin failure that
-            // came after it (the command may have stopped reading early).
             biased;
+            // While the command still runs, a failed local read ends the
+            // connection with no `STDIN_EOF`, so it never sees a clean end of
+            // input. The frames already received are relayed first, and an
+            // `EXIT` among them wins (the command may have stopped reading
+            // early). Only those: a busy stream does not delay the failure.
+            failed = stdin_failed.recv(), if stdin_watched => match failed {
+                Some(error) => {
+                    for _ in 0..incoming.len() {
+                        let Ok(Ok(frame)) = incoming.try_recv() else {
+                            break;
+                        };
+                        if let Some(code) = output.relay(&frame).await {
+                            return code;
+                        }
+                    }
+                    let message = format!(
+                        "reading local stdin failed: {error}; ending the connection without an end of input"
+                    );
+                    report(&mut output.stderr, &message).await;
+                    return TRANSPORT_FAILURE;
+                }
+                None => stdin_watched = false,
+            },
+            // Frames already received go before the deadline below: it is
+            // about the server going quiet, not about frames waiting here.
             frame = incoming.recv() => {
                 let frame = match frame {
                     Some(Ok(frame)) => frame,
                     Some(Err(error)) => {
                         let message = format!("connection to the remote babysit failed: {error:#}");
-                        report(&mut stderr, &message).await;
+                        report(&mut output.stderr, &message).await;
                         return TRANSPORT_FAILURE;
                     }
                     None => {
-                        report(&mut stderr, "connection to the remote babysit was lost").await;
+                        report(&mut output.stderr, "connection to the remote babysit was lost").await;
                         return TRANSPORT_FAILURE;
                     }
                 };
@@ -818,47 +843,8 @@ where
                     }
                     _ => false,
                 });
-                match frame.kind {
-                    STDOUT => {
-                        if stdout.write_all(&frame.payload).await.is_err() {
-                            return TRANSPORT_FAILURE;
-                        }
-                        let _ = stdout.flush().await;
-                    }
-                    STDERR => {
-                        let _ = stderr.write_all(&frame.payload).await;
-                        let _ = stderr.flush().await;
-                    }
-                    STDOUT_ZSTD => {
-                        let bytes = match decompress(&mut stdout_zstd, &frame.payload) {
-                            Ok(bytes) => bytes,
-                            Err(error) => {
-                                report(&mut stderr, &format!("corrupt compressed stdout: {error}")).await;
-                                return TRANSPORT_FAILURE;
-                            }
-                        };
-                        if stdout.write_all(&bytes).await.is_err() {
-                            return TRANSPORT_FAILURE;
-                        }
-                        let _ = stdout.flush().await;
-                    }
-                    STDERR_ZSTD => {
-                        let bytes = match decompress(&mut stderr_zstd, &frame.payload) {
-                            Ok(bytes) => bytes,
-                            Err(error) => {
-                                report(&mut stderr, &format!("corrupt compressed stderr: {error}")).await;
-                                return TRANSPORT_FAILURE;
-                            }
-                        };
-                        let _ = stderr.write_all(&bytes).await;
-                        let _ = stderr.flush().await;
-                    }
-                    EXIT => return frame.exit_code().unwrap_or(TRANSPORT_FAILURE),
-                    ERROR => {
-                        report(&mut stderr, &String::from_utf8_lossy(&frame.payload)).await;
-                        return TRANSPORT_FAILURE;
-                    }
-                    _ => {}
+                if let Some(code) = output.relay(&frame).await {
+                    return code;
                 }
                 // A slow local reader may have held the write above for a
                 // long time. The server kept running (our writer kept
@@ -866,26 +852,75 @@ where
                 // so that time is not silence.
                 last_seen = Instant::now();
             }
-            // While the command still runs, a failed local read ends the
-            // connection with no `STDIN_EOF`, so it never sees a clean end of
-            // input.
-            failed = stdin_failed.recv(), if stdin_watched => match failed {
-                Some(error) => {
-                    let message = format!(
-                        "reading local stdin failed: {error}; ending the connection without an end of input"
-                    );
-                    report(&mut stderr, &message).await;
-                    return TRANSPORT_FAILURE;
-                }
-                None => stdin_watched = false,
-            },
             _ = ticker.tick() => {
                 if last_seen.elapsed() > keepalive.timeout {
-                    report(&mut stderr, "remote babysit stopped responding").await;
+                    report(&mut output.stderr, "remote babysit stopped responding").await;
                     return TRANSPORT_FAILURE;
                 }
             }
         }
+    }
+}
+
+/// Where the client writes the remote command's output.
+struct Output<O, E> {
+    stdout: O,
+    stderr: E,
+    // One zstd stream per output, started by its first compressed frame.
+    stdout_zstd: Option<Decompressor>,
+    stderr_zstd: Option<Decompressor>,
+}
+
+impl<O: AsyncWrite + Unpin, E: AsyncWrite + Unpin> Output<O, E> {
+    /// Writes out one frame from the server. Returns the client's exit code
+    /// when the frame ends the exchange (`EXIT`, `ERROR`, or output that
+    /// cannot be written or decoded).
+    async fn relay(&mut self, frame: &Frame) -> Option<i32> {
+        match frame.kind {
+            STDOUT => {
+                if self.stdout.write_all(&frame.payload).await.is_err() {
+                    return Some(TRANSPORT_FAILURE);
+                }
+                let _ = self.stdout.flush().await;
+            }
+            STDERR => {
+                let _ = self.stderr.write_all(&frame.payload).await;
+                let _ = self.stderr.flush().await;
+            }
+            STDOUT_ZSTD => {
+                let bytes = match decompress(&mut self.stdout_zstd, &frame.payload) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let message = format!("corrupt compressed stdout: {error}");
+                        report(&mut self.stderr, &message).await;
+                        return Some(TRANSPORT_FAILURE);
+                    }
+                };
+                if self.stdout.write_all(&bytes).await.is_err() {
+                    return Some(TRANSPORT_FAILURE);
+                }
+                let _ = self.stdout.flush().await;
+            }
+            STDERR_ZSTD => {
+                let bytes = match decompress(&mut self.stderr_zstd, &frame.payload) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let message = format!("corrupt compressed stderr: {error}");
+                        report(&mut self.stderr, &message).await;
+                        return Some(TRANSPORT_FAILURE);
+                    }
+                };
+                let _ = self.stderr.write_all(&bytes).await;
+                let _ = self.stderr.flush().await;
+            }
+            EXIT => return Some(frame.exit_code().unwrap_or(TRANSPORT_FAILURE)),
+            ERROR => {
+                report(&mut self.stderr, &String::from_utf8_lossy(&frame.payload)).await;
+                return Some(TRANSPORT_FAILURE);
+            }
+            _ => {}
+        }
+        None
     }
 }
 
@@ -1766,9 +1801,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Pending until `fail` fires, then fails.
+    /// Pending until `fail` fires, then fails and fires `failed`.
     struct LateFailingReader {
         fail: tokio::sync::oneshot::Receiver<()>,
+        failed: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     impl AsyncRead for LateFailingReader {
@@ -1777,13 +1813,22 @@ mod tests {
             cx: &mut std::task::Context<'_>,
             _buf: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            std::future::Future::poll(std::pin::Pin::new(&mut self.fail), cx)
-                .map(|_| Err(std::io::Error::other("disk on fire")))
+            std::task::ready!(std::future::Future::poll(
+                std::pin::Pin::new(&mut self.fail),
+                cx
+            ))
+            .ok();
+            if let Some(failed) = self.failed.take() {
+                let _ = failed.send(());
+            }
+            std::task::Poll::Ready(Err(std::io::Error::other("disk on fire")))
         }
     }
 
-    /// Takes no bytes until `open` fires, then all of them.
+    /// Fires `writing` at the first write, then takes no bytes until `open`
+    /// fires, then all of them.
     struct GatedWriter {
+        writing: Option<tokio::sync::oneshot::Sender<()>>,
         open: tokio::sync::oneshot::Receiver<()>,
         opened: bool,
     }
@@ -1794,6 +1839,9 @@ mod tests {
             cx: &mut std::task::Context<'_>,
             buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
+            if let Some(writing) = self.writing.take() {
+                let _ = writing.send(());
+            }
             if !self.opened {
                 let open = std::pin::Pin::new(&mut self.open);
                 std::task::ready!(std::future::Future::poll(open, cx)).ok();
@@ -1817,39 +1865,106 @@ mod tests {
         }
     }
 
+    /// A stream that fires `eof` when a read finds its end.
+    struct EofSignal {
+        inner: UnixStream,
+        eof: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl AsyncRead for EofSignal {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_read(cx, buf))?;
+            if buf.filled().len() == before
+                && let Some(eof) = self.eof.take()
+            {
+                let _ = eof.send(());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for EofSignal {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
     /// An `EXIT` that has already arrived wins over a local stdin failure
     /// that came after it (say a `head -c 5` that stopped reading early).
-    #[tokio::test]
+    ///
+    /// Every step is ordered by a signal, on the current-thread runtime: the
+    /// client is held writing `hello`, the `EXIT` behind it is queued (the
+    /// frame reader has reached the end of the stream after it), and the
+    /// stdin failure is queued (the pump sends it in the same poll in which
+    /// its read fails) before the client goes on.
+    #[tokio::test(flavor = "current_thread")]
     async fn an_exit_already_received_wins_over_a_later_stdin_failure() {
         let (mut server_end, client_end) = UnixStream::pair().unwrap();
+        let (eof_tx, eof) = tokio::sync::oneshot::channel();
+        let (writing_tx, writing) = tokio::sync::oneshot::channel();
         let (fail_tx, fail) = tokio::sync::oneshot::channel();
+        let (failed_tx, failed) = tokio::sync::oneshot::channel();
         let (open_tx, open) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             frame::read_line(&mut server_end).await.unwrap().unwrap();
             for frame in [Frame::new(STDOUT, b"hello".to_vec()), Frame::exit(0)] {
                 frame::write_frame(&mut server_end, &frame).await.unwrap();
             }
-            // The client is held writing `hello` while the EXIT arrives and
-            // its stdin then fails; both wait when it goes on.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            server_end.shutdown().await.unwrap();
+            writing.await.unwrap();
+            eof.await.unwrap();
             fail_tx.send(()).unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            failed.await.unwrap();
             open_tx.send(()).unwrap();
             server_end
         });
         let mut err = Vec::new();
-        let code = client(
-            client_end,
-            &plain_header("ignored"),
-            Some(LateFailingReader { fail }),
-            GatedWriter {
-                open,
-                opened: false,
-            },
-            &mut err,
-            Keepalive::default(),
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            client(
+                EofSignal {
+                    inner: client_end,
+                    eof: Some(eof_tx),
+                },
+                &plain_header("ignored"),
+                Some(LateFailingReader {
+                    fail,
+                    failed: Some(failed_tx),
+                }),
+                GatedWriter {
+                    writing: Some(writing_tx),
+                    open,
+                    opened: false,
+                },
+                &mut err,
+                Keepalive::default(),
+            ),
         )
-        .await;
+        .await
+        .expect("the client hung");
         drop(server.await.unwrap());
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     }

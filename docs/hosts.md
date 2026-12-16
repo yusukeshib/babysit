@@ -168,7 +168,8 @@ dials the peer, so it must run on the client too.
   minute in which the command takes no input. If the local stdin fails to
   read, the connection is dropped without an end of input, so the remote
   command is hung up rather than finishing on a truncated input, and the
-  call exits 255.
+  call exits 255 (unless the command's exit status had already arrived:
+  then the call exits with it).
 - **Paths:** traffic goes directly between the two nodes over UDP when
   NAT traversal succeeds (as between a Mac on a home network and a GCP
   VM), and through DERP relays otherwise, with more latency and less
