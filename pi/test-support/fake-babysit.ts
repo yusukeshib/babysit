@@ -30,6 +30,8 @@ import { spawnSync } from "node:child_process";
  *   registered first (babysit keeps a record of a command that could not
  *   start).
  * - `waitExit[babysitId]`: exit code a `wait` records before returning.
+ *   `waitHang: true`: a `wait` on a running session without one blocks until
+ *   it is terminated, like babysit's `wait --timeout 0`.
  * - `logDelayMs`: delay before every `log` answer.
  * - `followOpen: true`: `log --follow` stays open after writing the log, like
  *   babysit's follower of a running session, until it is terminated; each
@@ -43,6 +45,7 @@ import { spawnSync } from "node:child_process";
  * - `hostDown[host]`: every call for that host fails like a lost tailnet
  *   connection (exit 255): `true` always, a number for that many more calls.
  * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
+ * - `dropEvents`: hosts whose open `events` streams end (a lost connection).
  * - `hosts`: the rows `hosts --json` prints (default []).
  * - `sessionStats`: the data of `get_session_stats` responses to RPC sends.
  * - `rpcTrailer`: text appended after every RPC response (output an agent
@@ -125,6 +128,7 @@ if (command === 'events') {
 	// Push changes like babysit does, and answer sync barriers.
 	let last = JSON.stringify(sessions());
 	setInterval(() => {
+		if ((read().dropEvents ?? []).includes(host)) process.exit(255);
 		const now = sessions();
 		const text = JSON.stringify(now);
 		if (text === last) return;
@@ -169,6 +173,7 @@ if (command === 'title') process.exit(0);
 if (!session) exit(1, 'error: no such session: ' + id);
 if (command === 'wait') {
 	const code = read().waitExit?.[id];
+	if (session.state === 'running' && code === undefined && read().waitHang) await new Promise(() => {});
 	if (session.state === 'running' && code === undefined) exit(124);
 	if (session.state === 'running') update((s) => Object.assign(s.sessions[host][id], { state: 'exited', alive: false, exit_code: code }));
 	process.exit(0);

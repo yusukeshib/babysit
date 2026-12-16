@@ -4442,14 +4442,15 @@ async function terminateAttachedProcessAfterInterrupt(id: string): Promise<WaitO
 /**
  * Wait for a foreground process. `signal` ends the wait; only `ownerSignal`
  * (the owning tool call's abort) also ends an attached process. A wait ended
- * for steering leaves the process running.
+ * for steering leaves the process running. `ownerSignal` has no default: a
+ * tool call without a signal of its own must not take the wait's for it.
  */
 async function waitForProcessWithLifecycle(
 	id: string,
 	signal: AbortSignal | undefined,
+	ownerSignal: AbortSignal | undefined,
 	lifecycle: ProcessLifecycle,
 	outputSelection?: ProcessOutputSelection,
-	ownerSignal: AbortSignal | undefined = signal,
 ): Promise<WaitOutcome> {
 	const outcome = await waitForExit(id, null, signal, undefined, outputSelection);
 	if (lifecycle !== "attached" || !ownerSignal?.aborted || outcome.kind !== "interrupted") {
@@ -6473,14 +6474,14 @@ export default function (pi: ExtensionAPI) {
 					let outcome: WaitOutcome;
 					let retried = false;
 					try {
-						outcome = await waitForProcessWithLifecycle(res.id, interruption.signal, lifecycle, outputSelection, _signal);
+						outcome = await waitForProcessWithLifecycle(res.id, interruption.signal, _signal, lifecycle, outputSelection);
 						if (params.retryOnWorkerDeath && outcome.status?.state === "dead" && outcome.status.exit_code == null) {
 							const retry = await spawnProcess(spawnOpts);
 							if (!("error" in retry)) {
 								res = retry;
 								retried = true;
 								announce(res.id, "process");
-								outcome = await waitForProcessWithLifecycle(res.id, interruption.signal, lifecycle, outputSelection, _signal);
+								outcome = await waitForProcessWithLifecycle(res.id, interruption.signal, _signal, lifecycle, outputSelection);
 							}
 						}
 					} finally {

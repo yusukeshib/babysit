@@ -13,6 +13,46 @@ test("a kill whose status lookup failed is unverified, not a vanished session", 
 	expect(resolveKillConfirmation("agent", null, undefined)).toEqual({ confirmed: false, error: "Kill could not be verified: session agent disappeared." });
 });
 
+// A foreground run that steering ends while the registry cannot be read:
+// the unknown status is not an exit, so the start is parked at once instead
+// of waiting again for an exit that cannot be observed.
+test("a foreground run that steering ends while its status is unknown is parked, not waited on", () => {
+	const result = runFakeScenario(
+		`
+await startSession();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let pending = false;
+ctx.hasPendingMessages = () => pending;
+set({ waitHang: true });
+const run = call('run', { name: 'dev', command: 'serve', foreground: true, pty: false });
+for (const end = Date.now() + 5_000; !meta('dev') && Date.now() < end; ) await sleep(20);
+assert(meta('dev'), 'the process did not start');
+await sleep(300);
+// The connection to the registry is lost, and every call fails.
+set({ hostDown: { local: true }, dropEvents: ['local'] });
+await sleep(500);
+hooks.get('input')({ type: 'input', text: 'change of plan', source: 'rpc', streamingBehavior: 'steer' });
+const before = read().calls.length;
+pending = true;
+const result = await Promise.race([run, sleep(15_000).then(() => null)]);
+const waits = read().calls.slice(before).filter((c) => c.args[0] === 'wait');
+const calls = JSON.stringify(read().calls.map((c) => c.args.join(' ')));
+assert.deepEqual(waits, [], 'waited again for the exit after the steering: ' + calls);
+// The tool call has no signal of its own: steering must not end the attached process.
+assert(!read().calls.some((c) => c.args[0] === 'kill'), 'the steering killed the attached process: ' + calls);
+assert(result, 'the foreground run did not return after the steering');
+assert(!result.isError, text(result));
+assert.match(text(result), /keeps running in the background/);
+assert.equal(result.details.status, 'started');
+assert.equal(result.details.steeringPending, true);
+`,
+		{},
+		{ timeoutMs: 40_000 },
+	);
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+}, 50_000);
+
 // An agent on a remote host whose registry cannot be read (a tailnet blip, an
 // events stream restarted by `babysit upgrade`): its status is unknown, never
 // "exited", and its task is not collected until its answer is really read.
