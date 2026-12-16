@@ -707,13 +707,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change the recorded parent without restarting the session
+    /// Change or remove the recorded parent without restarting the session
     Parent {
         #[command(flatten)]
         sel: SessionSel,
         /// Running parent session on this host, with all ancestors available here
-        #[arg(value_name = "ID")]
-        parent: String,
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        parent: Option<String>,
+        /// Remove the parent instead: the session becomes top-level (as
+        /// `run --no-parent`)
+        #[arg(long)]
+        clear: bool,
         /// Emit a JSON result instead of a human message
         #[arg(long)]
         json: bool,
@@ -975,6 +983,18 @@ mod tests {
             run(&["run", "--parent=p", "--", "true"]),
             (Some("p".into()), false)
         );
+    }
+
+    #[test]
+    fn parent_takes_an_id_or_clear() {
+        assert!(parse(&["parent", "-s", "c"]).is_err());
+        assert!(parse(&["parent", "-s", "c", "--clear", "p"]).is_err());
+        let parent = |args: &[&str]| match parse(args).unwrap() {
+            Command::Parent { parent, clear, .. } => (parent, clear),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(parent(&["parent", "-s", "c", "p"]), (Some("p".into()), false));
+        assert_eq!(parent(&["parent", "-s", "c", "--clear"]), (None, true));
     }
 
     #[test]

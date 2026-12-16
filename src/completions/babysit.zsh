@@ -280,7 +280,8 @@ _babysit() {
                         "$__bs_host_spec" \
                         '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--json[Emit a JSON result]' \
-                        '1:parent:__babysit_sessions'
+                        '(1)--clear[Remove the parent (make the session top-level)]' \
+                        '(--clear)1:parent:__babysit_sessions'
                     ;;
                 title)
                     _arguments \

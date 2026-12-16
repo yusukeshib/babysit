@@ -133,7 +133,7 @@ _babysit() {
 		;;
 	parent)
 		case "$cur" in
-		-*) COMPREPLY=($(compgen -W "-s --session --json" -- "$cur")) ;;
+		-*) COMPREPLY=($(compgen -W "-s --session --clear --json" -- "$cur")) ;;
 		*) COMPREPLY=($(compgen -W "$(__babysit_sessions)" -- "$cur")) ;;
 		esac
 		;;
