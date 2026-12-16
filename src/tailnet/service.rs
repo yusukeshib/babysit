@@ -94,7 +94,7 @@ fn systemd_unquote_arg(text: &str) -> Option<String> {
                 c => value.push(c),
             },
             '%' | '$' => {
-                // Doubled by `systemd_quote`; units written before 0.48 did
+                // Doubled by `systemd_quote`; units written before 0.50.0 did
                 // not double them.
                 if chars.clone().next() == Some(c) {
                     chars.next();

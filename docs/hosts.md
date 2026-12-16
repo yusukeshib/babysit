@@ -103,7 +103,7 @@ dials the peer, so it must run on the client too.
   so a second `babysit serve` fails with `already running` instead of
   taking over the node and its socket. A self-restart (see below) runs
   whatever binary is installed at serve's path by then. After a downgrade
-  to a babysit older than 0.48.0, which does not know the lock, that old
+  to a babysit older than 0.50.0, which does not know the lock, that old
   image keeps the lock's descriptor open and every remote command it
   starts inherits it, session workers included; once babysit is upgraded
   again, a new serve fails with `already running` until those commands

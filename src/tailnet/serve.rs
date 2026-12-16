@@ -131,7 +131,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     let socket = bs.serve_socket_path();
     let dir = prepare_state_dir(bs)?;
     let lock = InstanceLock::acquire(&dir.join(LOCK_FILE))?;
-    // A serve from before the lock (0.47 and older) holds none.
+    // A serve from before the lock (0.49 and older) holds none.
     if UnixStream::connect(&socket).await.is_ok() {
         bail!(
             "babysit serve is already running (socket {})",

@@ -932,7 +932,7 @@ mod tests {
         }
     }
 
-    /// A 0.24 to 0.47 client's header: zstd, no stdin credit.
+    /// A 0.24 to 0.49 client's header: zstd, no stdin credit.
     fn uncredited_header(script: &str) -> ExecHeader {
         ExecHeader {
             stdin_credit: false,
