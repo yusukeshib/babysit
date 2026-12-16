@@ -993,7 +993,10 @@ mod tests {
             Command::Parent { parent, clear, .. } => (parent, clear),
             other => panic!("{other:?}"),
         };
-        assert_eq!(parent(&["parent", "-s", "c", "p"]), (Some("p".into()), false));
+        assert_eq!(
+            parent(&["parent", "-s", "c", "p"]),
+            (Some("p".into()), false)
+        );
         assert_eq!(parent(&["parent", "-s", "c", "--clear"]), (None, true));
     }
 
