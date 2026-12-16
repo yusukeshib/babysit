@@ -17,8 +17,142 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// the detached worker (JSON `[[name, value], ...]`). Passing them in the
 /// environment rather than as argv keeps them out of `ps` for the session's
 /// lifetime; a single variable keeps them out of the worker's own
-/// environment (`HOME`, `PATH`), and the wrapped command never sees it.
+/// environment (`HOME`, `PATH`). No process the worker starts sees it (see
+/// [`child_command`]).
 pub(crate) const WORKER_ENV_VAR: &str = "BABYSIT_WORKER_ENV";
+
+/// A command for a process the worker starts other than through a PTY (a
+/// `--no-tty` command, a `--view-cmd` formatter). It never inherits
+/// [`WORKER_ENV_VAR`]. It does not inherit a descriptor that the worker's
+/// caller handed down without close-on-exec either: the worker closes those
+/// at startup ([`close_inherited_fds`]) or, when its binary did not, marks
+/// them close-on-exec ([`cloexec_open_fds`]); on Linux the child also marks
+/// every descriptor above stderr close-on-exec right before `exec`.
+/// (portable-pty gives PTY commands the same: `Pane::spawn` removes the
+/// variable and portable-pty closes the descriptors.)
+pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_remove(WORKER_ENV_VAR);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure makes one system call, which is
+        // async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                cloexec_fds_above_stderr();
+                Ok(())
+            });
+        }
+    }
+    command
+}
+
+/// Mark every descriptor above stderr close-on-exec with one
+/// `close_range(CLOSE_RANGE_CLOEXEC)` call (Linux 5.11 and later; a no-op on
+/// older kernels, which the worker's startup cleanup covers). Runs between
+/// `fork` and `exec`, so it makes one system call and nothing else.
+/// Descriptors the exec needs to report its own failure are already
+/// close-on-exec, so they keep working.
+#[cfg(target_os = "linux")]
+fn cloexec_fds_above_stderr() {
+    use nix::libc;
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only changes descriptor
+    // flags.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        );
+    }
+}
+
+/// The descriptors above stderr that this process has open, from `/dev/fd`
+/// (Linux and macOS). Lists one entry per open descriptor, so the cost does
+/// not depend on the descriptor limit. `None` if `/dev/fd` cannot be read.
+fn open_fds_above_stderr() -> Option<Vec<std::os::fd::RawFd>> {
+    let entries = std::fs::read_dir("/dev/fd").ok()?;
+    let fds = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd| fd > 2)
+        .collect();
+    // The listing's own descriptor is among them; it is closed now that the
+    // iterator is gone, so acting on it later only fails with EBADF.
+    Some(fds)
+}
+
+/// Close every descriptor above stderr that this process inherited, so a
+/// process that becomes the long-lived worker holds no pipe or lock its
+/// caller handed down without close-on-exec (the caller would wait for EOF
+/// on that pipe until the session ends), and neither do the processes the
+/// worker starts. The `babysit` binary calls it first thing in `main` for a
+/// worker invocation (`run --detached-id`). An embedder whose binary serves
+/// as the supervisor (see
+/// [`Babysit::with_supervisor_exe`](crate::Babysit::with_supervisor_exe))
+/// should do the same before it starts a runtime; otherwise the worker keeps
+/// those descriptors open and only marks them close-on-exec, so that its
+/// commands do not inherit them.
+///
+/// It closes what `/dev/fd` lists (Linux and macOS, so both run the same
+/// code). Where `/dev/fd` cannot be read (Linux without `/proc`), one
+/// `close_range` call does it on Linux 5.11 and later.
+///
+/// # Safety
+///
+/// Call it while the process has a single thread and before anything opens
+/// a descriptor it means to keep: it closes every descriptor above 2,
+/// whoever owns it.
+pub unsafe fn close_inherited_fds() {
+    use nix::libc;
+    match open_fds_above_stderr() {
+        Some(fds) => {
+            for fd in fds {
+                // SAFETY: the caller guarantees that no descriptor above 2 is
+                // in use; one that is already closed only fails.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        None => {
+            // SAFETY: as above.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    0 as libc::c_uint,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        None => {}
+    }
+}
+
+/// Mark every open descriptor above stderr close-on-exec. The worker does
+/// this once at startup in case its binary did not run
+/// [`close_inherited_fds`] (an embedder's supervisor): the descriptors stay
+/// open in the worker, but no command it starts inherits them. Unlike
+/// closing, this is safe while other threads run: the worker's own
+/// descriptors are close-on-exec already.
+pub(crate) fn cloexec_open_fds() {
+    use nix::libc;
+    for fd in open_fds_above_stderr().unwrap_or_default() {
+        // SAFETY: F_GETFD/F_SETFD only read and change descriptor flags; a
+        // descriptor that is not open only fails.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
 
 /// The note recorded when the command cannot be started. A launch that finds
 /// it reports the launch as failed.
@@ -130,6 +264,10 @@ impl Babysit {
         // We are the detached worker (re-exec'd with --detached-id): run the
         // headless server loop and never come back until the command exits.
         if let Some(worker_id) = detached_id {
+            // The `babysit` binary closed inherited descriptors before its
+            // runtime started; this covers a supervisor binary that did not,
+            // so the commands started below do not inherit them.
+            cloexec_open_fds();
             let mut env = env;
             if let Some(encoded) = std::env::var_os(WORKER_ENV_VAR) {
                 let encoded = encoded
@@ -746,6 +884,12 @@ impl Babysit {
                 command.pre_exec(|| {
                     nix::unistd::setsid()
                         .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    // The worker outlives this process: it must not hold
+                    // a descriptor the caller handed down to us. One call
+                    // on Linux; elsewhere the worker closes them itself at
+                    // startup (`close_inherited_fds`).
+                    #[cfg(target_os = "linux")]
+                    cloexec_fds_above_stderr();
                     Ok(())
                 });
             }
@@ -914,8 +1058,14 @@ async fn write_running(bs: &Babysit, id: &str, pane: &Pane) -> Result<()> {
 }
 
 /// The shell's exit code for a command that could not be started: 127 when
-/// it was not found, 126 when it is not executable, 1 otherwise.
+/// it was not found, 126 when it is not executable, 1 otherwise. Only a
+/// failure of the start itself is classified: babysit's own setup failing
+/// (the log or the PTY could not be opened) is 1 even when its cause is a
+/// missing file or a denied permission.
 fn spawn_failure_code(error: &anyhow::Error) -> i32 {
+    if error.downcast_ref::<crate::pane::StartError>().is_none() {
+        return 1;
+    }
     for cause in error.chain() {
         if let Some(error) = cause.downcast_ref::<std::io::Error>() {
             match error.kind() {
@@ -1158,6 +1308,93 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Only a failure to start the command itself gets the shell's 126/127:
+    /// babysit's own setup failing (here, the log's directory is missing,
+    /// a `NotFound` too) is 1.
+    #[test]
+    fn only_start_failures_get_shell_codes() {
+        use super::spawn_failure_code;
+        let missing = std::env::temp_dir()
+            .join(format!("babysit-missing-{}", std::process::id()))
+            .join("output.log");
+        for tty in [false, true] {
+            let setup = Pane::spawn(
+                &["true".into()],
+                24,
+                80,
+                &[],
+                Some(&missing),
+                OutputHub::new(),
+                tty,
+            )
+            .err()
+            .expect("the log cannot be opened");
+            assert_eq!(spawn_failure_code(&setup), 1, "{setup:#}");
+            let not_found = Pane::spawn(
+                &["/nonexistent/babysit-test-program".into()],
+                24,
+                80,
+                &[],
+                None,
+                OutputHub::new(),
+                tty,
+            )
+            .err()
+            .expect("the program does not exist");
+            assert_eq!(spawn_failure_code(&not_found), 127, "{not_found:#}");
+        }
+    }
+
+    /// Children started with `child_command` see neither the worker's
+    /// private variable nor (on Linux, where the child marks them itself) a
+    /// descriptor inherited without close-on-exec.
+    #[test]
+    fn child_commands_drop_the_worker_env_and_stray_descriptors() {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // A descriptor without close-on-exec, as a careless caller passes.
+            let (read, write) = nix::unistd::pipe().unwrap();
+            let output = super::child_command("sh")
+                .arg("-c")
+                .arg(format!(
+                    "[ -e /dev/fd/{} ] && echo leaked || echo closed",
+                    write.as_raw_fd()
+                ))
+                .output()
+                .unwrap();
+            drop((read, write));
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(text.trim(), "closed");
+        }
+        // Setting the variable in this test process would race other tests,
+        // so check that the command removes it from what it inherits.
+        let removed = super::child_command("sh")
+            .get_envs()
+            .any(|(name, value)| name == super::WORKER_ENV_VAR && value.is_none());
+        assert!(removed, "the variable is removed from the environment");
+    }
+
+    /// `/dev/fd` lists the open descriptors above stderr, and the worker's
+    /// fallback marks each of them close-on-exec.
+    #[test]
+    fn open_descriptors_are_listed_and_marked_close_on_exec() {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        // Without close-on-exec, as a careless caller hands them down.
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let fds = [read.as_raw_fd(), write.as_raw_fd()];
+        let listed = super::open_fds_above_stderr().expect("/dev/fd is readable");
+        assert!(fds.iter().all(|fd| listed.contains(fd)), "{listed:?}");
+        assert!(listed.iter().all(|&fd| fd > 2), "{listed:?}");
+        super::cloexec_open_fds();
+        for fd in fds {
+            // SAFETY: F_GETFD only reads the flags of a descriptor we own.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "fd {fd}");
+        }
+    }
 
     #[test]
     fn timeout_sentinels_mean_infinite() {

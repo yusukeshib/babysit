@@ -36,7 +36,19 @@ so the terminal does not answer as well.
 
 A command that cannot be started (not found, not executable) fails `run`,
 also with `-d`; the session records exit code 127 (not found), 126 (not
-executable) or 1, with the reason as its note.
+executable) or 1, with the reason as its note. 1 is also the code when
+babysit's own setup fails before the command starts (its log or PTY cannot
+be opened), whatever the cause.
+
+Requests to a live worker (`status`, `screenshot`, `send`, `key`, `resize`,
+`detach`, `restart`, `kill`) wait a bounded time for its answer, so a worker
+that is stopped or wedged never hangs them: about 10 seconds, 15 for `send`
+and `key`, 22 for `send --key`, which may first wait for another send of the
+same key, and 45 for `restart` and `kill`, which may first wait for another
+lifecycle action of the session. `status` and `screenshot` then fall back to
+the state on disk, `expect --screen` keeps to its `--timeout`, and the others
+fail saying that the outcome is unknown. A request line is limited to 64 MiB,
+far above any `send` text the OS lets an argument carry.
 
 `output.log` preserves the raw captured bytes. Its optional sibling
 `output.timestamps.jsonl` records each successfully captured chunk as one
@@ -68,7 +80,9 @@ it is not interpreted. The session's worker keeps the outcome of each key in
 memory (the last 1024 keys, the oldest forgotten first; also across
 `restart`, not after the worker exits). A repeat of a key writes nothing and
 reports the first send's outcome as a duplicate. A repeat that arrives while
-the first send is still writing waits for it and reports its outcome.
+the first send is still writing waits for it and reports its outcome. It
+waits at most 7 seconds in all (longer than a send can take); if a send of
+the key is still in progress then, it fails without writing, not recorded.
 
 A key records its outcome once any byte may have been written. A send that
 failed after that (it timed out after writing part of the text) is recorded
@@ -103,7 +117,8 @@ on stdout. Success exits 0; every failure exits 1:
   `{"error": "…", "written": "none", "unsupported": "key"}`.
 
 No object is printed only when babysit cannot know the outcome: the
-connection to the worker broke after the request was sent, a remote call
+connection to the worker broke after the request was sent or the worker did
+not answer in time (see [How it works](#how-it-works)), a remote call
 failed in transport (exit 255), or the CLI rejected its arguments, such as an empty or too long key (exit
 2).
 Repeating the send with the same key is then safe. The `error` text is for
@@ -197,7 +212,9 @@ $ my-client | babysit --host ts://devbox attach -s rpc --from-now | my-client
 
 `--from-now` skips the backlog replay; `--since BYTES` starts at a raw-log
 offset (from `status --json` `output_bytes`), so a client can resume exactly
-where it stopped. A client that falls more than 4 MiB behind the session
+where it stopped. Both also apply to a `--view-cmd` session, whose formatter
+then gets the output from that point; an offset past the end of the output is
+an error. A client that falls more than 4 MiB behind the session
 catches up from `output.log` without a gap; a `--view-cmd` attach (or a
 client older than protocol 1) is disconnected with an error instead. `detach`
 removes clients even when they stopped reading. Piped stdin is kept across

@@ -348,6 +348,94 @@ const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// How long `send` waits for the command to take its input.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a keyed send waits, in all, for other sends of the same key to
+/// finish before it gives up without writing. One owner's send takes at
+/// most [`SEND_TIMEOUT`] plus a little bookkeeping, so this lets a repeat
+/// wait out the send it duplicates.
+const KEYED_WAIT: std::time::Duration = std::time::Duration::from_secs(7);
+
+/// The longest request line the worker reads (64 MiB, newline included), far
+/// above the largest `send` the CLI can make (an argument is limited by the
+/// OS to well below that). A connection whose line is longer is closed
+/// without a response; clients refuse such a request before sending it
+/// ([`Request::to_line`]).
+pub(crate) const MAX_REQUEST_LINE: u64 = 64 << 20;
+
+/// The largest frame payload an attached client may send (1 MiB). Clients
+/// send input in small reads (a few KiB); a larger header means a broken or
+/// misaligned peer, whose connection is closed instead of allocating it.
+const MAX_CLIENT_FRAME: usize = 1 << 20;
+
+/// Safety bound for the main loop's answer to `kill` and `restart`. Every
+/// lifecycle action the loop takes is bounded by itself (stopping a command
+/// takes at most about 5 seconds), so this is only reached if several are
+/// queued or the worker is wedged; it is not a timing assumption.
+const LIFECYCLE_REPLY_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Extra time a client allows beyond the worker's own bounds for a reply: the
+/// worker's scheduling, disk I/O and the connection.
+const REPLY_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A request line longer than [`MAX_REQUEST_LINE`]: the client refused to
+/// send it, so the worker got nothing.
+#[derive(Debug)]
+pub struct RequestTooLarge {
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for RequestTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the request is {} bytes, over the {} MiB limit of a control request \
+             (JSON-encoded); nothing was sent",
+            self.bytes,
+            MAX_REQUEST_LINE >> 20
+        )
+    }
+}
+
+impl std::error::Error for RequestTooLarge {}
+
+impl Request {
+    /// The line a client sends for this request: its JSON and a newline.
+    /// Fails with [`RequestTooLarge`] if the worker would refuse it as longer
+    /// than [`MAX_REQUEST_LINE`], so the client can tell that nothing was
+    /// sent instead of seeing the connection closed.
+    pub fn to_line(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(self)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_REQUEST_LINE {
+            return Err(RequestTooLarge { bytes: bytes.len() }.into());
+        }
+        Ok(bytes)
+    }
+
+    /// How long a client waits for the worker's answer to this one-shot
+    /// request (writing it and reading the reply) before giving up: the
+    /// worker's own bound for the request plus [`REPLY_MARGIN`]. A worker that
+    /// is stopped or wedged therefore never hangs the client. Kill and
+    /// restart wait longest, so the worker answers them first.
+    pub fn reply_timeout(&self) -> std::time::Duration {
+        match self {
+            Request::Kill | Request::Restart => LIFECYCLE_REPLY_BOUND + FINISH_WAIT + REPLY_MARGIN,
+            Request::Send { .. } => SEND_TIMEOUT + REPLY_MARGIN,
+            // At most `KEYED_WAIT` behind other sends of the same key, then
+            // its own send.
+            Request::SendKeyed { .. } => KEYED_WAIT + SEND_TIMEOUT + REPLY_MARGIN,
+            // No client sends `Log` or `Attach` as a one-shot request: `log`
+            // reads the file, and an attach switches to frames. These arms
+            // only keep the match exhaustive.
+            Request::Log { .. } => REPLY_MARGIN * 6,
+            Request::Attach { .. } => REPLY_MARGIN,
+            Request::Status
+            | Request::Screenshot { .. }
+            | Request::Resize { .. }
+            | Request::Detach => REPLY_MARGIN,
+        }
+    }
+}
+
 fn spawn_listener(listener: UnixListener, handle: Handle) {
     tokio::spawn(async move {
         loop {
@@ -372,11 +460,15 @@ async fn handle_conn(stream: UnixStream, handle: Handle) -> Result<()> {
     let (rd, mut wr) = stream.into_split();
     let mut br = BufReader::new(rd);
     let mut line = String::new();
-    let n = match tokio::time::timeout(REQUEST_READ_TIMEOUT, br.read_line(&mut line)).await {
+    // Bounded: a peer that never ends its line cannot grow it without limit.
+    let mut limited = (&mut br).take(MAX_REQUEST_LINE);
+    let read = limited.read_line(&mut line);
+    let n = match tokio::time::timeout(REQUEST_READ_TIMEOUT, read).await {
         Ok(read) => read?,
         Err(_) => return Ok(()),
     };
-    if n == 0 {
+    if n == 0 || (!line.ends_with('\n') && n as u64 >= MAX_REQUEST_LINE) {
+        // Nothing, or more than any request: close the connection.
         return Ok(());
     }
 
@@ -492,7 +584,10 @@ async fn dispatch(
                 return race_error(handle, "kill", FINISH_WAIT).await;
             }
 
-            match tokio::time::timeout(std::time::Duration::from_secs(7), reply_rx).await {
+            // The main loop answers once the command is gone and the
+            // terminal state is recorded; it may first finish a restart or
+            // kill queued before this one. Only a wedged loop hits the bound.
+            match tokio::time::timeout(LIFECYCLE_REPLY_BOUND, reply_rx).await {
                 Ok(Ok(Ok(data))) => Ok(data),
                 Ok(Ok(Err(error))) => Err(anyhow!(error)),
                 Ok(Err(_)) => {
@@ -516,12 +611,15 @@ async fn dispatch(
                 return race_error(handle, "restart", FINISH_WAIT).await;
             }
             // Stopping the old command can take a few seconds (SIGHUP, then
-            // SIGKILL for a stubborn process group).
-            match tokio::time::timeout(std::time::Duration::from_secs(10), reply_rx).await {
+            // SIGKILL for a stubborn process group), and the loop may first
+            // finish a lifecycle action queued before this one.
+            match tokio::time::timeout(LIFECYCLE_REPLY_BOUND, reply_rx).await {
                 Ok(Ok(Ok(data))) => Ok(data),
                 Ok(Ok(Err(error))) => Err(anyhow!(error)),
                 Ok(Err(_)) => race_error(handle, "restart", FINISH_WAIT).await,
-                Err(_) => Err(anyhow!("timed out waiting for the restart")),
+                Err(_) => Err(anyhow!(
+                    "timed out waiting for the restart; it may still happen"
+                )),
             }
         }
         Request::Detach => {
@@ -565,18 +663,30 @@ async fn send_text(
 /// byte may have been written, and a repeat of the key gets it back marked as
 /// a duplicate instead of writing again. A failure that wrote nothing is not
 /// recorded, so the key can be retried. Waits while another request with the
-/// same key is sending.
+/// same key is sending, for at most [`KEYED_WAIT`] in all; after that it
+/// fails without writing. So the worker answers within `KEYED_WAIT` plus one
+/// [`SEND_TIMEOUT`], however many requests share the key.
 async fn send_keyed(handle: &Handle, text: String, newline: bool, key: &str) -> Response {
     if let Err(error) = send_keys::validate(key) {
         return Response::err(error);
     }
+    let wait_until = tokio::time::Instant::now() + KEYED_WAIT;
     loop {
         let claim = match handle.send_keys.claim(key) {
             Claim::Owner(claim) => claim,
             Claim::Recorded(outcome) => return keyed_response(outcome, true),
             Claim::InFlight(mut done) => {
                 // Fails once the claimant recorded or released the key.
-                let _ = done.changed().await;
+                if tokio::time::timeout_at(wait_until, done.changed())
+                    .await
+                    .is_err()
+                {
+                    return Response::err(format!(
+                        "another send with key `{key}` was still in progress after {}s; \
+                         nothing was written",
+                        KEYED_WAIT.as_secs()
+                    ));
+                }
                 continue;
             }
         };
@@ -776,47 +886,54 @@ async fn handle_attach(
     let mut exit_rx = handle.exit_rx.clone();
     let exited = exit_rx.borrow_and_update().is_some();
 
+    // Every client starts where it asked: at `since` (the log range up to
+    // now, then live output), or with the backlog. An offset past the end is
+    // an error, whatever the session's view.
+    let subscription = match handle.hub.subscribe_resumable(since) {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            if protocol >= 1 {
+                let _ = out.frame(S_READY, &[], &[]).await;
+            }
+            out.error(&error.to_string()).await;
+            return Ok(());
+        }
+    };
+    let log_path = handle.bs.output_log_path(&handle.session_id);
+
     // When a view command is configured, pipe this client's byte stream
-    // (backlog + live) through it before rendering; the recorded log and vt100
-    // screenshot stay raw. The formatter is killed when the `ViewChild` drops
-    // at the end of this fn, so it never outlives the client.
+    // (backlog or log range, then live) through it before rendering; the
+    // recorded log and vt100 screenshot stay raw. The formatter is killed
+    // when the `ViewChild` drops at the end of this fn, so it never outlives
+    // the client.
     let mut notice = None;
     let mut view = None;
-    if let Some(cmd) = handle
+    let mut raw_subscription = None;
+    match handle
         .view_cmd
         .as_deref()
         .filter(|cmd| !cmd.trim().is_empty())
     {
-        match spawn_view_filter(&handle.hub, cmd, handle.exit_rx.clone()) {
-            Ok(child) => view = Some(child),
-            Err(error) => {
-                notice = Some(format!(
-                    "\r\nbabysit: the view command failed to start ({error:#}); showing raw output\r\n"
-                ))
+        Some(cmd) => {
+            match spawn_view_filter(cmd, subscription, since, log_path, handle.exit_rx.clone()) {
+                Ok(child) => view = Some(child),
+                Err((error, subscription)) => {
+                    notice = Some(format!(
+                        "\r\nbabysit: the view command failed to start ({error:#}); showing raw output\r\n"
+                    ));
+                    raw_subscription = Some(subscription);
+                }
             }
         }
+        None => raw_subscription = Some(subscription),
     }
 
     // Raw protocol-v1 clients receive exact offsets: they can reconnect, and
     // a client that falls behind catches up from the log, without a gap or a
     // duplicate. View filters transform bytes, so they (and protocol-0
-    // clients) use the plain stream.
-    let resumable = protocol >= 1 && view.is_none() && notice.is_none();
-    let mut raw = None;
-    if view.is_none() {
-        raw = Some(if resumable {
-            match handle.hub.subscribe_resumable(since) {
-                Ok(subscription) => RawStream::resumable(subscription, since),
-                Err(error) => {
-                    let _ = out.frame(S_READY, &[], &[]).await;
-                    out.error(&error.to_string()).await;
-                    return Ok(());
-                }
-            }
-        } else {
-            RawStream::plain(handle.hub.subscribe())
-        });
-    }
+    // clients, and a raw stream after a notice) use plain output frames.
+    let offsets = protocol >= 1 && view.is_none() && notice.is_none();
+    let raw = raw_subscription.map(|subscription| RawStream::new(subscription, since, offsets));
     if protocol >= 1 && out.frame(S_READY, &[], &[]).await.is_err() {
         return Ok(());
     }
@@ -830,7 +947,9 @@ async fn handle_attach(
         tokio::spawn(async move {
             let mut rd = rd;
             loop {
-                match attach::read_frame(&mut rd).await {
+                // Bounded, so one bad header cannot make the worker
+                // allocate up to 4 GiB.
+                match attach::read_frame_max(&mut rd, MAX_CLIENT_FRAME).await {
                     Ok(Some((C_INPUT, payload))) => {
                         let pane = handle.cmd_pane.lock().await.clone();
                         pane.queue_input(payload).await;
@@ -877,41 +996,42 @@ struct RawStream {
     /// client's backlog, or for a resume (also after lagging) the output not
     /// yet in the log when it subscribed.
     pending: Option<OutputChunk>,
-    /// Offset frames (protocol v1) rather than plain output frames.
-    resumable: bool,
-    /// The offset of the next byte this client gets (protocol v1).
+    /// Offset frames (protocol v1) rather than plain output frames. Only
+    /// such a client catches up from the log after falling behind.
+    offsets: bool,
+    /// The offset of the next byte this client gets.
     next: u64,
     /// While catching up from the log: the end of the range to replay.
     replay_end: Option<u64>,
 }
 
 impl RawStream {
-    fn resumable(subscription: crate::pane::ResumeSubscription, since: Option<u64>) -> Self {
+    fn new(
+        subscription: crate::pane::ResumeSubscription,
+        since: Option<u64>,
+        offsets: bool,
+    ) -> Self {
         let next = since
             .or(subscription.backlog.as_ref().map(|chunk| chunk.offset))
             .unwrap_or(subscription.snapshot_end);
         Self {
             output: subscription.output,
             pending: subscription.backlog,
-            resumable: true,
+            offsets,
             next,
             // Only a resume reads the log; a fresh client starts with the
             // backlog.
-            replay_end: since
-                .is_some_and(|since| since < subscription.snapshot_end)
-                .then_some(subscription.snapshot_end),
+            replay_end: replay_range_end(since, subscription.snapshot_end),
         }
     }
+}
 
-    fn plain(output: OutputReceiver) -> Self {
-        Self {
-            output,
-            pending: None,
-            resumable: false,
-            next: 0,
-            replay_end: None,
-        }
-    }
+/// The end of the log range a client that asked for `since` replays before
+/// live output, if it has one to replay.
+fn replay_range_end(since: Option<u64>, snapshot_end: u64) -> Option<u64> {
+    since
+        .is_some_and(|since| since < snapshot_end)
+        .then_some(snapshot_end)
 }
 
 /// Stream raw output: the backlog or the replayed log range, then live
@@ -941,12 +1061,13 @@ async fn stream_raw(
                         return;
                     }
                 };
-                let offset = raw.next.to_be_bytes();
-                if out
-                    .frame(S_OUTPUT_OFFSET, &offset, &buffer[..read])
-                    .await
-                    .is_err()
-                {
+                let written = if raw.offsets {
+                    out.frame(S_OUTPUT_OFFSET, &raw.next.to_be_bytes(), &buffer[..read])
+                        .await
+                } else {
+                    out.frame(S_OUTPUT, &[], &buffer[..read]).await
+                };
+                if written.is_err() {
                     return;
                 }
                 raw.next += read as u64;
@@ -989,7 +1110,7 @@ async fn stream_raw(
 
         match item {
             Received::Chunk(chunk) => {
-                let written = if raw.resumable {
+                let written = if raw.offsets {
                     out.frame(S_OUTPUT_OFFSET, &chunk.offset.to_be_bytes(), &chunk.data)
                         .await
                 } else {
@@ -1000,7 +1121,7 @@ async fn stream_raw(
                 }
                 raw.next = chunk.end();
             }
-            Received::Lagged if raw.resumable => {
+            Received::Lagged if raw.offsets => {
                 // Catch up from the log: subscribe again (registering for
                 // live output atomically with the current end), replay the
                 // missed range, then continue with the new queue.
@@ -1072,8 +1193,8 @@ async fn stream_view(
     loop {
         tokio::select! {
             biased;
-            _ = view.lagged.notified() => {
-                out.error(&lagged_message()).await;
+            failure = view_failure(&mut view.failure) => {
+                out.error(&failure).await;
                 return;
             }
             bytes = view.output.recv() => match bytes {
@@ -1129,8 +1250,10 @@ async fn stream_view(
 struct ViewChild {
     /// Formatted output for the client. Closes when the formatter exits.
     output: mpsc::Receiver<Vec<u8>>,
-    /// Signalled when the formatter fell too far behind the session.
-    lagged: Arc<Notify>,
+    /// Set when the formatter's input failed: it fell too far behind the
+    /// session, or the log range it was asked to start from could not be
+    /// read.
+    failure: watch::Receiver<Option<String>>,
     child: Option<tokio::process::Child>,
     pumps: [tokio::task::JoinHandle<()>; 2],
 }
@@ -1165,21 +1288,26 @@ impl Drop for ViewChild {
 }
 
 /// Spawn `sh -c <view_cmd>` and splice it between the hub and an attached
-/// client: hub bytes (backlog, then live output) are written to the
+/// client: the client's output (the log range from `since` up to the
+/// subscription, or the backlog, then live output) is written to the
 /// formatter's stdin, and its stdout is forwarded to the client.
 ///
-/// The hub subscription is made only *after* the formatter has spawned and
-/// its stdio pipes are wired, so a spawn failure never registers a client.
+/// A spawn failure hands the subscription back with the error, so the
+/// caller can still stream raw output.
 ///
 /// Once the session has ended (`exit_rx`), the feed writes what is still
 /// queued and closes stdin, so the formatter sees EOF, flushes any buffered
 /// output and exits, which closes the client's output channel.
 fn spawn_view_filter(
-    hub: &OutputHub,
     view_cmd: &str,
+    subscription: crate::pane::ResumeSubscription,
+    since: Option<u64>,
+    log_path: std::path::PathBuf,
     mut exit_rx: watch::Receiver<Option<ExitInfo>>,
-) -> Result<ViewChild> {
-    let mut child = tokio::process::Command::new("sh")
+) -> std::result::Result<ViewChild, (anyhow::Error, crate::pane::ResumeSubscription)> {
+    // The formatter is a child of the worker: it must not inherit the
+    // worker's private environment or stray descriptors.
+    let spawned = tokio::process::Command::from(crate::run::child_command("sh"))
         .arg("-c")
         .arg(view_cmd)
         .stdin(std::process::Stdio::piped())
@@ -1187,24 +1315,56 @@ fn spawn_view_filter(
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("spawning view-cmd")?;
-    let mut stdin = child.stdin.take().context("view-cmd stdin")?;
-    let mut stdout = child.stdout.take().context("view-cmd stdout")?;
-    // All fallible setup is done; now it is safe to register with the hub.
-    let mut output = hub.subscribe();
+        .context("spawning view-cmd")
+        .and_then(|mut child| {
+            let stdin = child.stdin.take().context("view-cmd stdin")?;
+            let stdout = child.stdout.take().context("view-cmd stdout")?;
+            Ok((child, stdin, stdout))
+        });
+    let (child, mut stdin, mut stdout) = match spawned {
+        Ok(spawned) => spawned,
+        Err(error) => return Err((error, subscription)),
+    };
+    let crate::pane::ResumeSubscription {
+        mut output,
+        snapshot_end,
+        backlog,
+    } = subscription;
+    let replay = since.zip(replay_range_end(since, snapshot_end));
     let (tx, rx) = mpsc::channel::<Vec<u8>>(VIEW_OUTPUT_QUEUE);
-    let lagged = Arc::new(Notify::new());
+    let (failure_tx, failure) = watch::channel(None);
 
     // hub → formatter stdin. `write_all` already pushes each chunk into the
     // pipe, so no per-chunk `flush` is needed; dropping `stdin` at the end of
     // this task closes the pipe and delivers EOF to the formatter. A write
     // error (the formatter exited) ends the feed: the worker ignores SIGPIPE.
     let feed = {
-        let lagged = lagged.clone();
         tokio::spawn(async move {
+            // A resume first replays the log range up to the subscription.
+            if let Some((mut next, end)) = replay {
+                let mut file = None;
+                let mut buffer = Vec::new();
+                while next < end {
+                    match read_log_block(&mut file, &log_path, next, end, &mut buffer).await {
+                        Ok(read) => {
+                            if !feed_view(&mut stdin, &buffer[..read], &output, &failure_tx).await {
+                                return;
+                            }
+                            next += read as u64;
+                        }
+                        Err(error) => {
+                            failure_tx.send_replace(Some(format!("{error:#}")));
+                            return;
+                        }
+                    }
+                }
+            }
+            let mut pending = backlog;
             let mut exited = exit_rx.borrow_and_update().is_some();
             loop {
-                let item = if exited {
+                let item = if let Some(chunk) = pending.take() {
+                    Received::Chunk(chunk)
+                } else if exited {
                     match output.try_recv() {
                         Some(item) => item,
                         None => break,
@@ -1221,22 +1381,12 @@ fn spawn_view_filter(
                 };
                 match item {
                     Received::Chunk(chunk) => {
-                        // A formatter that stops reading must still be
-                        // noticed when it falls too far behind.
-                        tokio::select! {
-                            written = stdin.write_all(&chunk.data) => {
-                                if written.is_err() {
-                                    break;
-                                }
-                            }
-                            _ = output.lagged() => {
-                                lagged.notify_one();
-                                break;
-                            }
+                        if !feed_view(&mut stdin, &chunk.data, &output, &failure_tx).await {
+                            break;
                         }
                     }
                     Received::Lagged => {
-                        lagged.notify_one();
+                        failure_tx.send_replace(Some(lagged_message()));
                         break;
                     }
                 }
@@ -1264,10 +1414,41 @@ fn spawn_view_filter(
 
     Ok(ViewChild {
         output: rx,
-        lagged,
+        failure,
         child: Some(child),
         pumps: [feed, drain],
     })
+}
+
+/// Write `data` to a formatter's stdin. False once the feed must end: the
+/// formatter is gone, or it stopped reading and its client fell too far
+/// behind the session (which is recorded as the failure).
+async fn feed_view(
+    stdin: &mut tokio::process::ChildStdin,
+    data: &[u8],
+    output: &OutputReceiver,
+    failure: &watch::Sender<Option<String>>,
+) -> bool {
+    tokio::select! {
+        written = stdin.write_all(data) => written.is_ok(),
+        _ = output.lagged() => {
+            failure.send_replace(Some(lagged_message()));
+            false
+        }
+    }
+}
+
+/// Resolves with a view client's input failure once there is one; never if
+/// its feed ends without one.
+async fn view_failure(failure: &mut watch::Receiver<Option<String>>) -> String {
+    // The borrow ends here: it must not be held across an await.
+    let message = (failure.wait_for(Option::is_some).await)
+        .ok()
+        .map(|message| message.clone().unwrap_or_default());
+    match message {
+        Some(message) => message,
+        None => std::future::pending().await,
+    }
 }
 
 /// Resize the session's terminal and record the size, so a screenshot rendered
@@ -2046,6 +2227,197 @@ mod tests {
         session.exit(0);
         assert_eq!(next_frame(&mut fresh).await.0, attach::S_EXIT);
         finished(fresh_task).await;
+    }
+
+    /// A view attach starts where the client asked, as a raw one does: from
+    /// `since` (the log range, then live output, so `--from-now` skips the
+    /// old output), and an offset past the end is an error.
+    #[tokio::test]
+    async fn a_view_attach_honors_since() {
+        let session = TestSession::new("view-since", Some("cat"));
+        session.hub.broadcast(b"OLD\n");
+        let (mut from_now, now_task) = session.attach(Some(4), 1);
+        let (mut resumed, resumed_task) = session.attach(Some(2), 1);
+        assert_eq!(next_frame(&mut from_now).await.0, attach::S_READY);
+        assert_eq!(next_frame(&mut resumed).await.0, attach::S_READY);
+        let (mut beyond, beyond_task) = session.attach(Some(5), 1);
+        let (text, tag, message) = read_view_until_end(&mut beyond).await;
+        assert!(text.is_empty());
+        assert_eq!(tag, attach::S_ERROR);
+        assert!(String::from_utf8_lossy(&message).contains("beyond"));
+        finished(beyond_task).await;
+
+        session.hub.broadcast(b"NEW\n");
+        session.exit(0);
+        let (text, tag, _) = read_view_until_end(&mut from_now).await;
+        assert_eq!(String::from_utf8_lossy(&text), "NEW\n");
+        assert_eq!(tag, attach::S_EXIT);
+        let (text, tag, _) = read_view_until_end(&mut resumed).await;
+        assert_eq!(String::from_utf8_lossy(&text), "D\nNEW\n");
+        assert_eq!(tag, attach::S_EXIT);
+        finished(now_task).await;
+        finished(resumed_task).await;
+    }
+
+    /// A protocol-0 client that asks for an offset gets it too, in plain
+    /// output frames.
+    #[tokio::test]
+    async fn a_legacy_attach_honors_since() {
+        let session = TestSession::new("legacy-since", None);
+        session.hub.broadcast(b"abcdef");
+        let (mut client, task) = session.attach(Some(3), 0);
+        let (tag, payload) = next_frame(&mut client).await;
+        assert_eq!((tag, payload.as_slice()), (attach::S_OUTPUT, &b"def"[..]));
+        session.exit(0);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_EXIT);
+        finished(task).await;
+    }
+
+    /// A client frame header announcing more than the limit closes the
+    /// connection instead of allocating the payload; the session keeps
+    /// serving.
+    #[tokio::test]
+    async fn an_oversized_client_frame_closes_the_attach() {
+        use tokio::io::AsyncWriteExt;
+        let session = TestSession::new("frame-limit", None);
+        let (mut client, task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
+        client
+            .write_all(&[attach::C_INPUT, 0xff, 0xff, 0xff, 0xff])
+            .await
+            .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), attach::read_frame(&mut client))
+            .await
+            .expect("the connection stays open")
+            .unwrap();
+        assert!(end.is_none(), "unexpected frame {end:?}");
+        finished(task).await;
+        // A new client is still served.
+        let (mut next, next_task) = session.attach(None, 1);
+        assert_eq!(next_frame(&mut next).await.0, attach::S_READY);
+        session.exit(0);
+        assert_eq!(next_frame(&mut next).await.0, attach::S_EXIT);
+        finished(next_task).await;
+    }
+
+    /// A request line longer than the limit is not read to its end: the
+    /// connection is closed without a response.
+    #[tokio::test]
+    async fn an_oversized_request_line_closes_the_connection() {
+        use tokio::io::AsyncWriteExt;
+        let session = TestSession::new("line-limit", None);
+        let (client, server) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_conn(server, session.handle.clone()));
+        let (mut rd, mut wr) = client.into_split();
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'a'; 1 << 20];
+            for _ in 0..=(super::MAX_REQUEST_LINE >> 20) {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), rd.read_to_end(&mut response))
+            .await
+            .expect("the connection is closed");
+        // Closed with unread input, the connection may be reset.
+        if let Err(error) = read {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+        }
+        assert!(response.is_empty());
+        task.await.unwrap().unwrap();
+        writer.await.unwrap();
+    }
+
+    /// A kill queued behind slow lifecycle work is answered when the main
+    /// loop gets to it, not failed after a short fixed timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_kill_confirmation_is_still_reported() {
+        let mut session = TestSession::new("slow-kill", None);
+        let (action_tx, mut action_rx) = mpsc::unbounded_channel();
+        session.handle.action_tx = action_tx;
+        let main_loop = tokio::spawn(async move {
+            if let Some(super::LoopMessage::Kill { reply, .. }) = action_rx.recv().await {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                let _ = reply.send(Ok(serde_json::json!({ "killed": true })));
+            }
+        });
+        let (_flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+        let data = dispatch(Request::Kill, &session.handle, Some(flushed_rx))
+            .await
+            .unwrap();
+        assert_eq!(data, serde_json::json!({ "killed": true }));
+        main_loop.await.unwrap();
+    }
+
+    /// Every one-shot request's client deadline covers the worker's own
+    /// bound for it.
+    #[test]
+    fn reply_timeouts_cover_the_worker_bounds() {
+        use super::{FINISH_WAIT, LIFECYCLE_REPLY_BOUND, SEND_TIMEOUT};
+        assert!(Request::Kill.reply_timeout() > LIFECYCLE_REPLY_BOUND + FINISH_WAIT);
+        assert!(Request::Restart.reply_timeout() > LIFECYCLE_REPLY_BOUND + FINISH_WAIT);
+        let send = Request::Send {
+            text: String::new(),
+            newline: true,
+        };
+        assert!(send.reply_timeout() > SEND_TIMEOUT);
+        let keyed = Request::SendKeyed {
+            text: String::new(),
+            newline: true,
+            key: "k".into(),
+        };
+        assert!(keyed.reply_timeout() > super::KEYED_WAIT + SEND_TIMEOUT);
+        assert!(super::KEYED_WAIT > SEND_TIMEOUT);
+        assert!(Request::Status.reply_timeout() >= Duration::from_secs(5));
+        // The figures docs/concepts.md gives.
+        let secs = |r: &Request| r.reply_timeout().as_secs();
+        assert_eq!(secs(&Request::Status), 10);
+        assert_eq!(secs(&send), 15);
+        assert_eq!(secs(&keyed), 22);
+        assert_eq!(secs(&Request::Kill), 45);
+    }
+
+    /// A keyed send waits for another send of the same key only up to
+    /// `KEYED_WAIT`, then fails without writing (not recorded), so its
+    /// worst case stays within the client's deadline.
+    #[tokio::test]
+    async fn a_keyed_send_stops_waiting_for_its_key() {
+        let session = TestSession::new("send-key-wait", None);
+        let _held = match session.handle.send_keys.claim("k") {
+            crate::send_keys::Claim::Owner(claim) => claim,
+            _ => panic!("a fresh key is free"),
+        };
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let response = send_keyed(&session.handle, "hi".into(), true, "k").await;
+        let waited = started.elapsed();
+        assert!(waited >= super::KEYED_WAIT, "{waited:?}");
+        assert!(
+            waited < super::KEYED_WAIT + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        assert!(!response.ok);
+        assert!(response.data.is_null(), "recorded: {:?}", response.data);
+        let error = response.error.unwrap();
+        assert!(error.contains("nothing was written"), "{error}");
+    }
+
+    /// A request line over the worker's limit is refused by the client
+    /// before anything is sent.
+    #[test]
+    fn an_oversized_request_is_refused_before_sending() {
+        let text = "x".repeat(super::MAX_REQUEST_LINE as usize);
+        let error = Request::Send {
+            text,
+            newline: true,
+        }
+        .to_line()
+        .unwrap_err();
+        assert!(error.is::<super::RequestTooLarge>(), "{error:#}");
+        let line = Request::Status.to_line().unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
     }
 
     /// A connection that never sends its request line is dropped.
