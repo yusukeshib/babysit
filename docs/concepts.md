@@ -268,22 +268,22 @@ A complete line (ending in LF; a CR before it belongs to the line) is replaced
 by the marker line `ESC _ babysit-skip:N ESC \` + LF, where `N` is the byte
 length of the original line including its LF, when it begins (after optional
 whitespace) with `{` and its leading members (dotted `K` for nested objects)
-contain every `K` of one
-flag with exactly the string value `V`. Only the first 1 KiB of a line is read;
-members whose key and value are strings without escapes count, numbers,
-`true`, `false` and `null` are skipped over, and the scan stops at the first
-array value or anything unparsable. An object value is descended into: its
-leading members count under the dotted path `parent.key` (recursively, within
-the same 1 KiB, stopping at an array or anything unparsable at any level), and
-once it ends the scan continues with the parent's members after it. So
-`--skip-json type=message_start,message.role=toolResult` matches
+contain every `K` of one flag with exactly the string value `V`. Only the first
+1 KiB of a line is read; members whose key and value are strings without
+escapes count, numbers, `true`, `false` and `null` are skipped over, and the
+scan stops at the first array value or anything unparsable. An object value is
+descended into: its leading members count under the dotted path `parent.key`
+(recursively, within the same 1 KiB, stopping at an array or anything
+unparsable at any level), and once it ends the scan continues with the parent's
+members after it. So `--skip-json type=message_start,message.role=toolResult`
+matches
 `{"type":"message_start","message":{"role":"toolResult","content":[...]}}`.
 Below a key with an escape nothing counts. A `K` that is not seen within the
-head does not match. Other lines are output byte for
-byte. A line is only judged when its start is known: it starts at offset 0, or
-the byte before it is an LF, so the first line of a `--since` read that starts
-inside a line passes unchanged (see `--skip-partial` below). While the session runs, an unfinished last
-line that could still be replaced (its first bytes do not decide yet, or
+head does not match. Other lines are output byte for byte. A line is only
+judged when its start is known: it starts at offset 0, or the byte before it is
+an LF, so the first line of a `--since` read that starts inside a line passes
+unchanged (see `--skip-partial` below). While the session runs, an unfinished
+last line that could still be replaced (its first bytes do not decide yet, or
 already match) is held back, and the `--json` offset stops before it; with
 `--follow` it is written once it is complete. Once the session has finished,
 such a line will never be complete and is output unchanged. An unfinished line

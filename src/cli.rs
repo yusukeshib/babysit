@@ -400,21 +400,21 @@ pub enum Command {
         )]
         until: Option<u64>,
         /// Replace each complete JSONL line whose leading members (dotted K
-        /// for nested objects) have every K with exactly the string value V by a marker line
-        /// `ESC _ babysit-skip:N ESC \` + LF (N = original line length
-        /// including its LF). Only members whose key and value are strings
-        /// without escapes count; numbers, true, false and null are skipped
-        /// over; the scan stops at the first array value or anything
-        /// unparsable and reads
-        /// at most the line's first 1 KiB. Repeat for alternatives (a line
-        /// matching any one flag is skipped). A dotted K such as message.role
-        /// names a member of a nested object: an object value is descended
-        /// into (within the same 1 KiB), and the scan continues with the
-        /// members after it once it ends. A first line whose start lies
-        /// before --since is not judged (see --skip-partial). While the session runs, an
-        /// unfinished last line that could still be replaced is held back (the
-        /// JSON offset stops before it); once it has finished, such a line is
-        /// output unchanged. Requires --raw.
+        /// for nested objects) have every K with exactly the string value V
+        /// by a marker line `ESC _ babysit-skip:N ESC \` + LF (N = original
+        /// line length including its LF). Only members whose key and value
+        /// are strings without escapes count; numbers, true, false and null
+        /// are skipped over; the scan stops at the first array value or
+        /// anything unparsable and reads at most the line's first 1 KiB.
+        /// Repeat for alternatives (a line matching any one flag is skipped).
+        /// A dotted K such as message.role names a member of a nested object:
+        /// an object value is descended into (within the same 1 KiB), and the
+        /// scan continues with the members after it once it ends. A first
+        /// line whose start lies before --since is not judged (see
+        /// --skip-partial). While the session runs, an unfinished last line
+        /// that could still be replaced is held back (the JSON offset stops
+        /// before it); once it has finished, such a line is output unchanged.
+        /// Requires --raw.
         #[arg(
             long = "skip-json",
             value_name = "K=V[,K=V...]",
