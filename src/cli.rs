@@ -196,7 +196,8 @@ pub enum Command {
         #[arg(long, value_name = "DUR")]
         timeout: Option<String>,
         /// Auto-terminate if the command produces no output for this long
-        /// (e.g. 30s, 5m) — catches hangs an absolute --timeout can't.
+        /// (e.g. 30s, 5m) — catches hangs an absolute --timeout can't. Both
+        /// run on the monotonic clock: time the machine sleeps does not count.
         #[arg(long = "idle-timeout", value_name = "DUR")]
         idle_timeout: Option<String>,
         /// Initial terminal size as COLSxROWS for deterministic TUI layout
@@ -472,7 +473,8 @@ pub enum Command {
     /// bumps on every output chunk (even identical redraws); `screen_hash` only
     /// changes when the on-screen *text* changes — so equal hashes across two
     /// frames mean the screen is genuinely settled (useful for spinners/progress
-    /// bars that `wait-idle` can't detect).
+    /// bars that `wait-idle` can't detect). It is a fixed function of the text
+    /// (64-bit FNV-1a), so the session's worker and a newer CLI agree on it.
     #[command(alias = "shot")]
     Screenshot {
         #[command(flatten)]

@@ -13,7 +13,15 @@ the new instance runs; if it cannot start, the session ends as `killed` with
 exit code 1 and the reason as its note. SIGTERM, SIGINT or SIGHUP sent to the
 worker ends the session like `kill`. `send` writes the text and an Enter
 as one unit and fails if the command has closed its stdin or does not read
-it within 5 seconds (the unwritten rest is then discarded). Enter is what a
+it within 5 seconds. The text is written in pieces of at most 512 bytes,
+each once the input has room for it, and no piece is started after the 5
+seconds or once the failure is reported: the unwritten rest is discarded.
+With plain pipes (`--no-tty`) a started piece never waits, so nothing
+reaches the command after the failure beyond what its input already held. A
+terminal can take a piece in part and wait for room; the rest of that one
+piece (less than 512 bytes) then reaches the command when it reads again,
+and later input (other sends, keystrokes of attached clients, the end of
+input) waits behind it until then. Enter is what a
 terminal sends for it, a carriage return, in a PTY session (the PTY gives
 programs that read lines a line feed), and a line feed in a `--no-tty`
 session.
@@ -66,9 +74,11 @@ A key records its outcome once any byte may have been written. A send that
 failed after that (it timed out after writing part of the text) is recorded
 as failed: repeats fail with the same error, marked as a duplicate, and
 write nothing. A failure that wrote nothing (the command had closed its
-stdin, the send timed out while still waiting behind other input, the session
+stdin, the send timed out before any piece of it was started, for example
+while waiting behind other input or for room in the input, the session
 does not exist or is not running) is not recorded, so the
-same key can be retried. babysit never completes a partial write: what was
+same key can be retried. babysit never completes a partial write beyond
+the piece in progress described above: what was
 written stays as it is, and what to do about it (for example ending a
 half-written line before sending again with a new key) is up to the client,
 which knows the command's input format.
