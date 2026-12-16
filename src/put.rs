@@ -131,38 +131,56 @@ async fn write_new(
             .open(&temp)
             .await
             .with_context(|| format!("creating {}", temp.display()))?;
-        // Through `sync_all`, which can take seconds for a large file.
         tokio::select! {
-            written = async {
-                tokio::io::copy(input, &mut file).await.context("reading stdin")?;
-                file.flush().await?;
-                file.sync_all().await?;
-                anyhow::Ok(())
-            } => written?,
-            signal = &mut interrupted => return Err(Interrupted { signal }.into()),
-        }
-        drop(file);
-        // A signal that came in during the last step.
-        tokio::select! {
-            biased;
-            signal = &mut interrupted => return Err(Interrupted { signal }.into()),
-            () = std::future::ready(()) => {}
-        }
-        for candidate in candidates(name) {
-            let path = dir.join(&candidate);
-            match tokio::fs::hard_link(&temp, &path).await {
-                Ok(()) => return Ok(path),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| format!("writing {}", path.display()));
-                }
+            copied = tokio::io::copy(input, &mut file) => {
+                copied.context("reading stdin")?;
             }
+            signal = &mut interrupted => return Err(Interrupted { signal }.into()),
         }
-        unreachable!("candidates never ends")
+        store(file, &temp, dir, name, interrupted.as_mut()).await
     }
     .await;
     let _ = tokio::fs::remove_file(&temp).await;
     result
+}
+
+/// Syncs `file`, the temp file at `temp` that holds all of the upload, and
+/// links it to the first free name in `dir` (see [`write_new`]), unless
+/// `interrupted` resolves first. That is watched through the flush and the
+/// `sync_all`, which can take seconds for a large file, and checked once
+/// more right before the first link. Leaves `temp` in place.
+async fn store(
+    mut file: tokio::fs::File,
+    temp: &Path,
+    dir: &Path,
+    name: &str,
+    mut interrupted: std::pin::Pin<&mut impl std::future::Future<Output = i32>>,
+) -> Result<PathBuf> {
+    tokio::select! {
+        synced = async {
+            file.flush().await?;
+            file.sync_all().await
+        } => synced.with_context(|| format!("writing {}", temp.display()))?,
+        signal = &mut interrupted => return Err(Interrupted { signal }.into()),
+    }
+    drop(file);
+    // A signal that came in during the last step.
+    tokio::select! {
+        biased;
+        signal = &mut interrupted => return Err(Interrupted { signal }.into()),
+        () = std::future::ready(()) => {}
+    }
+    for candidate in candidates(name) {
+        let path = dir.join(&candidate);
+        match tokio::fs::hard_link(temp, &path).await {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("writing {}", path.display()));
+            }
+        }
+    }
+    unreachable!("candidates never ends")
 }
 
 /// Removes the temp files of `put`s in `dir` whose process is gone (killed
@@ -395,8 +413,62 @@ mod tests {
         }
     }
 
+    /// Opens a temp file in a new `dir` holding `data`, as `write_new` has it
+    /// once stdin has ended.
+    async fn copied(label: &str, data: &[u8]) -> (PathBuf, PathBuf, tokio::fs::File) {
+        let dir = temp_dir(label);
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join(format!(".put.{}.test.part", std::process::id()));
+        std::fs::write(&temp, data).unwrap();
+        let file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&temp)
+            .await
+            .unwrap();
+        (dir, temp, file)
+    }
+
+    /// A signal that is pending when the flush and `sync_all` run (stdin
+    /// has ended and all data is in the temp file) stores nothing: whether
+    /// it wins over the sync or is seen by the check right after it, no link
+    /// is made.
+    #[tokio::test]
+    async fn a_signal_during_the_sync_stores_nothing() {
+        let (dir, temp, file) = copied("signal-sync", b"data").await;
+        let interrupted = std::pin::pin!(std::future::ready(nix::libc::SIGTERM));
+        let result = store(file, &temp, &dir, "a.txt", interrupted).await;
+        let entries = entries(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = result.unwrap_err();
+        let interrupted = error
+            .downcast_ref::<Interrupted>()
+            .expect("not Interrupted");
+        assert_eq!(interrupted.signal, nix::libc::SIGTERM);
+        assert_eq!(
+            entries,
+            [temp.file_name().unwrap().to_os_string()],
+            "something was linked"
+        );
+    }
+
+    /// With no signal, the synced temp file is linked under the name.
+    #[tokio::test]
+    async fn the_synced_upload_is_linked() {
+        let (dir, temp, file) = copied("store", b"data").await;
+        let interrupted = std::pin::pin!(never());
+        let result = store(file, &temp, &dir, "a.txt", interrupted).await;
+        let stored = result
+            .as_ref()
+            .ok()
+            .map(|path| std::fs::read(path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result.unwrap(), dir.join("a.txt"));
+        assert_eq!(stored.unwrap(), b"data");
+    }
+
     /// A signal that comes in once stdin has ended, before the file is linked
-    /// into place, still stores nothing.
+    /// into place, still stores nothing. (A smoke test through `write_new`;
+    /// `a_signal_during_the_sync_stores_nothing` pins the window down.)
     #[tokio::test]
     async fn a_signal_after_the_end_of_stdin_stores_nothing() {
         let dir = temp_dir("signal-late");
