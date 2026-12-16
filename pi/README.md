@@ -678,7 +678,9 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   interruption, or working after one), and `babysit_check` shows the state.
   Whatever run starts next, whoever started it (the user's message after the
   Esc, the compaction's continuation, this pi's message), continues the same
-  task; the task ends at its first settle that is not aborted. That answer is
+  task; the task ends at its first settle that is not aborted (a model error
+  of the aborted run, such as a cancelled retry, is then not its outcome;
+  a task that nothing resumes keeps it in its exit diagnostic). That answer is
   labeled "answered after N interruption(s); resumed by: …" with the first
   line of the message that resumed it, because it may reply to that message
   rather than finish the task. `babysit_send` (mode `auto`) to an idle

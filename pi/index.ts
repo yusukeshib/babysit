@@ -2408,6 +2408,12 @@ export interface Progress {
 	errorMsg?: string;
 	/** The error of the last failed model call, while it is `errorMsg`. */
 	modelErrorMsg?: string;
+	/**
+	 * The model error that `auto_retry_start` cleared, kept until the retry
+	 * ends: restored as `errorMsg` when pi reports the retry failed
+	 * (`auto_retry_end` with `success: false`, for example a cancelled retry).
+	 */
+	retriedErrorMsg?: string;
 	// RPC lifecycle bookkeeping (computed over the analyzed log slice):
 	agentStarts: number;
 	agentEnds: number;
@@ -2750,6 +2756,12 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 		}
 		case "agent_start":
 			progress.agentStarts++;
+			// A run that resumes an interrupted task decides its outcome: the model
+			// error of the aborted run (a cancelled retry, say) is not the outcome.
+			if (progress.interrupted && progress.modelErrorMsg !== undefined && progress.errorMsg === progress.modelErrorMsg) {
+				progress.errorMsg = undefined;
+			}
+			if (progress.interrupted) progress.modelErrorMsg = undefined;
 			progress.interrupted = false;
 			break;
 		case "compaction_start":
@@ -2784,9 +2796,26 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 		// pi retries a transient model error: it is no longer the outcome (a
 		// retry that fails too ends with its own error message).
 		case "auto_retry_start":
-			if (progress.modelErrorMsg !== undefined && progress.errorMsg === progress.modelErrorMsg) progress.errorMsg = undefined;
+			if (progress.modelErrorMsg !== undefined && progress.errorMsg === progress.modelErrorMsg) {
+				progress.retriedErrorMsg = progress.errorMsg;
+				progress.errorMsg = undefined;
+			}
 			progress.modelErrorMsg = undefined;
 			break;
+		// The retry is over. A failed one is the outcome again: pi cancelled it
+		// (an abort during the backoff), which leaves no error of its own, or
+		// the attempts ran out, whose last failed call already set errorMsg.
+		case "auto_retry_end": {
+			const kept = progress.retriedErrorMsg;
+			progress.retriedErrorMsg = undefined;
+			if (event.success !== false || progress.errorMsg !== undefined) break;
+			const finalError = typeof event.finalError === "string" && event.finalError ? event.finalError : undefined;
+			if (kept !== undefined) progress.errorMsg = finalError && finalError !== kept ? `${kept} (${finalError})` : kept;
+			else if (finalError) progress.errorMsg = finalError;
+			// Still the model's error: a run that resumes an aborted task replaces it.
+			progress.modelErrorMsg = progress.errorMsg;
+			break;
+		}
 		case "error":
 			progress.errorMsg = String(event.message ?? event.error ?? line);
 			break;

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
+	buildSubagentDoneResult,
 	expectMatchOffset,
 	parseEvents,
 	parseRpcResponseBytes,
@@ -63,6 +64,49 @@ test("a failed model call is no model response, and a retried one is not the out
 	expect(parseEvents(failedCall("529") + ev({ type: "auto_retry_start", attempt: 1 }) + failedCall("529 again")).errorMsg).toBe("529 again");
 	// Other errors are kept across a retry.
 	expect(parseEvents(ev({ type: "extension_error", error: "boom" }) + ev({ type: "auto_retry_start", attempt: 1 })).errorMsg).toBe("boom");
+	// A retry that pi cancels ends the task with the error it was retrying, not
+	// as a success without an answer: RPC `abort_retry` (the run then settles)…
+	const retrying =
+		ev({ type: "agent_start" }) +
+		failedCall("529 overloaded") +
+		ev({ type: "agent_end", messages: [], willRetry: true }) +
+		ev({ type: "auto_retry_start", attempt: 1 }) +
+		ev({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" });
+	const cancelled = parseEvents(retrying + ev({ type: "agent_settled", aborted: false }));
+	expect(cancelled.errorMsg).toBe("529 overloaded (Retry cancelled)");
+	expect(cancelled.retriedErrorMsg).toBeUndefined();
+	expect(cancelled.done).toBe(true);
+	expect(buildSubagentDoneResult(cancelled)).toEqual({ ok: false, body: "Extension error: 529 overloaded (Retry cancelled)" });
+	// …or an abort during the backoff, which interrupts the task with that error.
+	const aborted = parseEvents(retrying + ev({ type: "agent_settled", aborted: true }));
+	expect(aborted.done).toBe(false);
+	expect(aborted.errorMsg).toBe("529 overloaded (Retry cancelled)");
+	// The run that resumes the interrupted task decides its outcome.
+	const resumed = parseEvents(
+		retrying +
+			ev({ type: "agent_settled", aborted: true }) +
+			ev({ type: "agent_start" }) +
+			answer("done after all") +
+			ev({ type: "agent_end", messages: [] }) +
+			ev({ type: "agent_settled", aborted: false }),
+	);
+	expect(resumed.done).toBe(true);
+	expect(buildSubagentDoneResult(resumed)).toEqual({ ok: true, body: "done after all" });
+	// Retries that ran out keep the last call's own error.
+	expect(
+		parseEvents(
+			failedCall("529") +
+				ev({ type: "auto_retry_start", attempt: 1 }) +
+				failedCall("529 again") +
+				ev({ type: "auto_retry_end", success: false, attempt: 1, finalError: "529 again" }),
+		).errorMsg,
+	).toBe("529 again");
+	// A retry that succeeded leaves no error, and nothing kept to restore later.
+	const recovered = parseEvents(
+		failedCall("529") + ev({ type: "auto_retry_start", attempt: 1 }) + answer("fine") + ev({ type: "auto_retry_end", success: true, attempt: 1 }),
+	);
+	expect(recovered.errorMsg).toBeUndefined();
+	expect(recovered.retriedErrorMsg).toBeUndefined();
 });
 
 test("the startup verdict fails only a first call that failed and is not retried", () => {
