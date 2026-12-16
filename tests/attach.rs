@@ -772,7 +772,9 @@ fn a_terminal_attach_cleans_up_after_an_error() {
 }
 
 /// A client that does not render to a terminal (piped stdout) leaves the
-/// session's size alone: a terminal may be showing it.
+/// session's size alone: a terminal may be showing it. The client runs in a
+/// session of its own (no controlling terminal) and the size is unusual, so
+/// the runner's terminal cannot make the test pass.
 #[test]
 fn a_pipe_attach_does_not_resize_the_session() {
     let root = temp_root("size");
@@ -789,11 +791,11 @@ fn a_pipe_attach_does_not_resize_the_session() {
         "-d",
         "--json",
         "--size",
-        "120x40",
+        "123x45",
         "--",
         "sh",
         "-c",
-        "sleep 1; echo marker; sleep 30",
+        "read x; echo marker; sleep 30",
     ]);
     assert!(
         started.status.success(),
@@ -804,15 +806,26 @@ fn a_pipe_attach_does_not_resize_the_session() {
         .as_str()
         .unwrap()
         .to_string();
-    let mut attached = Command::new(bin())
+    let mut attach = Command::new(bin());
+    attach
         .env("HOME", &root)
         .args(["attach", "-s", &id, "--from-now"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // Output after the attach shows the session has read the hello.
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut attach, || {
+            nix::unistd::setsid()
+                .map(drop)
+                .map_err(std::io::Error::from)
+        });
+    }
+    let mut attached = attach.spawn().unwrap();
+    // The client forwards its piped stdin only once the session has read the
+    // hello, so the marker the line triggers shows the hello was handled.
+    let mut stdin = attached.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
     let mut stdout = attached.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut seen = Vec::new();
@@ -828,6 +841,7 @@ fn a_pipe_attach_does_not_resize_the_session() {
     let seen = reader.join().unwrap();
     assert!(contains(&seen, b"marker"), "{seen:?}");
     assert!(cli(&["detach", "-s", &id]).status.success());
+    drop(stdin);
     let detached = wait_child(&mut attached);
     let shot = cli(&["screenshot", "-s", &id, "--format", "json"]);
     let _ = cli(&["kill", "-s", &id]);
@@ -836,6 +850,6 @@ fn a_pipe_attach_does_not_resize_the_session() {
     let shot: serde_json::Value = serde_json::from_slice(&shot.stdout).unwrap();
     assert_eq!(
         (shot["cols"].as_u64(), shot["rows"].as_u64()),
-        (Some(120), Some(40))
+        (Some(123), Some(45))
     );
 }

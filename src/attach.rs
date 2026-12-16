@@ -416,25 +416,42 @@ async fn attach_stream(
             },
             // Read even after the input side closed, so the detach hotkey
             // keeps working; the bytes are dropped then.
-            event = terminal.input.next(), if ready => match event {
-                InputEvent::Data(bytes) => {
-                    send_input(&mut wr, &mut input_open, C_INPUT, &bytes).await;
-                }
-                InputEvent::Detach(bytes) => {
-                    send_input(&mut wr, &mut input_open, C_INPUT, &bytes).await;
-                    break (0, true);
-                }
-                // stdin closed; keep streaming output.
-                InputEvent::End(rest) => {
-                    send_input(&mut wr, &mut input_open, C_INPUT, &rest).await;
-                    if end_input && input_open && write_frame(&mut wr, C_END_INPUT, &[]).await.is_err() {
-                        input_open = false;
+            event = terminal.input.next(), if ready => {
+                let sent = match event {
+                    InputEvent::Data(bytes) => {
+                        send_input(&mut wr, &mut input_open, C_INPUT, &bytes, terminal).await
                     }
+                    InputEvent::Detach(bytes) => {
+                        // Best effort: the user leaves either way.
+                        if input_open && !bytes.is_empty() {
+                            write_frame_now(&mut wr, C_INPUT, &bytes).await;
+                        }
+                        break (0, true);
+                    }
+                    // stdin closed; keep streaming output.
+                    InputEvent::End(rest) => {
+                        let mut sent =
+                            send_input(&mut wr, &mut input_open, C_INPUT, &rest, terminal).await;
+                        if sent.is_ok() && end_input && input_open {
+                            sent = send_frame(&mut wr, C_END_INPUT, &[], terminal)
+                                .await
+                                .map(|result| input_open = result.is_ok());
+                        }
+                        sent
+                    }
+                };
+                if let Err(interrupt) = sent {
+                    break (interrupt.exit_code(), true);
                 }
             },
             signal = terminal.signals.next(ready) => match signal {
                 TerminalSignal::Resize(cols, rows) => {
-                    send_input(&mut wr, &mut input_open, C_RESIZE, &resize_payload(cols, rows)).await;
+                    let payload = resize_payload(cols, rows);
+                    if let Err(interrupt) =
+                        send_input(&mut wr, &mut input_open, C_RESIZE, &payload, terminal).await
+                    {
+                        break (interrupt.exit_code(), true);
+                    }
                 }
                 TerminalSignal::Exit(code) => break (code, true),
             },
@@ -444,7 +461,8 @@ async fn attach_stream(
     Ok(exit_code)
 }
 
-/// Write one client frame to the session unless an earlier write failed.
+/// Write one client frame to the session unless an earlier write failed,
+/// honoring signals and the detach hotkey meanwhile (see [`send_frame`]).
 /// A failed write means the worker closed the connection; `open` turns false
 /// and later input is dropped, while the caller keeps reading frames.
 async fn send_input<W: AsyncWriteExt + Unpin>(
@@ -452,15 +470,98 @@ async fn send_input<W: AsyncWriteExt + Unpin>(
     open: &mut bool,
     tag: u8,
     payload: &[u8],
-) {
-    if *open && !payload.is_empty() && write_frame(wr, tag, payload).await.is_err() {
+    terminal: &mut Terminal,
+) -> std::result::Result<(), Interrupt> {
+    if *open && !payload.is_empty() && send_frame(wr, tag, payload, terminal).await?.is_err() {
         *open = false;
+    }
+    Ok(())
+}
+
+/// What ended an attach while it waited for something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interrupt {
+    /// The detach hotkey.
+    Detach,
+    /// SIGTERM or SIGHUP (see [`TerminalSignal::Exit`]).
+    Exit(i32),
+}
+
+impl Interrupt {
+    /// The attach's exit code.
+    pub(crate) fn exit_code(self) -> i32 {
+        match self {
+            Self::Detach => 0,
+            Self::Exit(code) => code,
+        }
     }
 }
 
-/// Exit codes for a client ended by a signal: what a shell reports for a
+/// Run `work` (typically a write to the session) while still honoring
+/// SIGTERM, SIGHUP and, for a terminal, the detach hotkey. A write blocks
+/// once the session stops reading its input, possibly for good; the attach
+/// must still end promptly then. An interrupted write is abandoned half
+/// done, so the caller must drop the connection.
+///
+/// A terminal's keystrokes read meanwhile are appended to `typed` (input
+/// that follows the write). Piped stdin is not read meanwhile: it stays
+/// queued.
+pub(crate) async fn unless_interrupted<T>(
+    work: impl std::future::Future<Output = T>,
+    terminal: &mut Terminal,
+    typed: &mut Vec<u8>,
+) -> std::result::Result<T, Interrupt> {
+    tokio::pin!(work);
+    let interactive = terminal.stdin_is_terminal();
+    loop {
+        tokio::select! {
+            result = &mut work => return Ok(result),
+            event = terminal.input.next(), if interactive => match event {
+                InputEvent::Detach(_) => return Err(Interrupt::Detach),
+                InputEvent::Data(bytes) | InputEvent::End(bytes) => typed.extend_from_slice(&bytes),
+            },
+            signal = terminal.signals.next(false) => {
+                if let TerminalSignal::Exit(code) = signal {
+                    return Err(Interrupt::Exit(code));
+                }
+            }
+        }
+    }
+}
+
+/// Write one frame (see [`unless_interrupted`]), then the keystrokes typed
+/// while it was blocked, as input. `Ok(Err)`: a write failed.
+pub(crate) async fn send_frame<W: AsyncWriteExt + Unpin>(
+    wr: &mut W,
+    tag: u8,
+    payload: &[u8],
+    terminal: &mut Terminal,
+) -> std::result::Result<std::io::Result<()>, Interrupt> {
+    let mut typed = Vec::new();
+    let mut result =
+        unless_interrupted(write_frame(wr, tag, payload), terminal, &mut typed).await?;
+    while result.is_ok() && !typed.is_empty() {
+        let bytes = std::mem::take(&mut typed);
+        result = unless_interrupted(write_frame(wr, C_INPUT, &bytes), terminal, &mut typed).await?;
+    }
+    Ok(result)
+}
+
+/// Write one frame only as far as it goes without waiting: best effort on
+/// the way out of an attach, which must not block on a session that does
+/// not read its input. The connection is dropped right after.
+pub(crate) async fn write_frame_now<W: AsyncWriteExt + Unpin>(wr: &mut W, tag: u8, payload: &[u8]) {
+    let write = write_frame(wr, tag, payload);
+    tokio::pin!(write);
+    let _ = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(write.as_mut(), cx))
+    })
+    .await;
+}
+
+/// Exit codes for a process ended by a signal: what a shell reports for a
 /// process killed by it (128 + signal number).
-const SIGNAL_EXIT_BASE: i32 = 128;
+pub(crate) const SIGNAL_EXIT_BASE: i32 = 128;
 
 /// Exit code when stdout's reader went away: what a shell reports for a
 /// process killed by SIGPIPE (128 + 13).
@@ -828,7 +929,8 @@ impl Terminal {
     /// Take over this process's terminal for an attach. The signal handlers
     /// are registered before raw mode is entered: from then on SIGTERM and
     /// SIGHUP are reported by [`TerminalSignals::next`], so every wait of an
-    /// attach loop must also wait for them.
+    /// attach loop, including a write to the session
+    /// ([`unless_interrupted`]), must also wait for them.
     pub(crate) fn enter() -> Result<Self> {
         let stdin_is_terminal = std::io::stdin().is_terminal();
         let stdout_is_terminal = std::io::stdout().is_terminal();
@@ -1121,8 +1223,11 @@ pub(crate) enum TerminalSignal {
 pub(crate) struct TerminalSignals {
     /// SIGWINCH, SIGTERM and SIGHUP; none in tests.
     streams: Option<[tokio::signal::unix::Signal; 3]>,
+    /// Exit codes standing in for SIGTERM and SIGHUP in tests.
+    #[cfg(test)]
+    injected: Option<mpsc::UnboundedReceiver<i32>>,
     /// stdout is a terminal, so its size is the session's.
-    resize: bool,
+    stdout_is_terminal: bool,
 }
 
 impl TerminalSignals {
@@ -1133,7 +1238,9 @@ impl TerminalSignals {
                 signal(SignalKind::terminate())?,
                 signal(SignalKind::hangup())?,
             ]),
-            resize: stdout_is_terminal,
+            #[cfg(test)]
+            injected: None,
+            stdout_is_terminal,
         })
     }
 
@@ -1141,8 +1248,19 @@ impl TerminalSignals {
     pub(crate) fn none() -> Self {
         Self {
             streams: None,
-            resize: false,
+            injected: None,
+            stdout_is_terminal: false,
         }
+    }
+
+    /// Signals for tests: each exit code sent is reported as
+    /// [`TerminalSignal::Exit`].
+    #[cfg(test)]
+    pub(crate) fn injected() -> (mpsc::UnboundedSender<i32>, Self) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut signals = Self::none();
+        signals.injected = Some(rx);
+        (tx, signals)
     }
 
     /// The next signal. Size changes are reported only with `resize` (a
@@ -1150,12 +1268,18 @@ impl TerminalSignals {
     /// terminal. Cancel-safe.
     pub(crate) async fn next(&mut self, resize: bool) -> TerminalSignal {
         let Some([winch, term, hup]) = self.streams.as_mut() else {
+            #[cfg(test)]
+            if let Some(injected) = self.injected.as_mut()
+                && let Some(code) = injected.recv().await
+            {
+                return TerminalSignal::Exit(code);
+            }
             return std::future::pending().await;
         };
         loop {
             tokio::select! {
                 _ = winch.recv(), if resize => {
-                    if self.resize
+                    if self.stdout_is_terminal
                         && let Ok((cols, rows)) = crossterm::terminal::size()
                     {
                         return TerminalSignal::Resize(cols, rows);
@@ -1334,6 +1458,57 @@ mod terminal_tests {
             drop(terminal);
             worker.await.unwrap();
             assert_eq!(out.bytes(), expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SIGTERM ends an attach whose input write is blocked (the session does
+    /// not read its input), with the terminal cleanup; so does the detach
+    /// hotkey.
+    #[tokio::test]
+    async fn an_attach_blocked_on_input_still_ends() {
+        let (bs, dir) = test_babysit();
+        for interactive in [false, true] {
+            let (client, server) = UnixStream::pair().unwrap();
+            // Ready, then never read the input.
+            let worker = tokio::spawn(async move {
+                let mut server = tokio::io::BufReader::new(server);
+                let mut hello = String::new();
+                server.read_line(&mut hello).await.unwrap();
+                write_frame(server.get_mut(), S_READY, &[]).await.unwrap();
+                std::future::pending::<()>().await;
+                drop(server);
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let out = SharedOutput::default();
+            let mut terminal = Terminal::for_test(rx, interactive, true, Box::new(out.clone()));
+            let (signal, signals) = TerminalSignals::injected();
+            terminal.signals = signals;
+            let stdin = tx.clone();
+            let typist = tokio::spawn(async move {
+                // More than the socket buffers hold; then interrupt the
+                // blocked write.
+                stdin.send(vec![b'x'; 4 << 20]).unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if interactive {
+                    stdin.send(vec![DETACH_KEY, DETACH_KEY]).unwrap();
+                } else {
+                    signal.send(143).unwrap();
+                }
+                std::future::pending::<()>().await;
+                drop((stdin, signal));
+            });
+            let attach = attach_stream(&bs, "s1", None, false, client, &mut terminal);
+            let code = tokio::time::timeout(Duration::from_secs(30), attach)
+                .await
+                .expect("the attach hung")
+                .unwrap();
+            assert_eq!(code, if interactive { 0 } else { 143 });
+            drop(terminal);
+            assert_eq!(out.bytes(), TERMINAL_CLEANUP);
+            worker.abort();
+            typist.abort();
+            drop(tx);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

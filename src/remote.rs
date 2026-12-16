@@ -1,6 +1,7 @@
 use crate::attach::{
-    self, C_END_INPUT, C_INPUT, C_RESIZE, InputEvent, OutputSink, S_DETACHED, S_ERROR, S_EXIT,
-    S_OUTPUT, S_OUTPUT_OFFSET, S_READY, Terminal, TerminalInput, TerminalSignal, TerminalSignals,
+    self, C_END_INPUT, C_INPUT, C_RESIZE, InputEvent, Interrupt, OutputSink, S_DETACHED, S_ERROR,
+    S_EXIT, S_OUTPUT, S_OUTPUT_OFFSET, S_READY, Terminal, TerminalInput, TerminalSignal,
+    TerminalSignals,
 };
 use crate::control::Request;
 use crate::pane::ExitInfo;
@@ -583,13 +584,16 @@ struct BridgeConnection(tokio::task::JoinHandle<Result<i32>>);
 
 /// How a bridge's call ended.
 enum BridgeOutcome {
-    /// The transport failed ([`TRANSPORT_FAILURE`]), or the outcome is not
-    /// known: a new connection may work.
+    /// The transport failed ([`TRANSPORT_FAILURE`]), the remote bridge was
+    /// killed by a signal (its serve restarting or shutting down), or the
+    /// outcome is not known: a new connection may work.
     Transport,
     /// The remote bridge itself failed (the session is unknown there, its
     /// state unreadable), or the call could not be made at all: another
     /// connection fails the same way.
     Failed(anyhow::Error),
+    /// The detach hotkey or an exit signal ended the wait for the outcome.
+    Interrupted(Interrupt),
 }
 
 impl BridgeConnection {
@@ -599,9 +603,18 @@ impl BridgeConnection {
     }
 
     /// How the call ended, once the bridge's output has ended. Call it once.
-    async fn outcome(&mut self) -> BridgeOutcome {
-        match tokio::time::timeout(BRIDGE_EXIT_WAIT, &mut self.0).await {
-            Ok(Ok(Ok(TRANSPORT_FAILURE))) => BridgeOutcome::Transport,
+    /// The wait honors the detach hotkey and exit signals; a terminal's
+    /// keystrokes are dropped meanwhile (no session is ready for them).
+    async fn outcome(&mut self, terminal: &mut Terminal) -> BridgeOutcome {
+        let wait = tokio::time::timeout(BRIDGE_EXIT_WAIT, &mut self.0);
+        let exit = match attach::unless_interrupted(wait, terminal, &mut Vec::new()).await {
+            Ok(exit) => exit,
+            Err(interrupt) => return BridgeOutcome::Interrupted(interrupt),
+        };
+        match exit {
+            // `exec` reports a remote command killed by signal n as 128 + n,
+            // and a transport failure as 255.
+            Ok(Ok(Ok(code))) if code >= attach::SIGNAL_EXIT_BASE => BridgeOutcome::Transport,
             Ok(Ok(Ok(code))) => BridgeOutcome::Failed(anyhow::anyhow!(
                 "the remote attach bridge exited with code {code} before the session was ready"
             )),
@@ -835,8 +848,25 @@ enum Handshake {
     Closed,
     /// Reading the bridge's output failed (transport).
     Lost(std::io::Error),
-    Detach,
-    Signal(i32),
+    /// The detach hotkey or an exit signal.
+    Interrupted(Interrupt),
+}
+
+/// End a remote attach on the detach hotkey or an exit signal, cleaning up
+/// the terminal: the exit code. `reconnecting`: the reconnect display is
+/// shown, and a detach clears it.
+fn leave(
+    child: &mut BridgeConnection,
+    terminal: &mut Terminal,
+    interrupt: Interrupt,
+    reconnecting: bool,
+) -> i32 {
+    child.kill();
+    if reconnecting && interrupt == Interrupt::Detach {
+        terminal.output.display(CLEAR_SCREEN);
+    }
+    terminal.finish(true);
+    interrupt.exit_code()
 }
 
 /// Attach to a remote session. `since`: start at this raw-log offset instead
@@ -905,11 +935,13 @@ async fn attach_with(
     let mut visual_reconnect = false;
     let mut reconnect_status = None;
     // Piped input whose write to a bridge failed: sent first once the next
-    // connection is ready.
+    // connection is ready. Only input that no connection took is kept (a
+    // loss after a successful write fails the attach, see `handed_input`).
+    // A write fails only once the bridge's call has ended, so a frame whose
+    // write failed is queued whole; the exec client may in theory already
+    // have relayed a part of it, which the next connection then repeats.
     let mut unsent: VecDeque<Vec<u8>> = VecDeque::new();
     // stdin reached EOF and END_INPUT is still to be sent, after `unsent`.
-    // Once a connection accepted it, it is not sent again: a duplicate would
-    // type a second end-of-file into a PTY session.
     let mut end_unsent = false;
 
     loop {
@@ -921,6 +953,14 @@ async fn attach_with(
         // Piped input was handed to this connection. Nothing acknowledges
         // it, so after a loss nobody knows how much of it arrived.
         let mut handed_input = false;
+        // This connection took END_INPUT. Without input data before it, a
+        // loss sends it again on the next connection: a lost end of input
+        // would leave the command waiting for input forever. A pipe session
+        // ignores a second end; a PTY session gets a second end-of-file if
+        // the first one did arrive.
+        let mut handed_end = false;
+        // Shown on detach while the reconnect display is up.
+        let reconnecting = reconnect_status.is_some() && visual_reconnect;
         let loss = 'connection: {
             let (cols, rows) = terminal.size();
             let hello = serde_json::to_vec(&Request::Attach {
@@ -931,11 +971,18 @@ async fn attach_with(
             })?;
             let mut request = hello;
             request.push(b'\n');
-            if let Err(error) = child_in.write_all(&request).await {
-                // The call ended at once.
-                let reason = format!("failed to send the attach request: {error}");
-                break 'connection Loss::disconnected(reason.clone())
-                    .in_handshake(anyhow::anyhow!(reason));
+            // A terminal's keystrokes are dropped until the session is ready.
+            let write = child_in.write_all(&request);
+            match attach::unless_interrupted(write, terminal, &mut Vec::new()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    // The bridge's call has already ended (a duplex write
+                    // fails only then).
+                    let reason = format!("failed to send the attach request: {error}");
+                    break 'connection Loss::disconnected(reason.clone())
+                        .in_handshake(anyhow::anyhow!(reason));
+                }
+                Err(interrupt) => return Ok(leave(&mut child, terminal, interrupt, reconnecting)),
             }
             // Cancel-safe: stdin and timers win the selects below mid-frame.
             let mut reader = attach::FrameReader::new(BufReader::new(child_out));
@@ -956,12 +1003,12 @@ async fn attach_with(
                         // session is ready, but detach works.
                         event = terminal.input.next(), if interactive => {
                             if let InputEvent::Detach(_) = event {
-                                return Handshake::Detach;
+                                return Handshake::Interrupted(Interrupt::Detach);
                             }
                         }
                         signal = terminal.signals.next(false) => {
                             if let TerminalSignal::Exit(code) = signal {
-                                return Handshake::Signal(code);
+                                return Handshake::Interrupted(Interrupt::Exit(code));
                             }
                         }
                     }
@@ -988,18 +1035,8 @@ async fn attach_with(
                     }
                     terminal.input.discard_pending();
                 }
-                Ok(Handshake::Detach) => {
-                    child.kill();
-                    if reconnect_status.take().is_some() && visual_reconnect {
-                        terminal.output.display(CLEAR_SCREEN);
-                    }
-                    terminal.finish(true);
-                    return Ok(0);
-                }
-                Ok(Handshake::Signal(code)) => {
-                    child.kill();
-                    terminal.finish(true);
-                    return Ok(code);
+                Ok(Handshake::Interrupted(interrupt)) => {
+                    return Ok(leave(&mut child, terminal, interrupt, reconnecting));
                 }
                 // An answer of the remote bridge, not a transport failure:
                 // another connection gets the same answer.
@@ -1007,7 +1044,7 @@ async fn attach_with(
                     child.kill();
                     bail!("remote attach failed: {message}");
                 }
-                Ok(Handshake::Closed) => match child.outcome().await {
+                Ok(Handshake::Closed) => match child.outcome(terminal).await {
                     BridgeOutcome::Transport => {
                         break 'connection Loss::disconnected(
                             "remote attach bridge closed before the attach handshake completed",
@@ -1018,6 +1055,9 @@ async fn attach_with(
                     }
                     BridgeOutcome::Failed(error) => {
                         return Err(error.context(format!("remote attach to session {id} failed")));
+                    }
+                    BridgeOutcome::Interrupted(interrupt) => {
+                        return Ok(leave(&mut child, terminal, interrupt, reconnecting));
                     }
                 },
                 Ok(Handshake::Lost(error)) => {
@@ -1036,23 +1076,33 @@ async fn attach_with(
                 }
             }
 
-            // Input the previous connection could not take goes first.
+            // Input the previous connection could not take goes first
+            // (piped input: no keystrokes are read meanwhile).
             while let Some(bytes) = unsent.front() {
-                if let Err(error) = attach::write_frame(&mut child_in, C_INPUT, bytes).await {
-                    break 'connection Loss::disconnected(format!(
-                        "failed to send remote input: {error}"
-                    ));
+                match attach::send_frame(&mut child_in, C_INPUT, bytes, terminal).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        break 'connection Loss::disconnected(format!(
+                            "failed to send remote input: {error}"
+                        ));
+                    }
+                    Err(interrupt) => return Ok(leave(&mut child, terminal, interrupt, false)),
                 }
                 unsent.pop_front();
                 handed_input = true;
             }
             if end_unsent {
-                if let Err(error) = attach::write_frame(&mut child_in, C_END_INPUT, &[]).await {
-                    break 'connection Loss::disconnected(format!(
-                        "failed to send the end of remote input: {error}"
-                    ));
+                match attach::send_frame(&mut child_in, C_END_INPUT, &[], terminal).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        break 'connection Loss::disconnected(format!(
+                            "failed to send the end of remote input: {error}"
+                        ));
+                    }
+                    Err(interrupt) => return Ok(leave(&mut child, terminal, interrupt, false)),
                 }
                 end_unsent = false;
+                handed_end = true;
             }
 
             loop {
@@ -1119,54 +1169,64 @@ async fn attach_with(
                             InputEvent::Detach(bytes) => {
                                 // Best effort: the user leaves either way.
                                 if !bytes.is_empty() {
-                                    let _ = attach::write_frame(&mut child_in, C_INPUT, &bytes).await;
+                                    attach::write_frame_now(&mut child_in, C_INPUT, &bytes).await;
                                 }
-                                child.kill();
-                                terminal.finish(true);
-                                return Ok(0);
+                                return Ok(leave(&mut child, terminal, Interrupt::Detach, false));
                             }
                             InputEvent::End(bytes) => (bytes, true),
                         };
                         if !bytes.is_empty() {
-                            if let Err(error) = attach::write_frame(&mut child_in, C_INPUT, &bytes).await {
-                                if !interactive {
-                                    unsent.push_back(bytes);
+                            match attach::send_frame(&mut child_in, C_INPUT, &bytes, terminal).await {
+                                Ok(Ok(())) => handed_input |= !interactive,
+                                Ok(Err(error)) => {
+                                    // Keystrokes typed during the write
+                                    // are lost with the connection, as
+                                    // all offline keystrokes are.
+                                    if !interactive {
+                                        unsent.push_back(bytes);
+                                    }
+                                    end_unsent = end && end_input;
+                                    break 'connection Loss::disconnected(format!(
+                                        "failed to send remote input: {error}"
+                                    ));
                                 }
-                                end_unsent = end && end_input;
-                                break 'connection Loss::disconnected(format!(
-                                    "failed to send remote input: {error}"
-                                ));
+                                Err(interrupt) => {
+                                    return Ok(leave(&mut child, terminal, interrupt, false));
+                                }
                             }
-                            handed_input |= !interactive;
                         }
-                        if end
-                            && end_input
-                            && let Err(error) = attach::write_frame(&mut child_in, C_END_INPUT, &[]).await
-                        {
-                            end_unsent = true;
-                            break 'connection Loss::disconnected(format!(
-                                "failed to send the end of remote input: {error}"
-                            ));
+                        if end && end_input {
+                            match attach::send_frame(&mut child_in, C_END_INPUT, &[], terminal).await {
+                                Ok(Ok(())) => handed_end = true,
+                                Ok(Err(error)) => {
+                                    end_unsent = true;
+                                    break 'connection Loss::disconnected(format!(
+                                        "failed to send the end of remote input: {error}"
+                                    ));
+                                }
+                                Err(interrupt) => {
+                                    return Ok(leave(&mut child, terminal, interrupt, false));
+                                }
+                            }
                         }
                     },
                     signal = terminal.signals.next(true) => match signal {
                         TerminalSignal::Resize(cols, rows) => {
-                            if let Err(error) = attach::write_frame(
-                                &mut child_in,
-                                C_RESIZE,
-                                &attach::resize_payload(cols, rows),
-                            )
-                            .await
-                            {
-                                break 'connection Loss::disconnected(format!(
-                                    "failed to resize the remote terminal: {error}"
-                                ));
+                            let payload = attach::resize_payload(cols, rows);
+                            match attach::send_frame(&mut child_in, C_RESIZE, &payload, terminal).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    break 'connection Loss::disconnected(format!(
+                                        "failed to resize the remote terminal: {error}"
+                                    ));
+                                }
+                                Err(interrupt) => {
+                                    return Ok(leave(&mut child, terminal, interrupt, false));
+                                }
                             }
                         }
                         TerminalSignal::Exit(code) => {
-                            child.kill();
-                            terminal.finish(true);
-                            return Ok(code);
+                            return Ok(leave(&mut child, terminal, Interrupt::Exit(code), false));
                         }
                     },
                 }
@@ -1192,6 +1252,7 @@ async fn attach_with(
                 loss.reason
             );
         }
+        end_unsent |= handed_end;
         let wait = reconnect_after_loss(
             &mut reconnect_status,
             ReconnectTarget {
@@ -1428,7 +1489,8 @@ mod tests {
             .expect("the bridge output did not end")
             .unwrap();
         assert!(read.is_empty());
-        let outcome = connection.outcome().await;
+        let (_tx, mut terminal, _) = piped_terminal();
+        let outcome = connection.outcome(&mut terminal).await;
         // Without the tailnet feature the call cannot be made at all.
         assert_eq!(
             matches!(outcome, BridgeOutcome::Transport),
@@ -1662,7 +1724,8 @@ mod tests {
 
     /// After a first connection, an `S_ERROR` answer to the handshake (the
     /// supervisor is gone) or a remote bridge that failed ends the attach;
-    /// only a transport failure is retried.
+    /// only a transport failure or a bridge killed by a signal (its serve
+    /// restarting) is retried.
     #[tokio::test(start_paused = true)]
     async fn only_transport_failures_before_the_handshake_are_retried() {
         let (_tx, mut terminal, _) = piped_terminal();
@@ -1686,6 +1749,8 @@ mod tests {
 
         let (_tx, mut terminal, _) = piped_terminal();
         let transport = fake_bridge(|_, _, _| async { TRANSPORT_FAILURE });
+        let hung_up = fake_bridge(|_, _, _| async { 129 });
+        let terminated = fake_bridge(|_, _, _| async { 143 });
         let works = fake_bridge(|_, _, mut out| async move {
             send(&mut out, S_READY, &[1]).await;
             send(&mut out, S_EXIT, &exit_payload(false, 7)).await;
@@ -1693,12 +1758,161 @@ mod tests {
         });
         let (result, opened) = attach_through(
             &mut terminal,
-            vec![lost_after_ready(), transport, works],
+            vec![lost_after_ready(), transport, hung_up, terminated, works],
             false,
         )
         .await;
         assert_eq!(result.unwrap(), 7);
-        assert_eq!(opened, 3);
+        assert_eq!(opened, 5);
+    }
+
+    /// More piped input than the pipes to the bridge hold.
+    const OVERFLOW: usize = 4 * BRIDGE_PIPE;
+
+    /// A bridge that becomes ready, then types `typed` on the client's
+    /// stdin a second apart, and never reads its input.
+    fn never_reads(stdin: mpsc::UnboundedSender<Vec<u8>>, typed: Vec<Vec<u8>>) -> Bridge {
+        fake_bridge(move |_, input, mut out| async move {
+            send(&mut out, S_READY, &[1]).await;
+            for bytes in typed {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                stdin.send(bytes).unwrap();
+            }
+            std::future::pending::<()>().await;
+            drop((input, out, stdin));
+            0
+        })
+    }
+
+    /// Attach through one bridge; a hang fails the test.
+    async fn attach_once(terminal: &mut Terminal, bridge: Bridge, end_input: bool) -> Result<i32> {
+        let attach = attach_through(terminal, vec![bridge], end_input);
+        let (result, opened) = tokio::time::timeout(Duration::from_secs(60), attach)
+            .await
+            .expect("the attach hung");
+        assert_eq!(opened, 1);
+        result
+    }
+
+    /// SIGTERM ends an attach whose input write is blocked (the remote
+    /// command does not read its input), with the terminal cleanup.
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_ends_an_attach_blocked_on_input() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let out = attach::SharedOutput::default();
+        let mut terminal = Terminal::for_test(rx, false, true, Box::new(out.clone()));
+        let (signal, signals) = TerminalSignals::injected();
+        terminal.signals = signals;
+        tx.send(vec![b'x'; OVERFLOW]).unwrap();
+        let signaller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            signal.send(143).unwrap();
+            signal
+        });
+        let result = attach_once(&mut terminal, never_reads(tx, vec![]), true).await;
+        assert_eq!(result.unwrap(), 143);
+        drop(signaller);
+        drop(terminal);
+        assert_eq!(out.bytes(), attach::TERMINAL_CLEANUP);
+    }
+
+    /// The detach hotkey ends an attach whose keystrokes cannot be written
+    /// (the remote program does not read its input).
+    #[tokio::test(start_paused = true)]
+    async fn detach_works_while_input_is_blocked() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let out = attach::SharedOutput::default();
+        let mut terminal = Terminal::for_test(rx, true, true, Box::new(out.clone()));
+        // Typed after the session is ready: input queued before is dropped.
+        let typed = vec![vec![b'x'; OVERFLOW], vec![0x1c, 0x1c]];
+        let result = attach_once(&mut terminal, never_reads(tx, typed), false).await;
+        assert_eq!(result.unwrap(), 0);
+        drop(terminal);
+        assert_eq!(out.bytes(), attach::TERMINAL_CLEANUP);
+    }
+
+    /// Keystrokes typed while a write is blocked follow it, in order.
+    #[tokio::test(start_paused = true)]
+    async fn keystrokes_typed_during_a_blocked_write_follow_it() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut terminal = Terminal::for_test(rx, true, false, Box::new(std::io::sink()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bridge = {
+            let seen = seen.clone();
+            fake_bridge(move |_, mut input, mut out| async move {
+                send(&mut out, S_READY, &[1]).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(vec![b'x'; OVERFLOW]).unwrap();
+                // The client is blocked on that write: type more.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(b"ab".to_vec()).unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tx.send(b"c".to_vec()).unwrap();
+                while seen.lock().unwrap().len() < OVERFLOW + 3 {
+                    match attach::read_frame(&mut input).await.unwrap() {
+                        Some((C_INPUT, payload)) => seen.lock().unwrap().extend(payload),
+                        other => panic!("unexpected frame {other:?}"),
+                    }
+                }
+                send(&mut out, S_EXIT, &exit_payload(false, 0)).await;
+                0
+            })
+        };
+        assert_eq!(attach_once(&mut terminal, bridge, false).await.unwrap(), 0);
+        let mut expected = vec![b'x'; OVERFLOW];
+        expected.extend_from_slice(b"abc");
+        assert!(*seen.lock().unwrap() == expected);
+    }
+
+    /// The wait for a closed bridge's exit code honors an exit signal.
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_ends_the_wait_for_a_closed_bridge() {
+        let (_tx, mut terminal, _) = piped_terminal();
+        let (signal, signals) = TerminalSignals::injected();
+        terminal.signals = signals;
+        let bridge = fake_bridge(move |_, _, out| async move {
+            // The output ends, but the call does not return.
+            drop(out);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            signal.send(129).unwrap();
+            std::future::pending::<()>().await;
+            drop(signal);
+            0
+        });
+        assert_eq!(
+            attach_once(&mut terminal, bridge, false).await.unwrap(),
+            129
+        );
+    }
+
+    /// A connection lost after it took only the end of piped input (no
+    /// data) is resumed, and the next connection gets the end again.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_end_of_input_is_sent_again() {
+        let (tx, mut terminal, _) = piped_terminal();
+        drop(tx);
+        let ends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ended = |exit: bool| {
+            let ends = ends.clone();
+            fake_bridge(move |_, mut input, mut out| async move {
+                send(&mut out, S_READY, &[0]).await;
+                let frame = attach::read_frame(&mut input).await.unwrap();
+                assert_eq!(frame, Some((C_END_INPUT, vec![])));
+                ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !exit {
+                    return TRANSPORT_FAILURE;
+                }
+                send(&mut out, S_EXIT, &exit_payload(false, 3)).await;
+                0
+            })
+        };
+        let attach = attach_through(&mut terminal, vec![ended(false), ended(true)], true);
+        let (result, opened) = tokio::time::timeout(Duration::from_secs(60), attach)
+            .await
+            .expect("the attach hung");
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(opened, 2);
+        assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// Piped stdin is data: a doubled Ctrl-\ and a trailing one are

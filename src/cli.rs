@@ -200,7 +200,8 @@ pub enum Command {
         #[arg(long = "idle-timeout", value_name = "DUR")]
         idle_timeout: Option<String>,
         /// Initial terminal size as COLSxROWS for deterministic TUI layout
-        /// (default 80x24; an attaching client overrides it).
+        /// (default 80x24; an attaching client whose stdout is a terminal
+        /// overrides it).
         #[arg(long, value_name = "COLSxROWS")]
         size: Option<String>,
         /// Pipe the attach view through this shell command before it reaches an
