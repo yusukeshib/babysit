@@ -590,6 +590,17 @@ impl Babysit {
         })
     }
 
+    /// Set the session's parent in the registry.
+    pub async fn parent(&self, session: Option<String>, parent: String, json: bool) -> Result<()> {
+        let id = session::resolve(self, session).await?;
+        session::write_parent(self, &id, &parent).await?;
+        emit_result(
+            json,
+            serde_json::json!({ "id": id, "parent": parent }),
+            || format!("set parent of session {id} to {parent}"),
+        )
+    }
+
     /// Set (`text`) or remove (`clear`) a session's human-readable title.
     /// Works whether or not the worker is alive. An empty title after
     /// normalization is an error; use `clear` to remove one.

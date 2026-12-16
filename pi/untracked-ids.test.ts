@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { runFakeScenario } from "./test-support/fake-babysit.ts";
+import { FAKE_PI_SESSION, runFakeScenario } from "./test-support/fake-babysit.ts";
 
 test("tools resolve ids by host: tracked ids, babysit ids of tracked sessions, adopted references, and missing ids", () => {
 	const result = runFakeScenario(`
@@ -30,16 +30,16 @@ assert.equal(commands('kill').length, killsBefore);
 const badHost = await call('check', { id: 'build', host: '--help' });
 assert(badHost.isError && /Invalid host/.test(text(badHost)), JSON.stringify(badHost));
 
-// An untracked session on another host is adopted as a reference, with its registry parent.
+// An untracked session on another host is adopted as a reference.
 const foreign = await call('check', { id: 'other-proc', host: 'ts://alpha' });
 assert(!foreign.isError, JSON.stringify(foreign));
 assert.deepEqual(
   { kind: meta('other-proc').kind, parent: meta('other-proc').parent, host: meta('other-proc').host, babysitId: meta('other-proc').babysitId, notified: meta('other-proc').notified, description: meta('other-proc').description },
-  { kind: 'process', parent: 'x', host: 'ts://alpha', babysitId: 'other-proc', notified: true, description: 'Other build' },
+  { kind: 'process', parent: null, host: 'ts://alpha', babysitId: 'other-proc', notified: true, description: 'Other build' },
 );
 assert(commands('log').some((c) => c.host === 'ts://alpha' && c.args.includes('other-proc')), 'the log came from the session host');
 
-// A pi RPC agent is adopted as an agent, its answer window starting now.
+// Even after reparenting to this pi, an adopted agent is a reference.
 const agent = await call('check', { id: 'other-agent' });
 assert(!agent.isError, JSON.stringify(agent));
 assert.equal(meta('other-agent').kind, 'subagent');
@@ -50,6 +50,7 @@ assert.equal(meta('other-agent').subagentCollectedOffset, meta('other-agent').pr
 // The default listing marks references; sessions started here are not marked.
 const listed = await call('check', { state: 'all' });
 assert.match(text(listed), /other-proc +\\[process host=ts:\\/\\/alpha reference\\]/);
+assert.match(text(listed), /other-agent +\\[subagent reference\\]/);
 assert.match(text(listed), /build +\\[process\\] /);
 
 // Explicit kill reaches a reference (and only then).
@@ -66,7 +67,7 @@ const clash = await call('check', { id: 'build', host: 'ts://beta' });
 assert(clash.isError && /already uses "build"/.test(text(clash)), JSON.stringify(clash));
 `, {
 		sessions: {
-			local: { "other-agent": { id: "other-agent", state: "running", alive: true, parent: null, cmd: ["/usr/local/bin/pi", "--mode", "rpc"], title: "Their agent" } },
+			local: { "other-agent": { id: "other-agent", state: "running", alive: true, parent: FAKE_PI_SESSION, cmd: ["/usr/local/bin/pi", "--mode", "rpc"], title: "Their agent" } },
 			"ts://alpha": { "other-proc": { id: "other-proc", state: "running", alive: true, parent: "x", cmd: ["sh", "-c", "make"], title: "Other build", started_at: "2026-12-14T00:00:00Z" } },
 		},
 		logs: { "other-agent": '{"type":"agent_settled"}\n' },

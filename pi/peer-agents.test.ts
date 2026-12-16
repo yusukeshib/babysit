@@ -474,8 +474,8 @@ const listed = await call('check', { scope: 'agents' });
 assert(!listed.isError, JSON.stringify(listed));
 const out = text(listed);
 assert(out.includes('local  lead-pi  "Lead agent"  parent=none  running  (this pi)'), out);
-// Adopted by host and id, it is still started here: its parent is this pi.
-assert(out.includes('ts://box  kid  "Kid"  parent=lead-pi  running  (tracked here as kid, started here)'), out);
+// The listing shows the registry parent, but adoption does not imply launch.
+assert(out.includes('ts://box  kid  "Kid"  parent=lead-pi  running  (tracked here as kid)'), out);
 assert(!out.includes('build') && !out.includes('old-agent'), out);
 assert(out.includes('ts://gone'), out);
 assert.deepEqual(read().calls.find((c) => c.args.includes('--all-hosts')).args, ['list', '--all-hosts', '--json', '--recent', '1d']);

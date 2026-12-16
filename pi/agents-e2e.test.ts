@@ -15,7 +15,7 @@ afterEach(() => {
 
 const run = (args: Record<string, unknown>) => ({ name: "babysit_run", args: { description: "E2E agent", profile: "subagent", timeout: "5m", ...args } });
 
-test("an agent starts an agent; parents are recorded; killing the middle agent leaves its child running", async () => {
+test("killing the middle agent and changing its child's parent leaves the task running", async () => {
 	world = new World();
 	world.scripts({
 		lead: [{ tools: [run({ name: "mid", task: "FAKE_SCRIPT:mid", reapAfter: "none" })] }, { text: "started mid" }],
@@ -38,10 +38,23 @@ test("an agent starts an agent; parents are recorded; killing the middle agent l
 	expect(world.record(leaf)?.state).toBe("running");
 	expect(world.record(lead)?.state).toBe("running");
 
-	// The orphaned child still works and answers.
+	// The lead can take the orphan's parent link without interrupting its pending RPC task.
+	const changed = world.bs(["parent", "-s", leaf, lead, "--json"]);
+	expect(JSON.parse(changed.stdout)).toEqual({ id: leaf, parent: lead });
+	expect(world.record(leaf)).toMatchObject({ id: leaf, parent: lead, state: "running" });
+	expect((await world.rpc(leaf, { type: "get_state" })).isStreaming).toBe(true);
 	world.openGate("leaf");
 	await world.settled(leaf);
 	expect(lastAnswer(world, leaf)).toBe("leaf done");
+
+	world.scripts({
+		collect: [
+			{ tools: [{ name: "babysit_wait", args: { description: "Read the leaf's answer", id: leaf, latest: true, timeout: "20s" } }] },
+			{ text: "read" },
+		],
+	});
+	await world.prompt(lead, "collect");
+	expect(world.toolResults(lead, "babysit_wait").at(-1)).toContain("leaf done");
 }, 90_000);
 
 test("an agent that keeps working past its hard budget steers itself at 80 %, then exits with code 1 after the grace, and babysit_check shows why", async () => {

@@ -154,7 +154,7 @@ impl Babysit {
         self.sessions_dir().join(id)
     }
 
-    /// `<session_dir>/meta.json` — static metadata, written once at start.
+    /// `<session_dir>/meta.json` — session metadata, including the current parent.
     pub fn meta_path(&self, id: &str) -> PathBuf {
         self.session_dir(id).join("meta.json")
     }

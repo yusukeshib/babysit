@@ -37,13 +37,14 @@ test("untracked sessions are terminated on quit only when their parent chain rea
 			row("done-child", "proc-1", "exited"),
 			row("agent-1", "pi-self"),
 			row("agent-work", "agent-1"),
+			{ ...row("moved", "proc-1"), cmd: ["/usr/bin/pi", "--mode=rpc"] },
 			row("manual", null),
 			row("other-pi-child", "other-pi"),
 			row("loop-a", "loop-b"),
 			row("loop-b", "loop-a"),
 		]],
 		// babysit forwards the parent to remote hosts.
-		["ts://alpha", [row("remote-child", "child"), row("remote-proc", "pi-self")]],
+		["ts://alpha", [row("remote-child", "child"), row("remote-proc", "pi-self"), row("remote-work", "moved")]],
 	]);
 	const found = sessionsStartedByOwnProcesses(registries, new Set(["proc-1", "remote-proc"]), new Set(["proc-1", "remote-proc", "agent-1"]));
 	expect(found).toEqual([
@@ -119,6 +120,9 @@ for (const [name, extra] of [['agent', { parent: 'pi-self', reapAfter: '120s', t
 state.sessions['child-000000'] = { id: 'child-000000', state: 'running', alive: true, parent: meta('bounded').babysitId };
 state.sessions['grandchild-000000'] = { id: 'grandchild-000000', state: 'running', alive: true, parent: 'child-000000' };
 state.sessions['agent-work-000000'] = { id: 'agent-work-000000', state: 'running', alive: true, parent: 'agent-000000' };
+// An untracked agent moved under a process still owns its own work.
+state.sessions['moved-000000'] = { id: 'moved-000000', state: 'running', alive: true, parent: meta('bounded').babysitId, cmd: ['pi', '--mode', 'rpc'] };
+state.sessions['moved-work-000000'] = { id: 'moved-work-000000', state: 'running', alive: true, parent: 'moved-000000' };
 fs.writeFileSync(process.env.FAKE_STATE, JSON.stringify(state));
 const kills = () => read().calls.filter((args) => args[0] === 'kill').map((args) => args[args.indexOf('-s') + 1]);
 const errors = [];
@@ -133,7 +137,7 @@ const idOf = (name) => fs.existsSync(metaDir + '/' + name + '.json') ? meta(name
 const expected = ${JSON.stringify(expectedKilled)}.map(idOf).sort();
 assert.deepEqual([...new Set(kills())].sort(), expected);
 const running = Object.values(read().sessions).filter((s) => s.state === 'running').map((s) => s.id).sort();
-const all = ['bounded', 'unbounded', 'agent', 'endless-agent', 'top-level-agent', 'foreign', 'old-agent', 'manual', 'child', 'grandchild', 'agent-work'].map(idOf);
+const all = ['bounded', 'unbounded', 'agent', 'endless-agent', 'top-level-agent', 'foreign', 'old-agent', 'manual', 'child', 'grandchild', 'agent-work', 'moved', 'moved-work'].map(idOf);
 assert.deepEqual(running, all.filter((id) => !expected.includes(id)).sort());
 console.log('quit scenario passed');
 process.exit(0);

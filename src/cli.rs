@@ -707,6 +707,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Change the recorded parent without restarting the session
+    Parent {
+        #[command(flatten)]
+        sel: SessionSel,
+        /// Running parent session on this host, with all ancestors available here
+        #[arg(value_name = "ID")]
+        parent: String,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
     /// Set or clear a session's human-readable title (shown by `ls` instead
     /// of the command, and as `title` in `list --json` and `events`)
     Title {
