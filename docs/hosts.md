@@ -36,13 +36,13 @@ shutting down). A refusal by the remote serve (for example of an unknown
 peer) currently also reports exit code 255, so it is retried like a
 transport failure. When the remote bridge answers that the attach cannot
 work (the session is unknown there, or its supervisor is no longer running)
-or exits with another code, the attach fails at once. A remote `attach` takes its session from `-s`; it
-does not fall back to `$BABYSIT_SESSION_ID`, which names a local session.
-The terminal is handled as for a local attach: the session's status queries
-are not passed to your terminal, a `--no-tty` session's lines start at column
-0, and SIGTERM or SIGHUP restores the terminal. SIGTERM, SIGHUP and the
-detach hotkey end the attach even while the remote command does not read
-its input.
+or exits with another code, the attach fails at once. A remote `attach`
+takes its session from `-s`; it does not fall back to `$BABYSIT_SESSION_ID`,
+which names a local session. The terminal is handled as for a local attach:
+the session's status queries are not passed to your terminal, a `--no-tty`
+session's lines start at column 0, and SIGTERM or SIGHUP restores the
+terminal. SIGTERM, SIGHUP and the detach hotkey end the attach even while
+the remote command does not read its input.
 Sessions using `run --view-cmd` have a transformed stream without stable raw
 byte offsets, so their remote attach returns an error after transport loss
 instead of replaying duplicate output. `run -d` starts the remote worker without

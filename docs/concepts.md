@@ -200,8 +200,8 @@ running). The end of a foreground remote `run`'s piped stdin is different:
 when a lost connection took it but no input data, the next connection sends
 it again, since losing it would leave the command waiting for input forever
 (a pipe session ignores a second end; a PTY session sees a second
-end-of-file if the first one did arrive). A protocol that must not lose requests needs its own
-acknowledgement and retry; `send --key` (see
+end-of-file if the first one did arrive). A protocol that must not lose
+requests needs its own acknowledgement and retry; `send --key` (see
 [Idempotent send](#idempotent-send)) delivers one request without
 duplicating it when it has to be retried. `attach`, local or remote, forwards
 piped stdin byte for byte (the Ctrl-\ Ctrl-\ detach hotkey is read only from
