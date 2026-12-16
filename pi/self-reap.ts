@@ -91,11 +91,7 @@ export const BEFORE_EXIT_BOUND_MS = 20_000;
 /** Cleanup run before an agent exits on its own; bounded by BEFORE_EXIT_BOUND_MS. */
 export type BeforeExit = () => Promise<void>;
 
-/**
- * Run `beforeExit` (bounded by `boundMs`; errors are ignored), then `exit`.
- * Self-exits use `process.exit`, which emits no `session_shutdown`, so they
- * run the quit cleanup through this instead.
- */
+/** Why a tool call is blocked once a self-exit has begun. */
 export const EXITING_REFUSAL = "This agent is stopping itself and takes no new work.";
 
 /**
@@ -110,6 +106,11 @@ export function refuseWorkWhileExiting(pi: Pick<ExtensionAPI, "on">, exiting: ()
 	pi.on("tool_call", () => (exiting() ? { block: true, reason: EXITING_REFUSAL } : undefined));
 }
 
+/**
+ * Run `beforeExit` (bounded by `boundMs`; errors are ignored), then `exit`.
+ * Self-exits use `process.exit`, which emits no `session_shutdown`, so they
+ * run the quit cleanup through this instead.
+ */
 export async function exitAfterCleanup(
 	code: number,
 	beforeExit: BeforeExit | undefined,

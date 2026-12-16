@@ -316,7 +316,8 @@ Agents use the same registries and commands, so `host` works for them too:
   `babysit log --raw --follow --since N` per running agent started here or
   owing this pi an answer, and for the length of a `babysit_wait` on any other
   agent; otherwise (a reference that is only inspected) an agent is read
-  incrementally when a tool call asks, with no resident stream. Results show `babysit [--host …] log -s … --raw` as the log locator.
+  incrementally when a tool call asks, with no resident stream. Results show
+  `babysit [--host …] log -s … --raw` as the log locator.
 - **Responses** to the RPC commands pi-babysit sends (`get_state`, `prompt`,
   `steer`) are awaited with `babysit expect --json` and read from the front of
   the range, up to the offset `expect` reports, with streaming updates

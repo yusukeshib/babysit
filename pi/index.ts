@@ -7238,7 +7238,7 @@ export default function (pi: ExtensionAPI) {
 				return {
 					content: [{
 						type: "text",
-						text: `${params.id} handled the message without taking it as ${mode === "steer" ? "steering" : "a task"} (an agent that is stopping itself, after its idle reap or budget, refuses new work); no answer to it will come.`,
+						text: `${params.id} handled the message without taking it as ${mode === "steer" ? "steering" : mode === "resume" ? "a message that resumes its task" : "a task"} (for example an agent that is stopping itself after its idle reap or budget); no answer to it will come.`,
 					}],
 					isError: true,
 					details: { mode, disposition: "handled" },
