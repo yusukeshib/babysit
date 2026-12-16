@@ -259,6 +259,19 @@ The `babysit_run` description also becomes the babysit session title, shown by
 without the `title` command simply gets no title; the launch is unaffected and
 that host is not asked again until Pi restarts.
 
+## Activity of a pi under babysit
+
+A pi that runs as a babysit session (`$BABYSIT_SESSION_ID` is set: an agent
+started by another agent, or a top-level agent started by babysit-app) reports
+its own activity with `babysit activity`: `busy` at every `agent_start`, `idle`
+at every `agent_settled` (also after an aborted run: pi then waits for input),
+and `idle` at session start. `babysit list --json` and `babysit events` show it
+as `activity` while the session is live, so babysit-app can mark the agents
+that are working. The calls never block pi: they run one at a time in the
+background, and only the latest state is written next. Failures are ignored;
+an older babysit without the `activity` command is not asked again until Pi
+restarts.
+
 ## One model for every host
 
 Every session lives in the default babysit registry of its host (this machine

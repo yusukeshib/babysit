@@ -196,6 +196,45 @@ test("the usage of agents an agent started rolls up into its session totals, a g
 	expect(await world.totals(loner)).toMatchObject({ input: 6_000_000, output: 6 });
 }, 120_000);
 
+test("every agent reports busy in babysit list while a run is in progress and idle once it settles, an aborted run included", async () => {
+	world = new World();
+	world.scripts({
+		lead: [{ tools: [run({ name: "child", task: "FAKE_SCRIPT:child", reapAfter: "none" })] }, { gate: "lead", text: "lead done" }],
+		child: [{ gate: "never", text: "never sent" }],
+	});
+	const activity = (id: string) => world!.record(id)?.activity;
+	const becomes = (id: string, wanted: "busy" | "idle") =>
+		until(() => activity(id) === wanted, () => `${id} to report ${wanted} (now ${activity(id) ?? "none"})`);
+
+	// A top-level agent, started without a parent as babysit-app does: idle
+	// from session start.
+	const lead = world.startAgent("lead");
+	await becomes(lead, "idle");
+	await world.rpc(lead, { type: "prompt", message: "FAKE_SCRIPT:lead" });
+	await becomes(lead, "busy");
+
+	// An agent it started reports its own activity too, and an aborted run
+	// (Esc in babysit-app) leaves it idle although its task goes on.
+	const child = await world.idOf("child");
+	await becomes(child, "busy");
+	await world.rpc(child, { type: "abort" });
+	await becomes(child, "idle");
+
+	// The lead's run is still held on its gate until it is opened.
+	expect(activity(lead)).toBe("busy");
+	world.openGate("lead");
+	await world.settled(lead);
+	await becomes(lead, "idle");
+
+	// A session that ended reports no activity.
+	expect(world.bs(["kill", "-s", child]).code).toBe(0);
+	const ended = await until(() => {
+		const record = world!.record(child);
+		return record && record.state !== "running" ? record : undefined;
+	}, "child to end");
+	expect(ended.activity).toBeUndefined();
+}, 90_000);
+
 /** Text of the last assistant message in a session's log. */
 function lastAnswer(w: World, id: string): string | undefined {
 	const message = w.events(id).filter((event) => event.type === "message_end" && event.message?.role === "assistant").at(-1)?.message;

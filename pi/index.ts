@@ -3369,6 +3369,89 @@ export async function setSessionTitle(host: string, babysitId: string, descripti
 	}
 }
 
+/** What a session's program reports with `babysit activity`. */
+export type Activity = "busy" | "idle";
+
+/** A reporter of one session's activity (see {@link createActivityReporter}). */
+export interface ActivityReporter {
+	/** Request `activity`; never blocks and never throws. */
+	report(activity: Activity): void;
+	/** Resolves once every requested activity was tried (for tests). */
+	flushed(): Promise<void>;
+}
+
+/**
+ * Report a session's activity through `write` (one `babysit activity` call),
+ * fire-and-forget: `report` returns at once, calls run one at a time, and only
+ * the latest requested activity is written next, so the last state wins even
+ * when requests arrive faster than calls end. A request equal to what the last
+ * successful call wrote is skipped. Failures are swallowed (the next request
+ * retries); once babysit answers "unrecognized subcommand" (a babysit older
+ * than the activity release), the reporter stops for good.
+ */
+export function createActivityReporter(
+	write: (activity: Activity) => Promise<{ code: number; stderr: string }>,
+): ActivityReporter {
+	let wanted: Activity | undefined;
+	/** What the last successful call wrote; unknown after a failure. */
+	let stored: Activity | undefined;
+	/** The latest request whose call failed, not retried until requested again. */
+	let failed: Activity | undefined;
+	let unsupported = false;
+	let running = false;
+	let drained: Promise<void> = Promise.resolve();
+	const drain = async () => {
+		try {
+			for (;;) {
+				const activity = wanted;
+				if (unsupported || activity === undefined || activity === stored || activity === failed) return;
+				let result: { code: number; stderr: string } | undefined;
+				try {
+					result = await write(activity);
+				} catch {
+					result = undefined;
+				}
+				if (result?.code === 0) {
+					stored = activity;
+					if (failed === activity) failed = undefined;
+				} else {
+					stored = undefined;
+					failed = activity;
+					if (result && /unrecognized subcommand/.test(result.stderr)) unsupported = true;
+				}
+			}
+		} finally {
+			// Synchronously after the last check: a request after this starts a new drain.
+			running = false;
+		}
+	};
+	return {
+		report(activity) {
+			if (unsupported) return;
+			wanted = activity;
+			failed = undefined;
+			if (running) return;
+			running = true;
+			drained = drain();
+		},
+		flushed: () => drained,
+	};
+}
+
+/**
+ * This pi's own activity, reported to the babysit session it runs as (busy
+ * while a run is in progress, idle otherwise), so that `babysit list` and
+ * babysit-app can show which agents are working. Only a pi under babysit
+ * (`$BABYSIT_SESSION_ID`) reports anything.
+ */
+const ownActivity = createActivityReporter((activity) =>
+	bs(["activity", "-s", ownSessionId ?? "", activity], { rawId: true }),
+);
+
+function reportOwnActivity(activity: Activity): void {
+	if (ownSessionId) ownActivity.report(activity);
+}
+
 /** Forward session environment as `run --env`; unset values keep the host's own. */
 function pushEnvArgs(bsArgs: string[], env: Record<string, string | undefined> | undefined, remote: boolean): void {
 	for (const [name, value] of Object.entries(env ?? {})) {
@@ -5611,6 +5694,9 @@ export default function (pi: ExtensionAPI) {
 
 	let polling = false;
 	pi.on("session_start", async (_event, ctx) => {
+		// No run is in progress at session start (also after a reload or a
+		// session switch, which may follow a run that never settled here).
+		reportOwnActivity("idle");
 		// Do not expose the built-in bash tool only to reject it after the model has
 		// already paid for a failed tool turn. The tool_call hook remains a fallback
 		// if another extension/preset re-enables bash later in the session.
@@ -5691,8 +5777,16 @@ export default function (pi: ExtensionAPI) {
 	// Deliver anything that became ready while the agent was busy as soon as it
 	// goes idle, instead of waiting for the next tick.
 	pi.on("agent_settled", () => {
+		// Aborted or not, pi runs nothing more on its own now.
+		reportOwnActivity("idle");
 		steering.onSettled();
 		runPollTick();
+	});
+
+	// Each run (a prompt, a retry, a queued continuation) marks pi busy until
+	// the next agent_settled.
+	pi.on("agent_start", () => {
+		reportOwnActivity("busy");
 	});
 
 	let pollCtx: ExtensionContext | undefined;

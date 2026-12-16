@@ -200,6 +200,13 @@ impl Babysit {
         self.session_dir(id).join("title")
     }
 
+    /// `<session_dir>/activity` — optional activity (`busy` or `idle`) the
+    /// session's own program reports with `babysit activity`. Written
+    /// atomically (temp file + rename).
+    pub fn activity_path(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join("activity")
+    }
+
     /// `<root>/host-label` — this host's human-readable label, set by
     /// `babysit host-label` (see [`crate::host`]).
     pub fn host_label_path(&self) -> PathBuf {

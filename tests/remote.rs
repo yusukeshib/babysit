@@ -153,6 +153,32 @@ async fn remote_run_forwards_the_title_and_title_command_is_proxied() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn activity_command_is_proxied() {
+    let serve = FakeServe::start("ractivity", Fault::None);
+    blocking(move || {
+        let id =
+            started_id(&serve.cli(&["--host", HOST, "run", "-d", "--json", "--", "sleep", "30"]));
+        let row = || {
+            let output = serve.cli(&["--host", HOST, "list", "--json"]);
+            assert!(output.status.success(), "{}", stderr(&output));
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()[0].clone()
+        };
+        let set = serve.cli(&["--host", HOST, "activity", "-s", &id, "busy", "--json"]);
+        assert!(set.status.success(), "{}", stderr(&set));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&set.stdout).unwrap(),
+            serde_json::json!({"id": id, "activity": "busy"})
+        );
+        assert_eq!(row()["activity"], "busy");
+        let cleared = serve.cli(&["--host", HOST, "activity", "-s", &id, "--clear"]);
+        assert!(cleared.status.success(), "{}", stderr(&cleared));
+        assert!(row().get("activity").is_none());
+        let _ = serve.cli(&["--host", HOST, "kill", "-s", &id]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn incompatible_remote_is_rejected_before_foreground_run_creation() {
     let serve = FakeServe::start("rold", Fault::Incompatible);
     blocking(move || {

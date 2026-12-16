@@ -525,6 +525,12 @@ async fn run() -> Result<()> {
             clear,
             json,
         } => bs.title(sel.session, text, clear, json).await,
+        cli::Command::Activity {
+            sel,
+            activity,
+            clear,
+            json,
+        } => bs.activity(sel.session, activity, clear, json).await,
         cli::Command::HostLabel { text, clear, json } => {
             babysit::host::command(&bs, babysit::host::Field::Label, text, clear, json)
         }

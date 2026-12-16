@@ -127,6 +127,7 @@ _babysit() {
                 'flag:Flag a session for human attention'
                 'unflag:Clear a session attention flag'
                 'title:Set or clear a session title'
+                'activity:Report a session busy or idle, or clear it'
                 'attach:Attach your terminal to a session (detach: Ctrl-\ Ctrl-\)'
                 'detach:Detach any terminal attached to a session'
                 'prune:Delete finished or dead sessions'
@@ -281,6 +282,14 @@ _babysit() {
                         '--json[Emit a JSON result]' \
                         '(--clear)1:title:'
                     ;;
+                activity)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
+                        '(1)--clear[Remove the activity]' \
+                        '--json[Emit a JSON result]' \
+                        '(--clear)1:activity:(busy idle)'
+                    ;;
                 restart|r|detach|resize|flag|unflag)
                     _arguments \
                         "$__bs_host_spec" \
@@ -369,7 +378,7 @@ _babysit() {
                             run list hosts host-label host-description events status log
                             screenshot cat put
                             wait restart kill send key expect wait-idle resize
-                            flag unflag title attach detach prune upgrade serve
+                            flag unflag title activity attach detach prune upgrade serve
                             tailnet pi config
                         )
                         _describe 'subcommand' helpcmds
