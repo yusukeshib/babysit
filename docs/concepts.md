@@ -175,7 +175,9 @@ with a remote babysit of any version.
 `babysit parent -s CHILD NEW_PARENT` changes one link in the registry without
 restarting the session or its children. The new parent must be running on
 the same host. All its ancestors must be available on that host so babysit
-can rule out a cycle. This does not transfer Pi's pending replies or usage records.
+can rule out a cycle. `babysit parent -s CHILD --clear` removes the link
+instead: the session becomes top-level, as if started with `run --no-parent`.
+Neither transfers Pi's pending replies or usage records.
 
 ## Namespaces
 

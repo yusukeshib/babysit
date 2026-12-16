@@ -590,14 +590,23 @@ impl Babysit {
         })
     }
 
-    /// Set the session's parent in the registry.
-    pub async fn parent(&self, session: Option<String>, parent: String, json: bool) -> Result<()> {
+    /// Set the session's parent in the registry, or remove it (`None`,
+    /// `--clear`).
+    pub async fn parent(
+        &self,
+        session: Option<String>,
+        parent: Option<String>,
+        json: bool,
+    ) -> Result<()> {
         let id = session::resolve(self, session).await?;
-        session::write_parent(self, &id, &parent).await?;
+        session::write_parent(self, &id, parent.as_deref()).await?;
         emit_result(
             json,
             serde_json::json!({ "id": id, "parent": parent }),
-            || format!("set parent of session {id} to {parent}"),
+            || match &parent {
+                Some(parent) => format!("set parent of session {id} to {parent}"),
+                None => format!("cleared parent of session {id}"),
+            },
         )
     }
 

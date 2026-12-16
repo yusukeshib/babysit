@@ -1045,8 +1045,9 @@ pub async fn read_status(bs: &Babysit, id: &str) -> Result<Status> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Change only the parent link. The worker keeps its own session id and control socket.
-pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: &str) -> Result<()> {
+/// Change only the parent link (`None` removes it: the session becomes
+/// top-level). The worker keeps its own session id and control socket.
+pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: Option<&str>) -> Result<()> {
     use tokio::io::AsyncWriteExt as _;
 
     // Two concurrent changes must not each pass the cycle check against the old tree.
@@ -1066,25 +1067,15 @@ pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: &str) -> Result
     if stored.get("id").is_none_or(|value| value != id) {
         return Err(anyhow!("no session matching `{id}`"));
     }
-    let mut seen = std::collections::HashSet::from([id.to_owned()]);
-    let mut current = resolve_one(bs, parent).await?;
-    loop {
-        if !seen.insert(current.clone()) {
-            return Err(anyhow!("parent {parent} would create a cycle"));
+    match parent {
+        Some(parent) => {
+            check_new_parent(bs, id, parent).await?;
+            stored.insert("parent".into(), parent.into());
         }
-        let meta = read_meta(bs, &current).await?;
-        if meta.id != current {
-            return Err(anyhow!("no session matching `{current}`"));
+        None => {
+            stored.remove("parent");
         }
-        if current == parent && !is_owner_alive(&meta, &read_status(bs, parent).await?) {
-            return Err(anyhow!("parent {parent} is not running"));
-        }
-        let Some(ancestor) = meta.parent else { break };
-        current = resolve_one(bs, &ancestor)
-            .await
-            .with_context(|| format!("cannot verify ancestor {ancestor} of {parent} locally"))?;
     }
-    stored.insert("parent".into(), parent.into());
     let bytes = serde_json::to_vec_pretty(&stored)?;
     let tmp = unique_temp_path(&bs.session_dir(id), "meta.json");
     let mut file = tokio::fs::OpenOptions::new()
@@ -1104,6 +1095,31 @@ pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: &str) -> Result
         return Err(error).with_context(|| format!("writing parent for {id}"));
     }
     mark_registry_changed(bs).await
+}
+
+/// A new parent of `id` must be running here, and it and its ancestors
+/// must be known here and must not lead back to `id`. Called with the
+/// session tree locked.
+async fn check_new_parent(bs: &Babysit, id: &str, parent: &str) -> Result<()> {
+    let mut seen = std::collections::HashSet::from([id.to_owned()]);
+    let mut current = resolve_one(bs, parent).await?;
+    loop {
+        if !seen.insert(current.clone()) {
+            return Err(anyhow!("parent {parent} would create a cycle"));
+        }
+        let meta = read_meta(bs, &current).await?;
+        if meta.id != current {
+            return Err(anyhow!("no session matching `{current}`"));
+        }
+        if current == parent && !is_owner_alive(&meta, &read_status(bs, parent).await?) {
+            return Err(anyhow!("parent {parent} is not running"));
+        }
+        let Some(ancestor) = meta.parent else { break };
+        current = resolve_one(bs, &ancestor)
+            .await
+            .with_context(|| format!("cannot verify ancestor {ancestor} of {parent} locally"))?;
+    }
+    Ok(())
 }
 
 /// Write an attention note for a session (`babysit flag`). Creates the
@@ -1503,13 +1519,20 @@ mod tests {
                 .unwrap();
             write_status(&bs, id, &Status::starting()).await.unwrap();
         }
-        tokio::try_join!(write_parent(&bs, "b", "a"), write_parent(&bs, "c", "b")).unwrap();
+        tokio::try_join!(
+            write_parent(&bs, "b", Some("a")),
+            write_parent(&bs, "c", Some("b"))
+        )
+        .unwrap();
         for parent in ["a", "A", "c", "missing"] {
-            assert!(write_parent(&bs, "a", parent).await.is_err(), "{parent}");
+            assert!(
+                write_parent(&bs, "a", Some(parent)).await.is_err(),
+                "{parent}"
+            );
         }
-        assert!(write_parent(&bs, "A", "c").await.is_err());
+        assert!(write_parent(&bs, "A", Some("c")).await.is_err());
         assert_eq!(read_meta(&bs, "a").await.unwrap().parent, None);
-        write_parent(&bs, "c", "a").await.unwrap();
+        write_parent(&bs, "c", Some("a")).await.unwrap();
         assert_eq!(
             read_meta(&bs, "c").await.unwrap().parent.as_deref(),
             Some("a")
@@ -1518,7 +1541,7 @@ mod tests {
         tokio::fs::remove_dir_all(bs.session_dir("a"))
             .await
             .unwrap();
-        let error = write_parent(&bs, "b", "c").await.unwrap_err();
+        let error = write_parent(&bs, "b", Some("c")).await.unwrap_err();
         assert!(error.to_string().contains("ancestor a"));
         let b = read_meta(&bs, "b").await.unwrap();
         assert_eq!(b.parent.as_deref(), Some("a"));
@@ -1526,12 +1549,20 @@ mod tests {
         let mut status = Status::starting();
         status.state = State::Exited;
         write_status(&bs, "b", &status).await.unwrap();
-        let error = write_parent(&bs, "c", "b").await.unwrap_err();
+        let error = write_parent(&bs, "c", Some("b")).await.unwrap_err();
         assert!(error.to_string().contains("not running"));
         let file = tokio::fs::metadata(bs.meta_path("c")).await.unwrap();
         assert_eq!(file.permissions().mode() & 0o077, 0);
         assert!(!read_tty(&bs, "c").await.unwrap());
         assert_eq!(read_size(&bs, "c").await, Some((120, 40)));
+        // Clearing makes it top-level, whatever its parent's state, and
+        // keeps the worker's metadata; clearing again is a no-op.
+        write_parent(&bs, "c", None).await.unwrap();
+        assert_eq!(read_meta(&bs, "c").await.unwrap().parent, None);
+        write_parent(&bs, "c", None).await.unwrap();
+        assert!(!read_tty(&bs, "c").await.unwrap());
+        assert_eq!(read_size(&bs, "c").await, Some((120, 40)));
+        assert!(write_parent(&bs, "missing", None).await.is_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

@@ -511,7 +511,9 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
         cli::Command::Resize { sel, size, json } => bs.resize(sel.session, size, json).await,
         cli::Command::Flag { sel, message, json } => bs.flag(sel.session, message, json).await,
         cli::Command::Unflag { sel, json } => bs.unflag(sel.session, json).await,
-        cli::Command::Parent { sel, parent, json } => bs.parent(sel.session, parent, json).await,
+        cli::Command::Parent {
+            sel, parent, json, ..
+        } => bs.parent(sel.session, parent, json).await,
         cli::Command::Title {
             sel,
             text,
