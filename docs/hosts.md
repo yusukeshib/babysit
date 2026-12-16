@@ -91,7 +91,26 @@ dials the peer, so it must run on the client too.
 - **Environment:** remote commands inherit serve's environment, not a login
   shell. `serve install` records the current `PATH` in the service. They
   start in the home directory, as sshd does, whatever serve's own working
-  directory is (`/` under launchd).
+  directory is (`/` under launchd). serve's own variables are not passed
+  on: `TS_AUTHKEY` (an auth key that logs a new node in without the login
+  URL), `TS_CONTROL_URL` (another control server, such as Headscale),
+  `BABYSIT_SERVE_TRACE` (an `EnvFilter` such as `ts_runtime=debug,warn`
+  that writes the tailnet runtime's tracing to serve's log) and
+  `BABYSIT_SERVE_LOCK_FD` (internal, see below).
+- **One serve per host:** serve holds an exclusive lock on
+  `~/.babysit/tailnet/serve.lock` for its whole life, through its own
+  restarts (it hands the lock to its new image in `BABYSIT_SERVE_LOCK_FD`),
+  so a second `babysit serve` fails with `already running` instead of
+  taking over the node and its socket. A self-restart (see below) runs
+  whatever binary is installed at serve's path by then. After a downgrade
+  to a babysit older than 0.50.0, which does not know the lock, that old
+  image keeps the lock's descriptor open and every remote command it
+  starts inherits it, session workers included; once babysit is upgraded
+  again, a new serve fails with `already running` until those commands
+  exit (`fuser -v` or `lsof` on the lock file lists them). So after a
+  downgrade, stop serve and start it again (for example with your service
+  manager) instead of letting it restart itself: a freshly started old
+  serve holds no lock and passes nothing on.
 - **Gateway only:** sessions belong to their workers, so restarting or
   upgrading serve never stops them. On Linux this relies on the unit from
   `babysit serve install` 0.23.2 or newer (`KillMode=process`); with an older
@@ -140,6 +159,17 @@ dials the peer, so it must run on the client too.
   chunk, so streamed output such as `attach` and `log --follow` arrives
   without delay) when both ends run 0.24 or later; older peers on either
   side keep working uncompressed.
+- **Input flow control:** input for a remote command (piped stdin of a
+  foreground `run`, `put`) is sent within a 1 MiB window that the remote
+  serve grants as the command takes it, so a command that does not read
+  its stdin for a while holds the client back without looking like a lost
+  connection. When either end predates this, the remote serve holds input
+  back by not reading the connection, and gives up on the client after a
+  minute in which the command takes no input. If the local stdin fails to
+  read, the connection is dropped without an end of input, so the remote
+  command is hung up rather than finishing on a truncated input, and the
+  call exits 255 (unless the command's exit status had already arrived:
+  then the call exits with it).
 - **Paths:** traffic goes directly between the two nodes over UDP when
   NAT traversal succeeds (as between a Mac on a home network and a GCP
   VM), and through DERP relays otherwise, with more latency and less

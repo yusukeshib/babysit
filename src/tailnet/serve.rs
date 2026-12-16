@@ -1,5 +1,6 @@
-//! `babysit serve` (the resident gateway), the `__tailnet-exec` helper, and the
-//! `babysit tailnet status|login` clients of its local socket.
+//! `babysit serve` (the resident gateway), the in-process exec client that
+//! `--host ts://<name>` uses (and the legacy `__tailnet-exec` helper around
+//! it), and the `babysit tailnet status|login` clients of its local socket.
 //!
 //! serve is only a gateway: sessions stay owned by their own workers, so
 //! restarting it never touches them.
@@ -128,6 +129,9 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         None => super::default_node_name()?,
     };
     let socket = bs.serve_socket_path();
+    let dir = prepare_state_dir(bs)?;
+    let lock = InstanceLock::acquire(&dir.join(LOCK_FILE))?;
+    // A serve from before the lock (0.49 and older) holds none.
     if UnixStream::connect(&socket).await.is_ok() {
         bail!(
             "babysit serve is already running (socket {})",
@@ -137,7 +141,6 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
 
     raise_open_file_limit();
     reap_inherited_children();
-    let dir = prepare_state_dir(bs)?;
     let key_file = dir.join("keys.json");
     let key_state = tailscale::config::load_key_file(&key_file, Default::default())
         .await
@@ -187,7 +190,13 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
 
     let listener = bind_local(&socket)?;
     let local = tokio::spawn(local_loop(listener, shared.clone()));
-    let supervisor = tokio::spawn(supervise(shared.clone(), config, auth_key, socket.clone()));
+    let supervisor = tokio::spawn(supervise(
+        shared.clone(),
+        config,
+        auth_key,
+        socket.clone(),
+        lock.fd(),
+    ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -198,7 +207,91 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     local.abort();
     let _ = std::fs::remove_file(&socket);
     log("stopped");
+    drop(lock);
     Ok(())
+}
+
+/// serve's lock file in its state directory (see [`InstanceLock`]).
+const LOCK_FILE: &str = "serve.lock";
+
+/// The environment variable that hands the lock's descriptor to the new
+/// image of a restarting serve (see [`restart_process`]).
+const LOCK_FD_VAR: &str = "BABYSIT_SERVE_LOCK_FD";
+
+/// The single-instance lock: an exclusive `flock` on [`LOCK_FILE`], held for
+/// serve's whole life, through its restarts. Two serves with the same node
+/// keys would fight over the node, and the second would remove the first
+/// one's socket.
+struct InstanceLock(nix::fcntl::Flock<std::fs::File>);
+
+impl InstanceLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let inherited = std::env::var(LOCK_FD_VAR)
+            .ok()
+            .and_then(|fd| fd.parse().ok());
+        Self::acquire_with(path, inherited)
+    }
+
+    /// [`Self::acquire`], taking over the descriptor `inherited` when it is
+    /// open on `path` (see [`inherited_lock`]).
+    fn acquire_with(path: &Path, inherited: Option<std::os::fd::RawFd>) -> Result<Self> {
+        use nix::fcntl::{Flock, FlockArg};
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match inherited.and_then(|fd| inherited_lock(path, fd)) {
+            Some(file) => file,
+            None => std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("opening {}", path.display()))?,
+        };
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => Ok(Self(lock)),
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) => bail!(
+                "babysit serve is already running (it holds {})",
+                path.display()
+            ),
+            Err((_, errno)) => Err(errno).with_context(|| format!("locking {}", path.display())),
+        }
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.0.as_raw_fd()
+    }
+}
+
+/// The lock a restarting serve handed to this image (see
+/// [`restart_process`]): descriptor `fd` (from [`LOCK_FD_VAR`]), if it is
+/// open on `path`. Locking it again keeps the lock the old image held, with
+/// no moment in which another serve could take it.
+fn inherited_lock(path: &Path, fd: std::os::fd::RawFd) -> Option<std::fs::File> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    if fd <= 2 {
+        return None;
+    }
+    // Open at all? (A stale variable may name nothing, or anything.)
+    fcntl(fd, FcntlArg::F_GETFD).ok()?;
+    // The commands serve runs must not inherit it, even when it is not
+    // taken over below (say the lock file was removed while the previous
+    // image ran): `restart_process` cleared the flag for the exec. Only
+    // `restart_process` sets the variable, so the descriptor is the old
+    // lock's; it is not closed, as an unknown descriptor must never be.
+    fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).ok()?;
+    // SAFETY: `fd` is open, and nothing else in this process uses it: it
+    // was handed over by the previous image, which this one replaced. The
+    // probe does not close it unless it is taken over below.
+    let probe = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let (open, named) = (probe.metadata().ok()?, std::fs::metadata(path).ok()?);
+    if (open.dev(), open.ino()) != (named.dev(), named.ino()) {
+        return None;
+    }
+    Some(std::mem::ManuallyDrop::into_inner(probe))
 }
 
 /// Start the node and serve until it dies, then start serve again as a fresh
@@ -216,6 +309,7 @@ async fn supervise(
     config: tailscale::Config,
     auth_key: Option<String>,
     socket: PathBuf,
+    lock_fd: std::os::fd::RawFd,
 ) {
     let node = shared.status.lock().unwrap().node.clone();
     if let Some(warning) = super::service::outdated_unit_warning() {
@@ -266,7 +360,7 @@ async fn supervise(
     tokio::time::sleep(RESTART_DELAY).await;
     exec::RUNNING.signal_all(nix::sys::signal::Signal::SIGKILL);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    restart_process(&socket);
+    restart_process(&socket, lock_fd);
 }
 
 /// Start the node and serve on it until it dies. Returns why it stopped.
@@ -289,18 +383,24 @@ async fn run_node(
 /// Replaces this process with a fresh `babysit serve` (same executable,
 /// arguments and environment; same pid, so a service manager sees no exit).
 /// The local socket file is removed first: the new process must not mistake
-/// it for another running serve. Exits if the exec fails, so a service
-/// manager can restart serve instead.
-fn restart_process(socket: &Path) -> ! {
+/// it for another running serve. The single-instance lock (`lock_fd`) stays
+/// open across the exec and the new image takes it over (see
+/// [`inherited_lock`]), so no other serve can start in between. Exits if the
+/// exec fails, so a service manager can restart serve instead.
+fn restart_process(socket: &Path, lock_fd: std::os::fd::RawFd) -> ! {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use std::os::unix::process::CommandExt;
     let _ = std::fs::remove_file(socket);
     // The path serve was started as (e.g. /opt/homebrew/bin/babysit), so an
     // upgraded binary is picked up; current_exe may name a removed file.
     let exe = super::stable_exe();
     log(format!("restarting serve ({})", exe.display()));
-    let error = std::process::Command::new(&exe)
-        .args(std::env::args_os().skip(1))
-        .exec();
+    let mut command = std::process::Command::new(&exe);
+    command.args(std::env::args_os().skip(1));
+    if fcntl(lock_fd, FcntlArg::F_SETFD(FdFlag::empty())).is_ok() {
+        command.env(LOCK_FD_VAR, lock_fd.to_string());
+    }
+    let error = command.exec();
     log(format!("restarting serve failed: {error}; exiting"));
     std::process::exit(1);
 }
@@ -383,55 +483,90 @@ async fn serve_node(shared: &Arc<Shared>, device: &Arc<Device>) -> anyhow::Error
         status.login_url = None;
     }
     log(format!("listening on {ipv4}:{PORT}"));
-    let mut health = tokio::time::interval(HEALTH_INTERVAL);
+    let health = async {
+        let mut health = tokio::time::interval(HEALTH_INTERVAL);
+        loop {
+            health.tick().await;
+            if let Err(error) = health_check(shared, device).await {
+                return error.context("tailnet runtime stopped");
+            }
+        }
+    };
+    accept_while_healthy(
+        || listener.accept(),
+        health,
+        |stream| handle_peer(shared, device, stream),
+    )
+    .await
+}
+
+/// Accept connections and hand each to `handle` until `health` ends, then
+/// return its error. `health` runs alongside the accepts, not in turns with
+/// them: a health check waits up to [`LOOKUP_TIMEOUT`] for control (twice,
+/// see `health_check`), and a peer's exec client gives up on a connection
+/// that is not answered within its keepalive timeout. An accept is dropped
+/// only when `health` ends.
+async fn accept_while_healthy<T, E, A, Fut>(
+    mut accept: A,
+    health: impl std::future::Future<Output = anyhow::Error>,
+    mut handle: impl FnMut(T),
+) -> anyhow::Error
+where
+    E: std::fmt::Display,
+    A: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    tokio::pin!(health);
     loop {
-        let stream = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok(stream) => stream,
+        tokio::select! {
+            biased;
+            error = &mut health => return error,
+            accepted = accept() => match accepted {
+                Ok(connection) => handle(connection),
                 Err(error) => {
                     log(format!("accept failed: {error}"));
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            },
-            _ = health.tick() => {
-                if let Err(error) = health_check(shared, device).await {
-                    return error.context("tailnet runtime stopped");
-                }
-                continue;
-            }
-        };
-        let shared = shared.clone();
-        let device = device.clone();
-        tokio::spawn(async move {
-            let remote = stream.remote_addr();
-            let verdict = tokio::time::timeout(
-                PEER_CHECK_TIMEOUT,
-                check_peer(&shared, &device, remote.ip()),
-            )
-            .await
-            .unwrap_or_else(|_| Err("timed out looking up the peer".into()));
-            let peer_name = verdict
-                .as_ref()
-                .map(|(name, _)| name.clone())
-                .unwrap_or_default();
-            match verdict.and_then(|(_, result)| result) {
-                Ok(()) => {
-                    // A peer reached this node: it carries traffic, so
-                    // timeouts so far are not its fault.
-                    shared.connect_timeouts.connected();
-                    if let Err(error) = exec::serve(stream, &shared.exe, Keepalive::default()).await
-                    {
-                        log(format!("exec from {peer_name} ({remote}): {error:#}"));
+                    tokio::select! {
+                        error = &mut health => return error,
+                        _ = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
                     }
                 }
-                Err(reason) => {
-                    log(format!("refused {peer_name} ({remote}): {reason}"));
-                    exec::refuse(stream, &format!("refused by babysit serve: {reason}")).await;
+            },
+        }
+    }
+}
+
+/// Authorize an accepted tailnet connection and serve its exec request, in
+/// a task of its own.
+fn handle_peer(shared: &Arc<Shared>, device: &Arc<Device>, stream: tailscale::netstack::TcpStream) {
+    let shared = shared.clone();
+    let device = device.clone();
+    tokio::spawn(async move {
+        let remote = stream.remote_addr();
+        let verdict = tokio::time::timeout(
+            PEER_CHECK_TIMEOUT,
+            check_peer(&shared, &device, remote.ip()),
+        )
+        .await
+        .unwrap_or_else(|_| Err("timed out looking up the peer".into()));
+        let peer_name = verdict
+            .as_ref()
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default();
+        match verdict.and_then(|(_, result)| result) {
+            Ok(()) => {
+                // A peer reached this node: it carries traffic, so
+                // timeouts so far are not its fault.
+                shared.connect_timeouts.connected();
+                if let Err(error) = exec::serve(stream, &shared.exe, Keepalive::default()).await {
+                    log(format!("exec from {peer_name} ({remote}): {error:#}"));
                 }
             }
-        });
-    }
+            Err(reason) => {
+                log(format!("refused {peer_name} ({remote}): {reason}"));
+                exec::refuse(stream, &format!("refused by babysit serve: {reason}")).await;
+            }
+        }
+    });
 }
 
 /// Whether the runtime itself still works: the peer tracker answers from
@@ -538,13 +673,38 @@ fn online(node: &NodeInfo) -> Option<bool> {
     }
 }
 
+/// How long a client waits for serve's answer to `hosts`: serve looks up this
+/// node and the peer list, each within [`LOOKUP_TIMEOUT`].
+const HOSTS_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long a client waits for serve's answer to `status`, which serve has
+/// at hand.
+const STATUS_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client waits for serve's answer to `exec`: a dial answers
+/// within 18 seconds (see [`PEER_LOOKUP_TIMEOUT`]).
+const EXEC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Send `request` to the local serve and read its one-line answer, within
+/// `limit` (a wedged serve, the case self-healing is for, never answers).
+async fn local_request(
+    bs: &Babysit,
+    request: &LocalRequest,
+    limit: Duration,
+) -> Result<(UnixStream, String)> {
+    let mut stream = connect_local(bs).await?;
+    let line = tokio::time::timeout(limit, async {
+        frame::write_line(&mut stream, request).await?;
+        frame::read_line(&mut stream)
+            .await?
+            .context("babysit serve closed the connection")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("babysit serve did not answer within {}s", limit.as_secs()))??;
+    Ok((stream, line))
+}
+
 /// Ask the local serve for the babysit hosts on the tailnet.
 pub async fn hosts(bs: &Babysit) -> Result<Vec<Host>> {
-    let mut stream = connect_local(bs).await?;
-    frame::write_line(&mut stream, &LocalRequest::Hosts).await?;
-    let line = frame::read_line(&mut stream)
-        .await?
-        .context("babysit serve closed the connection")?;
+    let (_, line) = local_request(bs, &LocalRequest::Hosts, HOSTS_REPLY_TIMEOUT).await?;
     serde_json::from_str::<std::result::Result<Vec<Host>, String>>(&line)?
         .map_err(|error| anyhow::anyhow!(error))
 }
@@ -1011,8 +1171,22 @@ where
     }
 }
 
+/// How long a local client may take to send its request line, so one that
+/// never sends it does not hold a task and a descriptor (as in `control`).
+const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The request line of a local client, within [`LOCAL_REQUEST_TIMEOUT`].
+async fn read_local_request<R>(stream: &mut R) -> Result<Option<String>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout(LOCAL_REQUEST_TIMEOUT, frame::read_line(stream))
+        .await
+        .context("timed out waiting for the request")?
+}
+
 async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()> {
-    let Some(line) = frame::read_line(&mut stream).await? else {
+    let Some(line) = read_local_request(&mut stream).await? else {
         return Ok(());
     };
     match serde_json::from_str::<LocalRequest>(&line)? {
@@ -1236,6 +1410,7 @@ where
         args,
         term: std::env::var("TERM").ok(),
         compress: vec![super::compress::ZSTD.into()],
+        stdin_credit: true,
     };
     exec::client(stream, &header, stdin, stdout, stderr, Keepalive::default()).await
 }
@@ -1257,11 +1432,8 @@ pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_st
 }
 
 async fn open_exec(bs: &Babysit, peer: &str) -> Result<UnixStream> {
-    let mut stream = connect_local(bs).await?;
-    frame::write_line(&mut stream, &LocalRequest::Exec { peer: peer.into() }).await?;
-    let line = frame::read_line(&mut stream)
-        .await?
-        .context("babysit serve closed the connection")?;
+    let request = LocalRequest::Exec { peer: peer.into() };
+    let (stream, line) = local_request(bs, &request, EXEC_REPLY_TIMEOUT).await?;
     let reply: ExecReply = serde_json::from_str(&line)?;
     if !reply.ok {
         bail!("{}", reply.error.unwrap_or_else(|| "dial failed".into()));
@@ -1271,11 +1443,7 @@ async fn open_exec(bs: &Babysit, peer: &str) -> Result<UnixStream> {
 
 /// Ask the local serve for its status.
 pub async fn status(bs: &Babysit) -> Result<Status> {
-    let mut stream = connect_local(bs).await?;
-    frame::write_line(&mut stream, &LocalRequest::Status).await?;
-    let line = frame::read_line(&mut stream)
-        .await?
-        .context("babysit serve closed the connection")?;
+    let (_, line) = local_request(bs, &LocalRequest::Status, STATUS_REPLY_TIMEOUT).await?;
     Ok(serde_json::from_str(&line)?)
 }
 
@@ -1582,6 +1750,104 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), accepting).await;
         assert!(calls <= 6, "{calls} accepts in one second");
         assert!(handled.is_empty());
+    }
+
+    /// Connections are accepted while a health check waits for control, and
+    /// the health check's error ends the loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_health_check_does_not_hold_up_accepts() {
+        let started = tokio::time::Instant::now();
+        let mut accepted = Vec::new();
+        let mut next = 0;
+        let health = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            anyhow::anyhow!("control does not answer")
+        };
+        let error = accept_while_healthy(
+            || {
+                next += 1;
+                let n = next;
+                async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok::<_, std::io::Error>(n)
+                }
+            },
+            health,
+            |n| accepted.push((n, started.elapsed())),
+        )
+        .await;
+        assert_eq!(error.to_string(), "control does not answer");
+        assert_eq!(accepted.first(), Some(&(1, Duration::from_secs(1))));
+        assert_eq!(accepted.len(), 4, "{accepted:?}");
+    }
+
+    /// A failing accept pauses, but the health check still ends the loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_does_not_hide_the_health_check() {
+        let health = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            anyhow::anyhow!("stopped")
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            accept_while_healthy(
+                || async { Err::<(), _>(std::io::Error::from_raw_os_error(nix::libc::EMFILE)) },
+                health,
+                |()| {},
+            ),
+        )
+        .await
+        .expect("the loop outlived its health check");
+        assert_eq!(error.to_string(), "stopped");
+    }
+
+    /// A local client that never sends its request is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_local_client_is_dropped() {
+        let (mut server_end, _client) = tokio::io::duplex(64);
+        let error = read_local_request(&mut server_end).await.unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        let (mut server_end, mut client) = tokio::io::duplex(64);
+        client.write_all(b"{\"op\":\"status\"}\n").await.unwrap();
+        let line = read_local_request(&mut server_end).await.unwrap();
+        assert_eq!(line.as_deref(), Some("{\"op\":\"status\"}"));
+    }
+
+    /// One serve at a time, and a restarted image takes over the lock its
+    /// previous image handed it.
+    #[test]
+    fn the_instance_lock_admits_one_serve() {
+        let dir = std::env::temp_dir().join(format!(
+            "babysit-serve-lock-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LOCK_FILE);
+        let first = InstanceLock::acquire_with(&path, None).unwrap();
+        let error = InstanceLock::acquire_with(&path, None).err().unwrap();
+        assert!(error.to_string().contains("already running"), "{error:#}");
+        // What `restart_process` hands over: the same open file. (Dup'ed
+        // close-on-exec: commands that tests start in parallel must not
+        // inherit the lock; the new image marks it so anyway.)
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        let handed = fcntl(first.fd(), FcntlArg::F_DUPFD_CLOEXEC(3)).unwrap();
+        let taken = InstanceLock::acquire_with(&path, Some(handed)).unwrap();
+        assert_eq!(taken.fd(), handed);
+        // A variable that names some other descriptor is ignored, but the
+        // descriptor is made close-on-exec and left open.
+        let other = std::fs::File::open(std::env::temp_dir()).unwrap();
+        use std::os::fd::AsRawFd;
+        let cloexec = |fd| {
+            FdFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFD).unwrap())
+                .contains(FdFlag::FD_CLOEXEC)
+        };
+        fcntl(other.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::empty())).unwrap();
+        assert!(InstanceLock::acquire_with(&path, Some(other.as_raw_fd())).is_err());
+        assert!(cloexec(other.as_raw_fd()));
+        drop((first, taken));
+        InstanceLock::acquire_with(&path, None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn output(code: i32, stdout: &str, stderr: &str) -> RemoteOutput {

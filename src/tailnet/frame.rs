@@ -1,5 +1,6 @@
-//! Framing for the end-to-end exec protocol between the `__tailnet-exec`
-//! helper and the remote `babysit serve`.
+//! Framing for the end-to-end exec protocol between the exec client (the
+//! babysit process that runs `--host ts://<name>`, see
+//! `serve::exec_remote`) and the remote `babysit serve`.
 //!
 //! After a single JSON header line ([`ExecHeader`]), both directions carry
 //! frames of `[type u8][len u32 BE][payload]`.
@@ -9,6 +10,19 @@
 //! field), and only then does the server send stdout and stderr as
 //! [`STDOUT_ZSTD`] and [`STDERR_ZSTD`] frames instead of [`STDOUT`] and
 //! [`STDERR`]. An older client never asks, so it never sees the new types.
+//!
+//! Stdin flow control is negotiated the same way. A client that sets
+//! [`ExecHeader::stdin_credit`] sends `STDIN` payload bytes only within a
+//! window the server grants with [`STDIN_CREDIT`] frames: the server's very
+//! first frame is the initial grant, and each later one returns the bytes it
+//! has written to the remote command (or dropped because the command closed
+//! its stdin). The server therefore never has to stop reading the connection
+//! to hold the client back, and keeps seeing its `PING`s while the remote
+//! command does not read its stdin. A server that predates the field ignores
+//! it and sends something else first (a `PING`, output, or `ERROR`); the
+//! client then falls back to sending without a window, and the server holds
+//! it back by not reading, as before. An older client never asks, so it
+//! never sees `STDIN_CREDIT`.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -35,6 +49,9 @@ pub const ERROR: u8 = 13;
 pub const STDOUT_ZSTD: u8 = 14;
 /// Like [`STDOUT_ZSTD`], for stderr (a separate zstd stream).
 pub const STDERR_ZSTD: u8 = 15;
+/// Server -> client, only after the client set `stdin_credit`: the client
+/// may send this many more bytes of `STDIN` payload (payload: u32 BE).
+pub const STDIN_CREDIT: u8 = 16;
 
 /// Upper bound on one frame's payload; anything larger is a protocol error.
 pub const MAX_PAYLOAD: usize = 1 << 20;
@@ -53,6 +70,11 @@ pub struct ExecHeader {
     /// predate it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compress: Vec<String>,
+    /// The client sends `STDIN` only within the window the server grants
+    /// with [`STDIN_CREDIT`] frames (see the module documentation). Omitted
+    /// when false, for the same reason as `compress`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin_credit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +93,23 @@ impl Frame {
 
     pub fn exit(code: i32) -> Self {
         Self::new(EXIT, code.to_be_bytes().to_vec())
+    }
+
+    pub fn stdin_credit(bytes: u32) -> Self {
+        Self::new(STDIN_CREDIT, bytes.to_be_bytes().to_vec())
+    }
+
+    /// The bytes a [`STDIN_CREDIT`] frame grants.
+    pub fn credit(&self) -> Option<u32> {
+        (self.kind == STDIN_CREDIT)
+            .then(|| {
+                self.payload
+                    .as_slice()
+                    .try_into()
+                    .ok()
+                    .map(u32::from_be_bytes)
+            })
+            .flatten()
     }
 
     pub fn exit_code(&self) -> Option<i32> {

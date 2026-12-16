@@ -1,8 +1,8 @@
 //! The embedded tailnet node: `babysit serve` joins the tailnet as
 //! `babysit-<host>` (tailscale-rs, no OS-level Tailscale) and runs `babysit`
 //! commands for connections from the same user's untagged nodes. Clients reach
-//! it through `--host ts://<name>`, which spawns the `__tailnet-exec` helper in
-//! place of ssh.
+//! it through `--host ts://<name>`: the babysit process asks its local serve
+//! to dial the peer and speaks the exec protocol itself (no helper process).
 
 mod compress;
 pub mod exec;

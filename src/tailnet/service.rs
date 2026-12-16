@@ -44,15 +44,77 @@ fn serve_args(hostname: Option<&str>) -> Vec<String> {
     args
 }
 
-fn systemd_quote(arg: &str) -> String {
-    format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+/// How systemd reads a quoted value: which expansions apply besides
+/// unquoting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expands {
+    /// `%` specifiers (`Environment=`, and `ExecStart=`'s executable path,
+    /// where `$` is not substituted).
+    Specifiers,
+    /// `%` specifiers and `$VAR` / `${VAR}` (`ExecStart=` arguments).
+    SpecifiersAndVariables,
+}
+
+/// `value` in double quotes for a systemd unit, so systemd reads it back
+/// verbatim: `\` and `"` and control characters as C escapes (systemd
+/// unquotes with them), `%` doubled, and `$` doubled where variables expand.
+fn systemd_quote(value: &str, expands: Expands) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            c if c.is_control() && c.is_ascii() => quoted.push_str(&format!("\\x{:02x}", c as u32)),
+            '%' => quoted.push_str("%%"),
+            '$' if expands == Expands::SpecifiersAndVariables => quoted.push_str("$$"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The value of a [`systemd_quote`]d `ExecStart=` argument at the start of
+/// `text` (after its opening quote), up to the closing quote.
+fn systemd_unquote_arg(text: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                'n' => value.push('\n'),
+                't' => value.push('\t'),
+                'x' => {
+                    let hex: String = chars.by_ref().take(2).collect();
+                    value.push(char::from(u8::from_str_radix(&hex, 16).ok()?));
+                }
+                c => value.push(c),
+            },
+            '%' | '$' => {
+                // Doubled by `systemd_quote`; units written before 0.50.0 did
+                // not double them.
+                if chars.clone().next() == Some(c) {
+                    chars.next();
+                }
+                value.push(c);
+            }
+            '"' => return Some(value),
+            c => value.push(c),
+        }
+    }
+    None
 }
 
 pub fn systemd_unit(exe: &Path, path: &str, hostname: Option<&str>) -> String {
     let args: Vec<String> = serve_args(hostname)
         .iter()
-        .map(|arg| systemd_quote(arg))
+        .map(|arg| systemd_quote(arg, Expands::SpecifiersAndVariables))
         .collect();
+    let exe = systemd_quote(&exe.display().to_string(), Expands::Specifiers);
+    let path = systemd_quote(&format!("PATH={path}"), Expands::Specifiers);
     format!(
         "[Unit]\n\
          Description=babysit tailnet gateway\n\
@@ -60,8 +122,8 @@ pub fn systemd_unit(exe: &Path, path: &str, hostname: Option<&str>) -> String {
          Wants=network-online.target\n\
          \n\
          [Service]\n\
-         ExecStart=\"{exe}\" {args}\n\
-         Environment=\"PATH={path}\"\n\
+         ExecStart={exe} {args}\n\
+         Environment={path}\n\
          Restart=always\n\
          RestartSec=3\n\
          # Sessions started through serve belong to their own workers: a\n\
@@ -70,7 +132,6 @@ pub fn systemd_unit(exe: &Path, path: &str, hostname: Option<&str>) -> String {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        exe = exe.display(),
         args = args.join(" "),
     )
 }
@@ -158,16 +219,7 @@ fn installed_hostname(text: &str) -> Option<String> {
         .lines()
         .find_map(|line| line.strip_prefix("ExecStart="))?;
     let rest = exec.split("\"--hostname\" \"").nth(1)?;
-    let mut name = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => name.push(chars.next()?),
-            '"' => return Some(name),
-            c => name.push(c),
-        }
-    }
-    None
+    systemd_unquote_arg(rest)
 }
 
 /// The node name suffix the service runs with: `hostname` if given, else the
@@ -411,6 +463,35 @@ mod tests {
         ));
         let unit = systemd_unit(Path::new("/b"), "/p", Some("box"));
         assert!(unit.contains("ExecStart=\"/b\" \"serve\" \"--hostname\" \"box\"\n"));
+    }
+
+    /// systemd expands `%` specifiers in `ExecStart=` and `Environment=`, and
+    /// `$` variables in `ExecStart=` arguments: every value reaches serve
+    /// verbatim, and the hostname reads back.
+    #[test]
+    fn systemd_unit_values_are_escaped() {
+        let unit = systemd_unit(
+            Path::new("/a%b/\"x\"/$HOME/babysit"),
+            "/p%q:/r\"s\\t",
+            Some("n$x%y"),
+        );
+        assert!(
+            unit.contains(
+                "ExecStart=\"/a%%b/\\\"x\\\"/$HOME/babysit\" \"serve\" \"--hostname\" \"n$$x%%y\"\n"
+            ),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("Environment=\"PATH=/p%%q:/r\\\"s\\\\t\"\n"),
+            "{unit}"
+        );
+        assert_eq!(installed_hostname(&unit).as_deref(), Some("n$x%y"));
+        for name in ["tab\there", "new\nline", "bell\u{7}"] {
+            let unit = systemd_unit(Path::new("/b"), "/p", Some(name));
+            let exec = unit.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+            assert!(!exec.chars().any(|c| c.is_control()), "{exec:?}");
+            assert_eq!(installed_hostname(&unit).as_deref(), Some(name), "{unit}");
+        }
     }
 
     #[test]

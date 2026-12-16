@@ -295,11 +295,30 @@ pub async fn output_end(bs: &Babysit, host: &str, id: &str) -> Result<u64> {
 }
 
 /// Run `babysit <args>` on `host` without stdin and collect its output,
-/// giving up after 20 seconds (which ends the remote command too).
+/// giving up after 20 seconds (which ends the remote command too). Giving up
+/// is a transport failure ([`TRANSPORT_FAILURE`], explained on `stderr`):
+/// the remote command may have done its work, so a caller that changes
+/// state treats it as an unknown outcome.
 pub async fn capture(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
-    tokio::time::timeout(CAPTURE_TIMEOUT, capture_output(bs, host, args))
-        .await
-        .context("timed out waiting for remote babysit")?
+    within_capture_timeout(CAPTURE_TIMEOUT, capture_output(bs, host, args)).await
+}
+
+async fn within_capture_timeout(
+    limit: Duration,
+    call: impl std::future::Future<Output = Result<RemoteOutput>>,
+) -> Result<RemoteOutput> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(output) => output,
+        Err(_) => Ok(RemoteOutput {
+            code: TRANSPORT_FAILURE,
+            stdout: Vec::new(),
+            stderr: format!(
+                "babysit: timed out waiting for remote babysit after {}s\n",
+                limit.as_secs()
+            )
+            .into_bytes(),
+        }),
+    }
 }
 
 async fn capture_output(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
@@ -322,7 +341,8 @@ async fn capture_output(bs: &Babysit, host: &str, args: &[String]) -> Result<Rem
 }
 
 /// After an ambiguous create transport failure, query the caller-chosen ID for
-/// a bounded period. This never retries `run`, so it cannot duplicate work.
+/// a bounded period (at most [`CAPTURE_TIMEOUT`] in all). This never retries
+/// `run`, so it cannot duplicate work.
 pub async fn confirm_session(bs: &Babysit, host: &str, id: &str) -> Result<bool> {
     let args = vec![
         "status".into(),
@@ -330,8 +350,13 @@ pub async fn confirm_session(bs: &Babysit, host: &str, id: &str) -> Result<bool>
         id.into(),
         "--json".into(),
     ];
+    let deadline = tokio::time::Instant::now() + CAPTURE_TIMEOUT;
     for attempt in 0..10 {
-        let output = capture(bs, host, &args).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let output = within_capture_timeout(remaining, capture_output(bs, host, &args)).await?;
         if output.success() {
             return Ok(true);
         }
@@ -1395,6 +1420,29 @@ async fn wait_reconnect(
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    /// A remote call that outlives the capture timeout is a transport
+    /// failure (an unknown outcome), not a plain error.
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_timeout_is_a_transport_failure() {
+        let never = std::future::pending::<Result<RemoteOutput>>();
+        let output = within_capture_timeout(CAPTURE_TIMEOUT, never)
+            .await
+            .unwrap();
+        assert_eq!(output.code, TRANSPORT_FAILURE);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+        let quick = async {
+            Ok(RemoteOutput {
+                code: 3,
+                stdout: b"out".to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        let output = within_capture_timeout(CAPTURE_TIMEOUT, quick)
+            .await
+            .unwrap();
+        assert_eq!((output.code, output.stdout), (3, b"out".to_vec()));
+    }
 
     async fn frames(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
         let mut reader = bytes;

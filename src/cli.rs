@@ -499,8 +499,8 @@ pub enum Command {
     ///
     /// `~` and `~/…` start at the home directory. A relative path starts at
     /// the working directory of the session given with `-s` (where its
-    /// command was started), else at the current directory. A directory is
-    /// an error.
+    /// command was started), else at the current directory. Only a regular
+    /// file is printed: a directory, FIFO, socket or device is an error.
     Cat {
         /// Resolve a relative PATH against this session's working directory
         #[arg(short = 's', long = "session", value_name = "ID")]
@@ -513,7 +513,11 @@ pub enum Command {
     ///
     /// The file is `~/.babysit/uploads/<session id>/NAME`. An existing file
     /// is never replaced: the new one is named "NAME 2.ext", "NAME 3.ext", …
-    /// like the Finder does. NAME is a plain file name (no `/`).
+    /// like the Finder does. NAME is a plain file name (no `/`, no control
+    /// characters). The file appears only once stdin has ended and the data
+    /// is synced to disk: a `put` whose stdin fails, or that gets SIGHUP,
+    /// SIGINT or SIGTERM before it links the file into place, stores nothing.
+    /// From then on a signal no longer stops it, and the file is stored.
     Put {
         #[command(flatten)]
         sel: SessionSel,
