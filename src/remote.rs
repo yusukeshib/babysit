@@ -409,60 +409,112 @@ pub async fn bridge(bs: &Babysit, selected: Option<String>) -> Result<()> {
     };
     let ready_payload = [u8::from(tty)];
 
-    match connection {
-        Some(mut socket) => {
-            socket.write_all(hello.as_bytes()).await?;
-            socket.flush().await?;
-            let (mut socket_rd, mut socket_wr) = socket.into_split();
-            let mut stdout = tokio::io::stdout();
-            // Readiness (which carries the tty flag) comes from the bridge,
-            // but only once the worker has read the hello: the client starts
-            // sending input on S_READY, and supervisors before 0.24.7 dropped
-            // input that arrived in the same read as the hello. The worker's
-            // own S_READY (or, from a pre-protocol worker, its first frame)
-            // marks that point. `read_frame` reads exactly one frame, so the
-            // byte copy below continues at a frame boundary.
-            if protocol >= 1 {
-                let first = tokio::time::timeout(
-                    attach::ATTACH_HANDSHAKE_TIMEOUT,
-                    attach::read_frame(&mut socket_rd),
-                )
-                .await
-                .context("the session did not acknowledge the attach")??;
-                attach::write_frame(&mut stdout, S_READY, &ready_payload).await?;
-                match first {
-                    Some((S_READY, _)) => {}
-                    Some((tag, payload)) => attach::write_frame(&mut stdout, tag, &payload).await?,
-                    None => {
-                        stdout.flush().await?;
-                        return Ok(());
-                    }
-                }
+    let Some(mut socket) = connection else {
+        return replay_finished(bs, &id, since, protocol, &ready_payload).await;
+    };
+    let first = match worker_handshake(&mut socket, hello.as_bytes(), protocol).await? {
+        WorkerHandshake::Ready(first) => first,
+        // Nothing was relayed yet: as in a local attach, a finished session
+        // replays its log, and any other close is an error.
+        WorkerHandshake::Closed => {
+            if attach::session_finished(bs, &id).await {
+                return replay_finished(bs, &id, since, protocol, &ready_payload).await;
             }
-            let input =
-                tokio::spawn(async move { tokio::io::copy(&mut stdin, &mut socket_wr).await });
-            let output = tokio::io::copy(&mut socket_rd, &mut stdout).await;
-            input.abort();
-            output?;
-            stdout.flush().await?;
-            Ok(())
-        }
-        None => {
-            let status = session::read_status(bs, &id).await?;
-            let mut stdout = tokio::io::stdout();
-            let path = bs.output_log_path(&id);
-            if !replay_finished_log(&mut stdout, &path, since, protocol, &ready_payload).await? {
-                stdout.flush().await?;
+            let error = attach::closed_before_ready(&id);
+            if protocol >= 1 {
+                let mut stdout = tokio::io::stdout();
+                attach::write_frame(&mut stdout, S_ERROR, error.to_string().as_bytes()).await?;
                 return Ok(());
             }
-            let info = ExitInfo {
-                code: status.exit_code,
-                signaled: status.state == State::Killed,
-            };
-            attach::write_frame(&mut stdout, S_EXIT, &attach::exit_payload(Some(info))).await?;
-            Ok(())
+            return Err(error);
+        }
+    };
+    let (mut socket_rd, mut socket_wr) = socket.into_split();
+    let mut stdout = tokio::io::stdout();
+    if protocol >= 1 {
+        attach::write_frame(&mut stdout, S_READY, &ready_payload).await?;
+        if let Some((tag, payload)) = first
+            && tag != S_READY
+        {
+            attach::write_frame(&mut stdout, tag, &payload).await?;
         }
     }
+    let input = tokio::spawn(async move { tokio::io::copy(&mut stdin, &mut socket_wr).await });
+    let output = tokio::io::copy(&mut socket_rd, &mut stdout).await;
+    input.abort();
+    output?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+/// How the bridge's handshake with the worker ended.
+enum WorkerHandshake {
+    /// The worker read the hello. Protocol 1 carries the worker's first
+    /// frame; protocol 0 reads none.
+    Ready(Option<(u8, Vec<u8>)>),
+    /// The worker closed the connection first: the hello write failed (a
+    /// worker whose command exited at once may close before reading it), or
+    /// the connection ended or failed before its first frame.
+    Closed,
+}
+
+/// Send the hello line to the worker and, for protocol 1, wait for its first
+/// frame. Readiness (which carries the tty flag) comes from the bridge, but
+/// only once the worker has read the hello: the client starts sending input
+/// on S_READY, and supervisors before 0.24.7 dropped input that arrived in
+/// the same read as the hello. The worker's own S_READY (or, from a
+/// pre-protocol worker, its first frame) marks that point. `read_frame`
+/// reads exactly one frame, so the byte copy afterwards continues at a frame
+/// boundary. Only the handshake timeout is an error.
+async fn worker_handshake(
+    socket: &mut tokio::net::UnixStream,
+    hello: &[u8],
+    protocol: u8,
+) -> Result<WorkerHandshake> {
+    let written = async {
+        socket.write_all(hello).await?;
+        socket.flush().await
+    };
+    if written.await.is_err() {
+        return Ok(WorkerHandshake::Closed);
+    }
+    if protocol == 0 {
+        return Ok(WorkerHandshake::Ready(None));
+    }
+    let first = tokio::time::timeout(
+        attach::ATTACH_HANDSHAKE_TIMEOUT,
+        attach::read_frame(&mut *socket),
+    )
+    .await
+    .context("the session did not acknowledge the attach")?;
+    Ok(match first {
+        Ok(Some(frame)) => WorkerHandshake::Ready(Some(frame)),
+        Ok(None) | Err(_) => WorkerHandshake::Closed,
+    })
+}
+
+/// Answer an attach to a finished session: its log from `since` (or the
+/// backlog), then its recorded exit.
+async fn replay_finished(
+    bs: &Babysit,
+    id: &str,
+    since: Option<u64>,
+    protocol: u8,
+    ready_payload: &[u8],
+) -> Result<()> {
+    let status = session::read_status(bs, id).await?;
+    let mut stdout = tokio::io::stdout();
+    let path = bs.output_log_path(id);
+    if !replay_finished_log(&mut stdout, &path, since, protocol, ready_payload).await? {
+        stdout.flush().await?;
+        return Ok(());
+    }
+    let info = ExitInfo {
+        code: status.exit_code,
+        signaled: status.state == State::Killed,
+    };
+    attach::write_frame(&mut stdout, S_EXIT, &attach::exit_payload(Some(info))).await?;
+    Ok(())
 }
 
 /// Output per frame when replaying a finished session's log.
@@ -2023,5 +2075,53 @@ mod tests {
             wait_reconnect(Duration::from_millis(1), &mut input, &mut signals).await,
             Wait::Retry
         );
+    }
+
+    /// The bridge's handshake with the worker: a worker that closes before it
+    /// reads the hello (the write fails) or before its first frame is a
+    /// close, not an error; a worker that answers is ready with that frame.
+    #[tokio::test]
+    async fn the_bridge_handshake_treats_an_early_close_as_closed() {
+        use tokio::io::AsyncBufReadExt;
+        let hello = b"{\"op\":\"attach\"}\n";
+        let handshake = |socket: tokio::net::UnixStream, protocol: u8| async move {
+            let mut socket = socket;
+            let result = worker_handshake(&mut socket, hello, protocol);
+            tokio::time::timeout(Duration::from_secs(30), result)
+                .await
+                .expect("the handshake hung")
+                .unwrap()
+        };
+        // Closed before reading the hello, for both protocols.
+        for protocol in [0, 1] {
+            let (client, worker) = tokio::net::UnixStream::pair().unwrap();
+            drop(worker);
+            assert!(matches!(
+                handshake(client, protocol).await,
+                WorkerHandshake::Closed
+            ));
+        }
+        // Read the hello, then closed without a frame, or answered.
+        for answer in [None, Some(S_READY)] {
+            let (client, worker) = tokio::net::UnixStream::pair().unwrap();
+            let worker = tokio::spawn(async move {
+                let mut worker = BufReader::new(worker);
+                let mut line = String::new();
+                worker.read_line(&mut line).await.unwrap();
+                if let Some(tag) = answer {
+                    attach::write_frame(worker.get_mut(), tag, &[])
+                        .await
+                        .unwrap();
+                }
+                line
+            });
+            let result = handshake(client, 1).await;
+            assert_eq!(worker.await.unwrap().as_bytes(), hello);
+            match (result, answer) {
+                (WorkerHandshake::Closed, None) => {}
+                (WorkerHandshake::Ready(Some((tag, _))), Some(answer)) => assert_eq!(tag, answer),
+                _ => panic!("unexpected handshake result for {answer:?}"),
+            }
+        }
     }
 }

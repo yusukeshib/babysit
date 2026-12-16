@@ -346,8 +346,12 @@ async fn attach_stream(
     terminal: &mut Terminal,
 ) -> Result<i32> {
     let hello = attach_hello(terminal.size(), since);
-    stream.write_all(hello.as_bytes()).await?;
-    stream.flush().await?;
+    // A worker whose command exited at once may close the connection before
+    // it reads the hello; the write then fails (`EPIPE`). That is a close
+    // during the handshake, like the read below seeing EOF.
+    if write_hello(&mut stream, hello.as_bytes()).await.is_err() {
+        return closed_during_handshake(bs, id, since).await;
+    }
     let end_input = end_input && !terminal.stdin_is_terminal();
 
     let (rd, mut wr) = stream.into_split();
@@ -396,13 +400,7 @@ async fn attach_stream(
                 }
                 Ok(Some((S_DETACHED, _))) => break (0, true),
                 Ok(Some(_)) => ready = true,
-                Ok(None) | Err(_) if !ready => {
-                    // Closed during the handshake: nothing was sent yet.
-                    if session_finished(bs, id).await {
-                        return fallback_finished(bs, id, since).await;
-                    }
-                    return Err(anyhow!("session {id} closed the attach before it was ready"));
-                }
+                Ok(None) | Err(_) if !ready => return closed_during_handshake(bs, id, since).await,
                 Ok(None) | Err(_) => {
                     // Worker closed unexpectedly; fall back to the recorded code.
                     break (recorded_exit_code(bs, id).await, true);
@@ -675,7 +673,27 @@ async fn unreachable_session(bs: &Babysit, id: &str) -> Option<Connection> {
     }
 }
 
-async fn session_finished(bs: &Babysit, id: &str) -> bool {
+/// Write the attach hello line to a worker.
+async fn write_hello(stream: &mut UnixStream, hello: &[u8]) -> std::io::Result<()> {
+    stream.write_all(hello).await?;
+    stream.flush().await
+}
+
+/// The worker closed the attach before the handshake completed, so nothing
+/// was sent yet: a finished session replays its log and reports its exit
+/// code, as if it had finished before the connect.
+async fn closed_during_handshake(bs: &Babysit, id: &str, since: Option<u64>) -> Result<i32> {
+    if session_finished(bs, id).await {
+        return fallback_finished(bs, id, since).await;
+    }
+    Err(closed_before_ready(id))
+}
+
+pub(crate) fn closed_before_ready(id: &str) -> anyhow::Error {
+    anyhow!("session {id} closed the attach before it was ready")
+}
+
+pub(crate) async fn session_finished(bs: &Babysit, id: &str) -> bool {
     session::read_status(bs, id)
         .await
         .map(|s| s.state.is_terminal())
@@ -1538,6 +1556,52 @@ mod terminal_tests {
         assert_eq!(hello["since"], 5);
         drop(terminal);
         assert!(out.bytes().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker that closes the connection before it reads the hello (its
+    /// command exited at once) fails the hello write. That is a close during
+    /// the handshake: a finished session reports its recorded exit code, any
+    /// other session a clear error, never a bare "Broken pipe".
+    #[tokio::test]
+    async fn a_worker_that_closes_before_the_hello_is_a_handshake_close() {
+        let (bs, dir) = test_babysit();
+        std::fs::create_dir_all(bs.session_dir("done")).unwrap();
+        session::write_status(
+            &bs,
+            "done",
+            &Status {
+                state: State::Exited,
+                child_pid: None,
+                exit_code: Some(7),
+                last_change: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        for (id, expected) in [
+            ("done", Ok(7)),
+            ("gone", Err("closed the attach before it was ready")),
+        ] {
+            let (client, server) = UnixStream::pair().unwrap();
+            drop(server);
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let out = SharedOutput::default();
+            let mut terminal = Terminal::for_test(rx, false, true, Box::new(out.clone()));
+            let attach = attach_stream(&bs, id, None, false, client, &mut terminal);
+            let result = tokio::time::timeout(Duration::from_secs(30), attach)
+                .await
+                .expect("the attach hung");
+            match (result, expected) {
+                (Ok(code), Ok(expected)) => assert_eq!(code, expected),
+                (Err(error), Err(expected)) => {
+                    assert!(error.to_string().contains(expected), "{error:#}");
+                }
+                (result, _) => panic!("{id}: unexpected {result:?}"),
+            }
+            drop(terminal);
+            assert!(out.bytes().is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
