@@ -70,6 +70,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `resize` | Resize the terminal (`COLSxROWS`) |
 | `flag` / `unflag` | Flag a session for attention / clear it |
 | `title` | Set a session's title (`TEXT`) or remove it (`--clear`) |
+| `activity` | Report what a session's program is doing (`busy` or `idle`) or remove it (`--clear`) |
 | `restart` | Restart the command |
 | `kill` | Terminate the command's process group (graceful signal, then forced escalation) and return only after exit is confirmed |
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`; `--from-now`/`--since` skip the replay) / detach others |

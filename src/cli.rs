@@ -711,6 +711,28 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report what a session's program is doing: `busy` or `idle` (shown as
+    /// `activity` in `list --json` and `events` while the session is live)
+    ///
+    /// babysit stores the value without interpreting it; the program itself
+    /// sets it (pi-babysit does for every pi under babysit).
+    Activity {
+        #[command(flatten)]
+        sel: SessionSel,
+        /// New activity
+        #[arg(
+            value_name = "ACTIVITY",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        activity: Option<crate::session::Activity>,
+        /// Remove the activity instead of setting one
+        #[arg(long)]
+        clear: bool,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
     /// Attach your terminal to a session (detach with Ctrl-\ Ctrl-\)
     #[command(alias = "a")]
     Attach {

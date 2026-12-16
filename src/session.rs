@@ -194,6 +194,10 @@ pub struct SessionInfo {
     pub note: Option<String>,
     /// Human-readable title (`run --title`, `babysit title`), if set.
     pub title: Option<String>,
+    /// What the session's program last reported with `babysit activity`.
+    /// Only a live session (`alive`) reports one; absent from JSON otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
     pub started_at: String,
     pub last_change: String,
 }
@@ -204,9 +208,11 @@ impl SessionInfo {
         status: Status,
         note: Option<String>,
         title: Option<String>,
+        activity: Option<Activity>,
     ) -> Self {
         let alive = is_owner_alive(&meta, &status);
         Self {
+            activity: live_activity(activity, alive),
             alive,
             status: status_str(status.state, alive).to_string(),
             state: state_str(status.state).to_string(),
@@ -250,8 +256,10 @@ impl SessionInfo {
     }
 
     /// Records whether the owner is alive, keeping `status` consistent.
-    pub(crate) fn set_alive(&mut self, alive: bool) {
+    /// `activity` is the stored one, reported only while alive.
+    pub(crate) fn set_alive(&mut self, alive: bool, activity: Option<Activity>) {
         self.alive = alive;
+        self.activity = live_activity(activity, alive);
         if matches!(self.state.as_str(), "starting" | "running") {
             self.status = if alive {
                 self.state.clone()
@@ -312,17 +320,17 @@ pub fn is_recent(status: &Status, cutoff: DateTime<Utc>) -> bool {
 
 /// The rows of `sessions`, most-recently-active first.
 fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
-    let mut entries: Vec<(Meta, Status, Option<String>, Option<String>)> = sessions
+    let mut entries: Vec<(Status, SessionFiles)> = sessions
         .into_iter()
-        .map(|files| {
-            let status = status_or_starting(files.status, &files.meta);
-            (files.meta, status, files.note, files.title)
+        .map(|mut files| {
+            let status = status_or_starting(files.status.take(), &files.meta);
+            (status, files)
         })
         .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.0.last_change));
     entries
         .into_iter()
-        .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
+        .map(|(s, f)| SessionInfo::from_parts(f.meta, s, f.note, f.title, f.activity))
         .collect()
 }
 
@@ -344,6 +352,9 @@ pub(crate) struct SessionFiles {
     pub(crate) status: Option<Status>,
     pub(crate) note: Option<String>,
     pub(crate) title: Option<String>,
+    /// The stored activity, read only for an unfinished session (a finished
+    /// one never reports it).
+    pub(crate) activity: Option<Activity>,
 }
 
 /// Sessions per reader thread below which `read_sessions` stays on one thread.
@@ -416,6 +427,7 @@ fn read_sessions_blocking(
                 status: Some(finished.status.clone()),
                 note: finished.note.clone(),
                 title: finished.title.clone(),
+                activity: None,
             });
             return Observed {
                 id,
@@ -445,6 +457,14 @@ fn read_sessions_blocking(
         let title = std::fs::read(bs.title_path(&id))
             .ok()
             .map(|bytes| title_from_bytes(&bytes));
+        // Only an unfinished session can report its activity, so a finished
+        // one costs no extra open.
+        let activity = status
+            .as_ref()
+            .is_none_or(|status| !status.state.is_terminal())
+            .then(|| std::fs::read(bs.activity_path(&id)).ok())
+            .flatten()
+            .and_then(|bytes| Activity::from_bytes(&bytes));
         let finished = Finished::new(
             stamps,
             now,
@@ -460,6 +480,7 @@ fn read_sessions_blocking(
                 status,
                 note,
                 title: title.flatten(),
+                activity,
             }),
             finished,
             hit: false,
@@ -906,6 +927,76 @@ pub(crate) fn title_from_bytes(bytes: &[u8]) -> Option<String> {
     normalize_title(&String::from_utf8_lossy(bytes))
 }
 
+/// What a session's program reports it is doing (`babysit activity`). babysit
+/// stores it and does not interpret it: the program sets `busy` while it
+/// works and `idle` while it waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Activity {
+    Busy,
+    Idle,
+}
+
+impl Activity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Activity::Busy => "busy",
+            Activity::Idle => "idle",
+        }
+    }
+
+    /// Decode a stored activity; anything else (a hand edit) is none.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match String::from_utf8_lossy(bytes).trim() {
+            "busy" => Some(Activity::Busy),
+            "idle" => Some(Activity::Idle),
+            _ => None,
+        }
+    }
+}
+
+/// The activity a session reports: the stored one while its owner is alive,
+/// else none (a finished or dead session is doing nothing, whatever it last
+/// stored).
+pub(crate) fn live_activity(stored: Option<Activity>, alive: bool) -> Option<Activity> {
+    stored.filter(|_| alive)
+}
+
+/// Set a session's activity (`babysit activity`), atomically: a temp file in
+/// the session dir, then a rename, so every write gets a new inode and a stamp
+/// comparison sees it. The session dir must already exist.
+///
+/// The registry is not marked: only a live session reports its activity, and
+/// `babysit events` re-checks every live session's files on each scan, while a
+/// mark would make every stream re-check every finished session on each turn
+/// of a busy program.
+pub async fn write_activity(bs: &Babysit, id: &str, activity: Activity) -> Result<()> {
+    let path = bs.activity_path(id);
+    let tmp = unique_temp_path(&bs.session_dir(id), "activity");
+    tokio::fs::write(&tmp, activity.as_str().as_bytes())
+        .await
+        .with_context(|| format!("writing activity for {id}"))?;
+    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error).with_context(|| format!("writing activity for {id}"));
+    }
+    Ok(())
+}
+
+/// Remove a session's activity. A missing one is fine.
+pub async fn clear_activity(bs: &Babysit, id: &str) -> Result<()> {
+    match tokio::fs::remove_file(bs.activity_path(id)).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("clearing activity for {id}")),
+    }
+}
+
+/// Read a session's stored activity, if set (whether or not it is live).
+pub async fn read_activity(bs: &Babysit, id: &str) -> Option<Activity> {
+    Activity::from_bytes(&tokio::fs::read(bs.activity_path(id)).await.ok()?)
+}
+
 /// Enumerate all session ids by listing `<root>/sessions/`.
 pub async fn list_ids(bs: &Babysit) -> Result<Vec<String>> {
     let bs = bs.clone();
@@ -1108,6 +1199,56 @@ mod tests {
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn activity_file_round_trips_and_clears() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-session-activity-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bs = Babysit::new(&root);
+        tokio::fs::create_dir_all(bs.session_dir("a"))
+            .await
+            .unwrap();
+        assert_eq!(read_activity(&bs, "a").await, None);
+        write_activity(&bs, "a", Activity::Busy).await.unwrap();
+        assert_eq!(read_activity(&bs, "a").await, Some(Activity::Busy));
+        write_activity(&bs, "a", Activity::Idle).await.unwrap();
+        assert_eq!(read_activity(&bs, "a").await, Some(Activity::Idle));
+        // Only the activity file is left behind (no temp files), and the
+        // registry is not marked.
+        let mut names = Vec::new();
+        let mut rd = tokio::fs::read_dir(bs.session_dir("a")).await.unwrap();
+        while let Some(entry) = rd.next_entry().await.unwrap() {
+            names.push(entry.file_name().into_string().unwrap());
+        }
+        assert_eq!(names, ["activity"]);
+        assert!(!bs.registry_marker_path().exists());
+        // A hand edit is trimmed; anything unknown reads as none.
+        tokio::fs::write(bs.activity_path("a"), b" busy\n")
+            .await
+            .unwrap();
+        assert_eq!(read_activity(&bs, "a").await, Some(Activity::Busy));
+        tokio::fs::write(bs.activity_path("a"), b"working")
+            .await
+            .unwrap();
+        assert_eq!(read_activity(&bs, "a").await, None);
+        clear_activity(&bs, "a").await.unwrap();
+        clear_activity(&bs, "a").await.unwrap();
+        assert_eq!(read_activity(&bs, "a").await, None);
+        // The session dir must exist; an activity never creates one.
+        assert!(
+            write_activity(&bs, "missing", Activity::Busy)
+                .await
+                .is_err()
+        );
+        assert!(!bs.session_dir("missing").exists());
+        // Serialized as the CLI takes it.
+        assert_eq!(serde_json::json!(Activity::Busy), "busy");
+        assert_eq!(serde_json::json!(Activity::Idle), "idle");
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
     /// Concurrent notes from one process (an embedder, or the worker racing a
     /// `flag`) each write their own temp file, so every write succeeds whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1217,12 +1358,15 @@ mod tests {
             });
             let note = read_note(bs, &id).await;
             let title = read_title(bs, &id).await;
-            entries.push((meta, status, note, title));
+            let activity = read_activity(bs, &id).await;
+            entries.push((meta, status, note, title, activity));
         }
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
         entries
             .into_iter()
-            .map(|(m, s, note, title)| SessionInfo::from_parts(m, s, note, title))
+            .map(|(m, s, note, title, activity)| {
+                SessionInfo::from_parts(m, s, note, title, activity)
+            })
             .collect()
     }
 
@@ -1293,6 +1437,12 @@ mod tests {
             if n % 6 == 1 {
                 write_title(&bs, &id, &format!("title {n}")).await.unwrap();
             }
+            // Stored on sessions in every state; reported only by live ones.
+            match n % 9 {
+                1 => write_activity(&bs, &id, Activity::Busy).await.unwrap(),
+                2 => write_activity(&bs, &id, Activity::Idle).await.unwrap(),
+                _ => {}
+            }
         }
         // Unreadable metadata is skipped.
         tokio::fs::create_dir_all(bs.session_dir("partial"))
@@ -1311,6 +1461,14 @@ mod tests {
             expected.iter().find(|s| s.id == "s013").unwrap().title,
             Some("title 13".into())
         );
+        let activity = |id: &str| expected.iter().find(|s| s.id == id).unwrap().activity;
+        // s002 (running) and s019 (starting) have a live owner; s001 was
+        // killed, s091 has a dead owner, and s006 has none stored.
+        assert_eq!(activity("s006"), None);
+        assert_eq!(activity("s002"), Some(Activity::Idle));
+        assert_eq!(activity("s019"), Some(Activity::Busy));
+        assert_eq!(activity("s001"), None);
+        assert_eq!(activity("s091"), None);
         assert_eq!(
             list_at(&bs, &NamespaceFilter::All, created),
             (expected.clone(), 0)

@@ -57,6 +57,13 @@ handed over in its environment at launch, so they hold after the pi that
 started it has ended; babysit still enforces the absolute timeout. Agents
 start on a remote host only when it runs babysit 0.43.0 or newer.
 
+Activity: every pi under babysit (`BABYSIT_SESSION_ID` set: an agent, or a
+top-level agent started by babysit-app) reports `babysit activity busy` while
+a run is in progress and `idle` once it settles (aborted or not) and at session
+start, in the background and never blocking pi, so `list --json` and `events`
+show which agents are working. See
+[pi/README.md](pi/README.md#activity-of-a-pi-under-babysit).
+
 Usage: while a pi runs, it charges each agent it started to its own session
 (`pi.appendUsage`, counted in the footer, `/session` and RPC session totals)
 whenever it sees the agent settle or end: the increase of the agent's session

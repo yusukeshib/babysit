@@ -1,7 +1,7 @@
 //! Machine-readable registry observation over a single local or SSH connection.
 
 use crate::cache::{FileStamp, ListCache, Stamps, session_paths};
-use crate::session::{self, Meta, NamespaceFilter, Status};
+use crate::session::{self, Activity, Meta, NamespaceFilter, Status};
 use crate::watch::{DirEvent, DirWatch};
 use crate::{Babysit, SessionInfo, run};
 use anyhow::{Context, Result};
@@ -113,8 +113,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 ///   removed: as reported by a kernel watch ([`DirWatch`]), or else when the
 ///   directory's stamp changed or is too recent to trust. A directory
 ///   replaced under the same id shows as a new inode in the listing.
-/// - Live sessions are checked every scan: their file stamps, and whether the
-///   owner died without updating status.json.
+/// - Live sessions are checked every scan: their file stamps (the activity
+///   file's included, which `babysit activity` writes without marking the
+///   registry), and whether the owner died without updating status.json.
 ///
 /// A session's namespace is fixed in its metadata, so a session outside
 /// `filter` is remembered by its directory and inode and not re-read. Only a
@@ -179,6 +180,11 @@ struct CachedSession {
     info: SessionInfo,
     last_change: DateTime<Utc>,
     owner: Option<u32>,
+    /// The stored activity, and the stamp of its file when it was read. Only
+    /// a session with an owner (unfinished) reads or checks it: a finished
+    /// one never reports an activity.
+    activity: Option<Activity>,
+    activity_stamp: Option<FileStamp>,
     cacheable: bool,
     /// Whether the client was told about it (in the snapshot or a change).
     reported: bool,
@@ -449,8 +455,19 @@ impl Registry {
             // The worker can die without updating status.json. Only an
             // unfinished session has an owner, and is therefore recent.
             let alive = old.owner.is_some_and(session::is_pid_alive);
-            if old.info.alive != alive {
-                old.info.set_alive(alive);
+            let mut changed = old.info.alive != alive;
+            // Its program reports its activity without marking the registry.
+            if old.owner.is_some() {
+                let path = bs.activity_path(&id);
+                let activity_stamp = stamp(&mut self.counters, &path);
+                if activity_stamp != old.activity_stamp {
+                    (old.activity, old.activity_stamp) =
+                        read_activity(&mut self.counters, &path, activity_stamp);
+                    changed |= old.info.activity != session::live_activity(old.activity, alive);
+                }
+            }
+            if changed {
+                old.info.set_alive(alive, old.activity);
                 old.reported = true;
                 changes.changed.push((old.last_change, old.info.clone()));
             }
@@ -536,9 +553,16 @@ impl Registry {
             ..Status::starting()
         });
         let owner = (!status.state.is_terminal()).then_some(meta.babysit_pid);
+        let (activity, activity_stamp) = if owner.is_some() {
+            let path = bs.activity_path(&id);
+            let activity_stamp = stamp(&mut self.counters, &path);
+            read_activity(&mut self.counters, &path, activity_stamp)
+        } else {
+            (None, None)
+        };
         let last_change = status.last_change;
         let recent = self.is_recent(status.state.is_terminal(), last_change);
-        let info = SessionInfo::from_parts(meta, status, note, title);
+        let info = SessionInfo::from_parts(meta, status, note, title, activity);
         let was_reported = previous.as_ref().is_some_and(|old| old.reported);
         let reported = was_reported || recent;
         if reported && (!was_reported || previous.as_ref().is_none_or(|old| old.info != info)) {
@@ -552,11 +576,30 @@ impl Registry {
                 info,
                 last_change,
                 owner,
+                activity,
+                activity_stamp,
                 cacheable,
                 reported,
                 seen: generation,
             },
         );
+    }
+}
+
+/// The activity stored at `path`, whose stamp (taken before this call) is
+/// `stamp`, and the stamp to remember: none after a failed read of an existing
+/// file, so that the next scan retries it.
+fn read_activity(
+    counters: &mut Counters,
+    path: &Path,
+    stamp: Option<FileStamp>,
+) -> (Option<Activity>, Option<FileStamp>) {
+    if stamp.is_none() {
+        return (None, None);
+    }
+    match read_file(counters, path) {
+        Some(bytes) => (Activity::from_bytes(&bytes), stamp),
+        None => (None, None),
     }
 }
 
@@ -793,8 +836,8 @@ mod tests {
         assert!(!changed[0].alive);
         assert_eq!(
             registry.counters.stats - before.stats,
-            4,
-            "only the live session's files"
+            5,
+            "only the live session's files and its activity"
         );
         assert_eq!(registry.counters.reads, before.reads);
 
@@ -970,6 +1013,74 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn registry_reports_the_activity_of_live_sessions_only() -> Result<()> {
+        let root = temp_root("registry-activity");
+        let bs = Babysit::new(&root);
+        let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
+        write_session(&bs, "live", owner.id(), session::State::Running).await?;
+        write_session(&bs, "done", 1, session::State::Exited).await?;
+        session::write_activity(&bs, "live", Activity::Idle).await?;
+        session::write_activity(&bs, "done", Activity::Busy).await?;
+        let (mut registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        let activity = |sessions: &[SessionInfo], id: &str| {
+            sessions.iter().find(|s| s.id == id).unwrap().activity
+        };
+        assert_eq!(activity(&snapshot, "live"), Some(Activity::Idle));
+        // A finished session reports none, whatever is stored, and its
+        // activity file is never read.
+        assert_eq!(activity(&snapshot, "done"), None);
+        assert_eq!(registry.counters.reads, 4 + 1 + 4);
+        // Absent from the JSON, not null.
+        let done = serde_json::to_value(snapshot.iter().find(|s| s.id == "done").unwrap())?;
+        assert!(done.get("activity").is_none(), "{done}");
+        let live = serde_json::to_value(snapshot.iter().find(|s| s.id == "live").unwrap())?;
+        assert_eq!(live["activity"], "idle");
+
+        // Set, replaced and cleared on a live session, without marking the
+        // registry: the next plain scan reports each change.
+        for stored in [Some(Activity::Busy), Some(Activity::Idle), None] {
+            match stored {
+                Some(activity) => session::write_activity(&bs, "live", activity).await?,
+                None => session::clear_activity(&bs, "live").await?,
+            }
+            let (next, changed, removed) = registry.scan(&bs, false).await?;
+            assert_eq!(ids(&changed), ["live"]);
+            assert_eq!(changed[0].activity, stored);
+            assert!(removed.is_empty());
+            registry = next;
+        }
+        // An unchanged activity file is neither re-read nor reported.
+        session::write_activity(&bs, "live", Activity::Busy).await?;
+        let (next, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(changed[0].activity, Some(Activity::Busy));
+        let before = next.counters;
+        let (next, changed, _) = next.scan(&bs, false).await?;
+        assert!(changed.is_empty());
+        assert_eq!(next.counters.reads, before.reads);
+        // Rewriting the same value is not a change either.
+        session::write_activity(&bs, "live", Activity::Busy).await?;
+        let (next, changed, _) = next.scan(&bs, false).await?;
+        assert!(changed.is_empty());
+        // A finished session's activity changes are not reported.
+        session::write_activity(&bs, "done", Activity::Idle).await?;
+        let (next, changed, _) = next.scan(&bs, true).await?;
+        assert!(changed.is_empty());
+
+        // Once the owner dies, the stored activity is no longer reported.
+        owner.kill()?;
+        owner.wait()?;
+        let (next, changed, _) = next.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["live"]);
+        assert_eq!(changed[0].status, "dead");
+        assert_eq!(changed[0].activity, None);
+        session::write_activity(&bs, "live", Activity::Idle).await?;
+        let (_, changed, _) = next.scan(&bs, false).await?;
+        assert!(changed.is_empty());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// With a kernel watch on the sessions directory, the cost of a scan,
     /// sync or not, does not grow with sessions outside the stream's scope.
     #[tokio::test]
@@ -1061,7 +1172,8 @@ mod tests {
         let before = registry.counters;
         let (registry, _, _) = registry.scan(&bs, true).await?;
         assert_eq!(registry.counters.listings, before.listings);
-        assert_eq!(registry.counters.stats - before.stats, 4 * 4);
+        // Four sessions' files, and the activity of the live one (mine-3).
+        assert_eq!(registry.counters.stats - before.stats, 4 * 4 + 1);
 
         // A removal by babysit marks it, so even a stream that is not syncing
         // re-checks out-of-scope sessions.
@@ -1115,7 +1227,7 @@ mod tests {
         let before = registry.counters;
         let (registry, changed, _) = registry.scan(&bs, false).await?;
         assert_eq!(registry.counters.listings, before.listings);
-        assert_eq!(registry.counters.stats - before.stats, 4);
+        assert_eq!(registry.counters.stats - before.stats, 5);
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "dead");
 

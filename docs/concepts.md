@@ -155,6 +155,22 @@ of the command, and `list --json` and `events` include a `title` field (`null`
 when unset). Titles are stored in `~/.babysit/sessions/<id>/title`, are not
 inherited by nested sessions, and remote `run` forwards `--title`.
 
+## Activity
+
+A session's program can report what it is doing: `babysit activity busy` while
+it works and `babysit activity idle` while it waits (`-s ID` for another
+session; without it, the session in `$BABYSIT_SESSION_ID`, so a wrapped command
+reports its own). `babysit activity --clear` removes it, and `--host` sets it on
+another host. babysit stores the value in `~/.babysit/sessions/<id>/activity`
+without interpreting it; pi-babysit reports it for every pi under babysit
+(busy while a run is in progress, idle otherwise).
+
+`list --json` and `events` include `"activity": "busy"` or `"idle"` only
+while the session is live (`alive`: starting or running with its worker
+alive). The field is absent when no activity was set, after `--clear`, and
+for a finished or dead session, whatever was stored last. A change is pushed
+to `events` streams at the next scan, like any change of a live session.
+
 ## Automation across hosts
 
 `run --cwd DIR` sets the working directory, and repeatable `--env NAME=VALUE` adds environment variables to the wrapped command. Do not pass secrets as command-line arguments. A successful detached launch has already registered its session.

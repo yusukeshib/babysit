@@ -10,7 +10,10 @@ import { spawnSync } from "node:child_process";
  * A fake `babysit` with a JSON state file (FAKE_STATE):
  * - `sessions[host][babysitId]`: registry records, streamed by `events`.
  * - `calls`: every invocation's argv (after `--host H` was removed), host, and
- *   the BABYSIT_SESSION_ID / BABYSIT_NAMESPACE it inherited (`env`).
+ *   the BABYSIT_SESSION_ID / BABYSIT_NAMESPACE it inherited (`env`), except
+ *   `activity` calls, which the extension makes on its own at any time.
+ * - `activity`: every `activity` call's `{ host, args }`; `activityError`
+ *   (`{ code, stderr }`) makes them fail.
  *   `agentEnv` names the agent launch variables it inherited (PI_BABYSIT_SUBAGENT, limits).
  * - `run -d` records `parent` (the inherited BABYSIT_SESSION_ID, as babysit
  *   does, or none with `--no-parent`) and `cmd` (the wrapped command) in the new record.
@@ -61,6 +64,11 @@ const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
 let args = process.argv.slice(2);
 let host = 'local';
 if (args[0] === '--host') { host = args[1]; args = args.slice(2); }
+if (args[0] === 'activity') {
+	const error = update((s) => { (s.activity ??= []).push({ host, args }); return s.activityError; });
+	if (error) { console.error(error.stderr); process.exit(error.code); }
+	process.exit(0);
+}
 const agentEnv = ['PI_BABYSIT_SUBAGENT', 'PI_BABYSIT_REAP_AFTER', 'PI_BABYSIT_TIMEOUT', 'PI_BABYSIT_MAX_COST', 'PI_BABYSIT_MAX_TURNS', 'PI_BABYSIT_MAX_TOOL_CALLS', 'PI_BABYSIT_MAX_USAGE_TOKENS'].filter((name) => process.env[name] !== undefined);
 update((s) => { s.calls.push({ host, args, env: { BABYSIT_SESSION_ID: process.env.BABYSIT_SESSION_ID ?? null, BABYSIT_NAMESPACE: process.env.BABYSIT_NAMESPACE ?? null }, agentEnv }); });
 const command = args[0];

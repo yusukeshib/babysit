@@ -27,6 +27,8 @@ export interface RegistryRecord {
 	exit_code?: number | null;
 	last_change?: string;
 	cmd?: string[];
+	/** What the session's program reports (`babysit activity`), while live. */
+	activity?: "busy" | "idle";
 }
 
 export type RpcEvent = Record<string, any>;

@@ -131,6 +131,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         | C::Flag { .. }
         | C::Unflag { .. }
         | C::Title { .. }
+        | C::Activity { .. }
         | C::HostLabel { .. }
         | C::HostDescription { .. }
         | C::Detach { .. }

@@ -48,26 +48,33 @@ impl Babysit {
                              status: s,
                              note,
                              title,
+                             activity,
                          }| {
                             let mut cmd = m.cmd.clone();
                             if let Some(max) = cmd_max {
                                 session::truncate_cmd(&mut cmd, max);
                             }
-                            serde_json::json!({
+                            let alive = is_owner_alive(m, s);
+                            let mut row = serde_json::json!({
                                 "id": m.id,
                                 "namespace": m.namespace,
                                 "parent": m.parent,
                                 "cwd": m.cwd,
                                 "cmd": cmd,
                                 "state": s.state,
-                                "alive": is_owner_alive(m, s),
-                                "status": session::status_str(s.state, is_owner_alive(m, s)),
+                                "alive": alive,
+                                "status": session::status_str(s.state, alive),
                                 "exit_code": s.exit_code,
                                 "started_at": m.started_at,
                                 "last_change": s.last_change,
                                 "note": note,
                                 "title": title,
-                            })
+                            });
+                            // Absent unless set and live, as in `events`.
+                            if let Some(activity) = session::live_activity(*activity, alive) {
+                                row["activity"] = serde_json::json!(activity);
+                            }
+                            row
                         },
                     )
                     .collect();
@@ -589,6 +596,38 @@ impl Babysit {
         }
     }
 
+    /// Set (`activity`) or remove (`clear`) a session's activity, as its
+    /// program reports it. Stored whether or not the worker is alive, but
+    /// `list --json` and `events` show it only while the session is live.
+    pub async fn activity(
+        &self,
+        session: Option<String>,
+        activity: Option<session::Activity>,
+        clear: bool,
+        json: bool,
+    ) -> Result<()> {
+        let id = session::resolve(self, session).await?;
+        match (activity, clear) {
+            (Some(activity), false) => {
+                session::write_activity(self, &id, activity).await?;
+                emit_result(
+                    json,
+                    serde_json::json!({ "id": id, "activity": activity }),
+                    || format!("session {id} is {}", activity.as_str()),
+                )
+            }
+            (None, true) => {
+                session::clear_activity(self, &id).await?;
+                emit_result(
+                    json,
+                    serde_json::json!({ "id": id, "activity": null }),
+                    || format!("cleared activity of session {id}"),
+                )
+            }
+            _ => Err(anyhow!("pass either busy, idle or --clear")),
+        }
+    }
+
     /// Block until `pattern` (a regex) appears in the output, or `timeout`
     /// elapses. Scans incrementally from `since` if given, else from the
     /// current end when `from_now`, else from the start of the log. With
@@ -914,6 +953,8 @@ struct ListEntry {
     status: Status,
     note: Option<String>,
     title: Option<String>,
+    /// Stored activity; reported only while the session is live.
+    activity: Option<session::Activity>,
 }
 
 /// The sessions matching `filter`, and recent within `recent` if given.
@@ -931,6 +972,7 @@ async fn gather_list_entries(
             meta: files.meta,
             note: files.note,
             title: files.title,
+            activity: files.activity,
         })
         .collect();
     // Most-recently-active first.
@@ -964,6 +1006,7 @@ fn render_list_text(
                  status: s,
                  note,
                  title,
+                 ..
              }| {
                 let age = format_age(m.started_at, Utc::now());
                 // A title, when set, replaces the command in the table.
