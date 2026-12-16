@@ -66,11 +66,11 @@ can run on any tailnet host.
 
 An agent can run `babysit parent -s CHILD NEW_PARENT` with `babysit_run`
 to change the registry link without interrupting the child. Use babysit ids
-on the same host. This does not move tasks between Pi sessions.
+on the same host. This does not move tasks between Pi sessions. The new
+parent can read the answer with `babysit_wait { description, id: CHILD, latest: true }`.
 
-Pi records the parent in its metadata at launch (and reads it from the registry
-when it adopts a session by host and id): a session is **started here** when its
-parent is this pi's own babysit session. Everything else this pi tracks is a
+A session is **started here** when the parent Pi recorded at launch is this
+pi's own babysit session. Everything else this pi tracks is a
 **reference** it messages, reads or kills explicitly: an agent started with
 `noParent`, a session addressed by host and babysit id (another pi's agent or
 child, a manual session), one started by an earlier babysit session of this
@@ -133,8 +133,8 @@ optional `host` (`local` or `ts://<name>`). An id tracked by this pi session
 without `host` means that session, as always. Otherwise the id is a babysit
 id in that host's registry (this machine when `host` is omitted): the
 babysit id of a tracked session means that session, and any other session
-there (any namespace, any parent) is adopted, with its registry parent, as
-a reference whose tool id is its babysit id. An agent is a session that runs
+there (any namespace, any parent) is adopted as a reference whose tool id
+is its babysit id. An agent is a session that runs
 `pi` directly with `--mode rpc`; anything else is a process. An id found
 nowhere is an error naming the host. `babysit_check { scope: "agents" }`
 finds agent sessions to address: one line per running agent with host,

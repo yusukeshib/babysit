@@ -117,8 +117,8 @@ function requireDescription(value: unknown): void {
 // live in each host's default babysit registry without a namespace; the
 // metadata names the sessions this pi session tracks. Sessions started here
 // inherit $BABYSIT_SESSION_ID (this pi's own babysit session, when it runs
-// under babysit) as their babysit `parent`; that link is the only record of
-// who started a session (see startedHere).
+// under babysit) as their babysit `parent`. We keep the launch parent even
+// if the registry link changes (see startedHere).
 const ROOT_BASE = process.env.PI_BABYSIT_DIR ?? path.join(os.homedir(), ".pi-babysit");
 let ROOT = ROOT_BASE;
 /** This pi session's metadata root (tests inspect it). */
@@ -770,9 +770,9 @@ export const SELF_ID = "self";
 const ownSessionId = process.env.BABYSIT_SESSION_ID?.trim() || undefined;
 
 /**
- * Whether this pi started a tracked session: its babysit `parent` (recorded
- * at launch or adoption) is this pi's own babysit session. Everything else
- * this pi tracks is a reference it only messages, reads or kills explicitly:
+ * Whether this pi started a tracked session: the `parent` recorded at launch
+ * is this pi's own babysit session. Everything else this pi tracks is a
+ * reference it only messages, reads or kills explicitly:
  * a session started with `noParent`, one adopted by host and id, one started
  * by an earlier babysit session of this pi session, and every session when
  * this pi does not run under babysit. Only the usage roll-up and the process
@@ -847,7 +847,7 @@ async function adoptSession(host: string, row: BsSession): Promise<{ id: string 
 	const startedAt = Date.parse(row.started_at ?? "");
 	const meta: Meta = {
 		kind,
-		parent: typeof row.parent === "string" ? row.parent : null,
+		parent: null,
 		...(host === LOCAL_HOST ? {} : { host }),
 		babysitId: id,
 		name: id,
@@ -1242,10 +1242,8 @@ interface Meta {
 	/** Remote host (`ts://<name>`); absent for this machine. */
 	host?: string;
 	/**
-	 * The session's babysit parent, as recorded at launch (this pi's babysit
-	 * session, or null without one) or read from the registry at adoption. It
-	 * decides whether this pi started the session (see startedHere). Absent in
-	 * metadata from older versions, whose sessions are therefore references.
+	 * The babysit parent at launch, or null without one and for adopted sessions.
+	 * Absent in metadata from older versions (see startedHere).
 	 */
 	parent?: string | null;
 	/**

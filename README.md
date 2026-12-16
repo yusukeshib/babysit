@@ -69,6 +69,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `wait` | Block until exit, return the exit code |
 | `resize` | Resize the terminal (`COLSxROWS`) |
 | `flag` / `unflag` | Flag a session for attention / clear it |
+| `parent` | Change a session's [parent](docs/concepts.md#parents) without restarting it (`-s CHILD NEW_PARENT`) |
 | `title` | Set a session's title (`TEXT`) or remove it (`--clear`) |
 | `activity` | Report what a session's program is doing (`busy` or `idle`) or remove it (`--clear`) |
 | `restart` | Restart the command |
