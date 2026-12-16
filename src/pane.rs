@@ -2558,9 +2558,14 @@ mod tests {
             (request, outcome, progress)
         };
         // Fill the pipe: this write stops at its deadline, in part written.
+        // A write that ignores its deadline blocks on the full pipe, so the
+        // wait is bounded to fail instead of hang.
         let (fill, outcome, progress) = request(&vec![b'a'; 1 << 20], Duration::from_millis(200));
         input.send(fill).await.unwrap();
-        let outcome = outcome.await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcome)
+            .await
+            .expect("the filling write did not stop at its deadline")
+            .unwrap();
         assert_eq!(
             outcome.result.unwrap_err().kind(),
             std::io::ErrorKind::TimedOut
@@ -2572,28 +2577,41 @@ mod tests {
         // The next write waits for room; its waiter gives up first.
         let (blocked, outcome, progress) = request(b"more", Duration::from_secs(60));
         input.send(blocked).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let taken = tokio::time::Instant::now() + Duration::from_secs(5);
+        while progress.load(Ordering::SeqCst) == INPUT_QUEUED {
+            assert!(
+                tokio::time::Instant::now() < taken,
+                "the input thread did not take the request"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
             progress.swap(INPUT_CANCELLED, Ordering::SeqCst),
             INPUT_WRITING
         );
         let outcome = tokio::time::timeout(Duration::from_secs(5), outcome)
             .await
-            .unwrap()
+            .expect("the cancelled write was not reported")
             .unwrap();
         assert_eq!(
             outcome.result.unwrap_err().kind(),
             std::io::ErrorKind::TimedOut
         );
         assert_eq!(outcome.written, 0);
+        // The pipe reaches its end once the input thread ends and closes its
+        // ends. On a plain thread, not `spawn_blocking`: a runtime waits for
+        // its blocking tasks when it drops, so a stuck drain would hang the
+        // failing test.
         drop(input);
-        let drained = tokio::task::spawn_blocking(move || {
-            let mut data = Vec::new();
-            pipe_reader.read_to_end(&mut data).unwrap();
-            data
-        })
-        .await
-        .unwrap();
+        let drained = within_for(
+            Duration::from_secs(5),
+            "the input thread did not end after its pane was dropped",
+            move || {
+                let mut data = Vec::new();
+                pipe_reader.read_to_end(&mut data).unwrap();
+                data
+            },
+        );
         assert_eq!(drained.len(), filled);
         assert!(drained.iter().all(|&byte| byte == b'a'));
     }
@@ -2601,12 +2619,25 @@ mod tests {
     /// Run `check` on another thread; fail if it does not finish in time
     /// (it waits for a lock held across a stuck disk write).
     fn within<T: Send + 'static>(check: impl FnOnce() -> T + Send + 'static) -> T {
+        within_for(
+            Duration::from_secs(2),
+            "blocked behind a stuck log write",
+            check,
+        )
+    }
+
+    /// Run `check` on another thread; fail with `what` if it does not finish
+    /// within `limit`. The thread is left behind on failure.
+    fn within_for<T: Send + 'static>(
+        limit: Duration,
+        what: &str,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let _ = tx.send(check());
         });
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("blocked behind a stuck log write")
+        rx.recv_timeout(limit).expect(what)
     }
 
     /// A log write that does not return (a stalled disk) blocks only the
