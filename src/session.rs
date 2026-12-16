@@ -787,8 +787,8 @@ pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: &str) -> Result
         return Err(anyhow!("no session matching `{id}`"));
     }
     let mut seen = std::collections::HashSet::from([id.to_owned()]);
-    let mut next = Some(resolve_one(bs, parent).await?);
-    while let Some(current) = next {
+    let mut current = resolve_one(bs, parent).await?;
+    loop {
         if !seen.insert(current.clone()) {
             return Err(anyhow!("parent {parent} would create a cycle"));
         }
@@ -799,11 +799,10 @@ pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: &str) -> Result
         if current == parent && !is_owner_alive(&meta, &read_status(bs, parent).await?) {
             return Err(anyhow!("parent {parent} is not running"));
         }
-        // Further ancestors can be remote or already pruned.
-        next = match meta.parent {
-            Some(ancestor) => resolve_one(bs, &ancestor).await.ok(),
-            None => None,
-        };
+        let Some(ancestor) = meta.parent else { break };
+        current = resolve_one(bs, &ancestor)
+            .await
+            .with_context(|| format!("cannot verify ancestor {ancestor} of {parent} locally"))?;
     }
     stored.insert("parent".into(), parent.into());
     let bytes = serde_json::to_vec_pretty(&stored)?;
@@ -1243,10 +1242,20 @@ mod tests {
             read_meta(&bs, "c").await.unwrap().parent.as_deref(),
             Some("a")
         );
+        // A missing ancestor may live on another host and lead back to b.
+        tokio::fs::remove_dir_all(bs.session_dir("a"))
+            .await
+            .unwrap();
+        let error = write_parent(&bs, "b", "c").await.unwrap_err();
+        assert!(error.to_string().contains("ancestor a"));
+        let b = read_meta(&bs, "b").await.unwrap();
+        assert_eq!(b.parent.as_deref(), Some("a"));
+
         let mut status = Status::starting();
         status.state = State::Exited;
         write_status(&bs, "b", &status).await.unwrap();
-        assert!(write_parent(&bs, "c", "b").await.is_err());
+        let error = write_parent(&bs, "c", "b").await.unwrap_err();
+        assert!(error.to_string().contains("not running"));
         let file = tokio::fs::metadata(bs.meta_path("c")).await.unwrap();
         assert_eq!(file.permissions().mode() & 0o077, 0);
         assert!(!read_tty(&bs, "c").await.unwrap());

@@ -1130,8 +1130,8 @@ export function terminatedOnQuit(
 /**
  * Untracked running sessions whose parent chain leads to one of this pi
  * session's own process sessions: work that commands started here launched
- * with `babysit run`. The chain stops at any other tracked session (a
- * subagent cleans up after its own commands; a reference is not ours).
+ * with `babysit run`. Stop at other tracked sessions and at every agent:
+ * even an untracked agent moved under a process cleans up its own work.
  * `registries` maps each observed host to its registry rows.
  */
 export function sessionsStartedByOwnProcesses(
@@ -1140,20 +1140,24 @@ export function sessionsStartedByOwnProcesses(
 	trackedIds: ReadonlySet<string>,
 ): Array<{ host: string; id: string }> {
 	const byId = new Map<string, BsSession>();
+	const boundaries = new Set(trackedIds);
 	for (const sessions of registries.values()) {
-		for (const session of sessions) if (!byId.has(session.id)) byId.set(session.id, session);
+		for (const session of sessions) {
+			if (isPiRpcCommand(session.cmd)) boundaries.add(session.id);
+			if (!byId.has(session.id)) byId.set(session.id, session);
+		}
 	}
 	const found: Array<{ host: string; id: string }> = [];
 	for (const [host, sessions] of registries) {
 		for (const session of sessions) {
-			if (session.state !== "running" || trackedIds.has(session.id)) continue;
+			if (session.state !== "running" || boundaries.has(session.id)) continue;
 			const seen = new Set<string>([session.id]);
 			for (let parent = session.parent ?? undefined; parent && !seen.has(parent); parent = byId.get(parent)?.parent ?? undefined) {
 				if (ownProcesses.has(parent)) {
 					found.push({ host, id: session.id });
 					break;
 				}
-				if (trackedIds.has(parent)) break;
+				if (boundaries.has(parent)) break;
 				seen.add(parent);
 			}
 		}

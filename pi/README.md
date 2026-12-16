@@ -66,7 +66,8 @@ can run on any tailnet host.
 
 An agent can run `babysit parent -s CHILD NEW_PARENT` with `babysit_run`
 to change the registry link without interrupting the child. Use babysit ids
-on the same host. This does not move tasks between Pi sessions. The new
+on the same host. The new parent's ancestors must also be available there.
+This does not move tasks between Pi sessions. The new
 parent can read the answer with `babysit_wait { description, id: CHILD, latest: true }`.
 
 A session is **started here** when the parent Pi recorded at launch is this
@@ -593,7 +594,7 @@ leaves the rest to finish on their own:
 | ------- | ---------- |
 | process started here with an absolute timeout (the 60s default or any explicit duration) | keeps running until it exits or its timeout stops it |
 | process started here with `timeout: "none"` | terminated |
-| untracked session whose babysit `parent` chain leads to one of the processes started here (started with `babysit run` by its command) | terminated |
+| untracked process whose babysit `parent` chain reaches a process started here without passing through an agent or another tracked session | terminated |
 | agent (any) | keeps running: it finishes its current task, then self-reaps after its idle grace (`reapAfter`), stops at its absolute `timeout` or at its budget; one with `timeout: "none"` and `reapAfter: "none"` is the user's to stop (babysit-app shows it) |
 | reference (a session not started here: addressed by host and id, started with `noParent`, or from older metadata) | keeps running: never terminated; only an explicit `babysit_kill` stops it |
 

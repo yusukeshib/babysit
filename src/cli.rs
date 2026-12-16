@@ -695,7 +695,7 @@ pub enum Command {
     Parent {
         #[command(flatten)]
         sel: SessionSel,
-        /// Running parent session on the same host
+        /// Running parent session on this host, with all ancestors available here
         #[arg(value_name = "ID")]
         parent: String,
         /// Emit a JSON result instead of a human message
