@@ -7,7 +7,7 @@
 
 use crate::attach;
 use crate::cli::ShotFormat;
-use crate::control::{Request, Response};
+use crate::control::{Request, RequestTooLarge, Response};
 use crate::logfile::{decode, grep_filter};
 use crate::paths::Babysit;
 use crate::rawlog::{self, SkipRule};
@@ -1329,8 +1329,12 @@ async fn operate(bs: &Babysit, id: &str, req: &Request, action: &str) -> Result<
         Ok(r) => Err(anyhow!(
             r.error.unwrap_or_else(|| format!("{action} failed"))
         )),
-        // A worker that does not answer is not gone.
-        Err(e) if e.is::<NoReply>() => Err(e.context(format!("cannot {action}"))),
+        // A worker that does not answer is not gone, and a request refused
+        // before connecting says nothing about the worker: both keep their
+        // type for library callers.
+        Err(e) if e.is::<NoReply>() || e.is::<RequestTooLarge>() => {
+            Err(e.context(format!("cannot {action}")))
+        }
         Err(e) => Err(dead_worker_error(bs, id, action, e).await),
     }
 }
@@ -1713,6 +1717,30 @@ mod tests {
         assert!(error.is::<super::NoReply>(), "{error:#}");
         assert!(error.to_string().contains("did not answer"), "{error:#}");
         assert_eq!(started.elapsed(), limit);
+    }
+
+    /// A library caller's oversized `send` is refused before connecting and
+    /// keeps the `RequestTooLarge` error: it is not reported as a gone
+    /// worker (nothing about the worker was learned).
+    #[tokio::test]
+    async fn an_oversized_send_keeps_its_error_type() {
+        let root =
+            std::env::temp_dir().join(format!("babysit-oversized-send-{}", std::process::id()));
+        let bs = crate::paths::Babysit::new(&root);
+        std::fs::create_dir_all(bs.session_dir("s1")).unwrap();
+        // Each control byte is escaped to six JSON bytes (`\u0001`), so the
+        // line passes the limit with a text of a sixth of its size.
+        let len = (crate::control::MAX_REQUEST_LINE / 6 + 1) as usize;
+        let text = "\u{1}".repeat(len);
+        let error = bs
+            .send(Some("s1".into()), text, false, false)
+            .await
+            .unwrap_err();
+        std::fs::remove_dir_all(&root).ok();
+        assert!(error.is::<super::RequestTooLarge>(), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.starts_with("cannot send: "), "{message}");
+        assert!(!message.contains("not running"), "{message}");
     }
 
     /// Every answer a worker gives a keyed send maps to one JSON object.

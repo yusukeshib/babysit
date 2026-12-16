@@ -35,7 +35,8 @@ be opened), whatever the cause.
 Requests to a live worker (`status`, `screenshot`, `send`, `key`, `resize`,
 `detach`, `restart`, `kill`) wait a bounded time for its answer, so a worker
 that is stopped or wedged never hangs them: about 10 seconds, 15 for `send`
-and `key`, and 45 for `restart` and `kill`, which may first wait for another
+and `key`, 22 for `send --key`, which may first wait for another send of the
+same key, and 45 for `restart` and `kill`, which may first wait for another
 lifecycle action of the session. `status` and `screenshot` then fall back to
 the state on disk, `expect --screen` keeps to its `--timeout`, and the others
 fail saying that the outcome is unknown. A request line is limited to 64 MiB,

@@ -2275,6 +2275,12 @@ mod tests {
         assert!(keyed.reply_timeout() > super::KEYED_WAIT + SEND_TIMEOUT);
         assert!(super::KEYED_WAIT > SEND_TIMEOUT);
         assert!(Request::Status.reply_timeout() >= Duration::from_secs(5));
+        // The figures docs/concepts.md gives.
+        let secs = |r: &Request| r.reply_timeout().as_secs();
+        assert_eq!(secs(&Request::Status), 10);
+        assert_eq!(secs(&send), 15);
+        assert_eq!(secs(&keyed), 22);
+        assert_eq!(secs(&Request::Kill), 45);
     }
 
     /// A keyed send waits for another send of the same key only up to
