@@ -300,7 +300,7 @@ _babysit() {
                     _arguments \
                         "$__bs_host_spec" \
                         '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
-                        '--no-reconnect[Return instead of reconnecting after SSH loss]' \
+                        '--no-reconnect[With --host, return instead of reconnecting after connection loss]' \
                         '(--from-now)--since=[Start at this raw-log byte offset]:bytes:' \
                         '(--since)--from-now[Only output produced after attaching]'
                     ;;

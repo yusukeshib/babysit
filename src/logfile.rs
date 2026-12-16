@@ -8,11 +8,162 @@ use anyhow::Result;
 use regex::Regex;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 /// Block size for reading the log backwards.
 const BLOCK: usize = 64 * 1024;
+
+/// Capture-time rows `[start, length, unix_ms]` of the sidecar at `path`
+/// (`output.timestamps.jsonl`) that overlap raw bytes `[from, to)`, clipped
+/// to that range. The sidecar is optional metadata: a missing or unreadable
+/// one has no rows, and lines that are partial, malformed or not UTF-8 are
+/// skipped.
+///
+/// The session's single writer appends rows in raw-offset order, and this
+/// relies on it: the first row that can overlap `from` is found by a binary
+/// search over the file, and the scan stops at the first row that starts at
+/// or after `to`, so the cost depends on the rows in the range, not on the
+/// age of the session. A sidecar with out-of-order rows (corruption) can lose
+/// rows near them: a probe can land on one and skip past rows that overlap
+/// the range. Within the scan, a row that starts before the previous row
+/// ends is skipped.
+pub(crate) async fn capture_rows(path: PathBuf, from: u64, to: u64) -> Vec<[u64; 3]> {
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&path).ok()?;
+        capture_rows_in(&mut BufReader::new(file), from, to).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// Below this many bytes of sidecar, [`capture_rows`] scans instead of
+/// searching further.
+const ROW_SCAN_SPAN: u64 = 16 * 1024;
+
+/// How far a binary-search probe reads for a valid row before giving up.
+const ROW_PROBE_LIMIT: u64 = 64 * 1024;
+
+fn capture_rows_in(
+    reader: &mut BufReader<File>,
+    from: u64,
+    to: u64,
+) -> std::io::Result<Vec<[u64; 3]>> {
+    let mut clip = RowClip::new(from, to);
+    if from >= to {
+        return Ok(clip.rows);
+    }
+    let len = reader.get_ref().metadata()?.len();
+    // Invariant: every row on a line that starts before the first line start
+    // at or after `lo` ends at or before `from`.
+    let (mut lo, mut hi) = (0u64, len);
+    while hi - lo > ROW_SCAN_SPAN {
+        let mid = lo + (hi - lo) / 2;
+        match first_row_from(reader, mid)? {
+            Some(end) if end <= from => lo = mid,
+            // Unknown (no valid row nearby) is treated like "too late": the
+            // scan below then starts earlier, never later.
+            _ => hi = mid,
+        }
+    }
+    seek_line_start(reader, lo)?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || !clip.line(trim_lf(&line)) {
+            break;
+        }
+    }
+    Ok(clip.rows)
+}
+
+/// Position `reader` at the first line start at or after `pos`.
+fn seek_line_start(reader: &mut BufReader<File>, pos: u64) -> std::io::Result<()> {
+    if pos == 0 {
+        reader.seek(SeekFrom::Start(0))?;
+    } else {
+        // The byte before `pos` is part of the line to skip (or its LF).
+        reader.seek(SeekFrom::Start(pos - 1))?;
+        reader.skip_until(b'\n')?;
+    }
+    Ok(())
+}
+
+/// The end (`start + length`) of the first valid row on a line that starts at
+/// or after `pos`, within [`ROW_PROBE_LIMIT`] bytes.
+fn first_row_from(reader: &mut BufReader<File>, pos: u64) -> std::io::Result<Option<u64>> {
+    seek_line_start(reader, pos)?;
+    let mut line = Vec::new();
+    let mut read = 0u64;
+    while read < ROW_PROBE_LIMIT {
+        line.clear();
+        let n = (&mut *reader)
+            .take(ROW_PROBE_LIMIT - read)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        if let Some([start, length, _]) = parse_row(trim_lf(&line)) {
+            return Ok(Some(start + length));
+        }
+    }
+    Ok(None)
+}
+
+fn trim_lf(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n").unwrap_or(line)
+}
+
+/// A sidecar line as a row with a nonzero length whose end does not
+/// overflow.
+fn parse_row(line: &[u8]) -> Option<[u64; 3]> {
+    let row @ [start, length, _] = serde_json::from_slice::<[u64; 3]>(line).ok()?;
+    (length > 0 && start.checked_add(length).is_some()).then_some(row)
+}
+
+/// Collects the rows of consecutive sidecar lines that overlap `[from, to)`.
+struct RowClip {
+    from: u64,
+    to: u64,
+    previous_end: u64,
+    rows: Vec<[u64; 3]>,
+}
+
+impl RowClip {
+    fn new(from: u64, to: u64) -> Self {
+        RowClip {
+            from,
+            to,
+            previous_end: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Take one line (without its LF). False once a row starts at or after
+    /// `to`: every later row that is kept starts after it.
+    fn line(&mut self, line: &[u8]) -> bool {
+        let Some([start, length, time]) = parse_row(line) else {
+            return true;
+        };
+        if start < self.previous_end {
+            return true;
+        }
+        let end = start + length;
+        self.previous_end = end;
+        if start >= self.to {
+            return false;
+        }
+        let (clipped_start, clipped_end) = (start.max(self.from), end.min(self.to));
+        if clipped_start < clipped_end {
+            self.rows
+                .push([clipped_start, clipped_end - clipped_start, time]);
+        }
+        true
+    }
+}
 
 /// The text of the log at `path` (ANSI escapes stripped unless `raw`), only
 /// the lines matching `grep` if given, and only the last `tail` of those if
@@ -256,6 +407,77 @@ mod tests {
         assert_eq!(tail_start(&mut file, len, 1, Some(&hit)).unwrap(), len - 8);
         assert_eq!(tail_start(&mut file, len, 100, Some(&hit)).unwrap(), 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// [`capture_rows`] by a full scan of the sidecar bytes.
+    fn clip_all(sidecar: &[u8], from: u64, to: u64) -> Vec<[u64; 3]> {
+        let mut clip = RowClip::new(from, to);
+        for line in sidecar.split(|&b| b == b'\n') {
+            clip.line(line);
+        }
+        clip.rows
+    }
+
+    #[tokio::test]
+    async fn capture_rows_are_clipped_and_skip_bad_lines() {
+        let sidecar =
+            b"[0,5,100]\n[5,5,200]\nnot json\n[3,1,250]\n[7\xff,1,1]\n\xff\n[10,5,300]\n[15,2";
+        let (path, _) = temp_file("rows", sidecar);
+        let rows = |from, to| capture_rows(path.clone(), from, to);
+        assert_eq!(
+            rows(3, 12).await,
+            vec![[3, 2, 100], [5, 5, 200], [10, 2, 300]]
+        );
+        assert_eq!(rows(0, 100).await.len(), 3);
+        assert!(rows(20, 30).await.is_empty());
+        assert!(rows(4, 4).await.is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert!(rows(0, 100).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_rows_search_matches_a_full_scan() {
+        // A pseudo-random sidecar: monotonic rows with gaps, and junk lines.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut sidecar = Vec::new();
+        let mut offset = 0u64;
+        for i in 0..20_000u64 {
+            match next(50) {
+                0 => sidecar.extend_from_slice(b"junk \xff\xfe\n"),
+                1 => sidecar.extend_from_slice(b"[1,2\n"),
+                _ => {
+                    offset += next(3) * next(100);
+                    let length = 1 + next(4000);
+                    sidecar.extend(format!("[{offset},{length},{}]\n", 1_000 + i).bytes());
+                    offset += length;
+                }
+            }
+        }
+        sidecar.extend_from_slice(b"[99999999,5");
+        let (path, _) = temp_file("rows-search", &sidecar);
+        for _ in 0..300 {
+            let from = next(offset + 100);
+            let to = from + next(offset / 50 + 1);
+            assert_eq!(
+                capture_rows(path.clone(), from, to).await,
+                clip_all(&sidecar, from, to),
+                "from {from}, to {to}"
+            );
+        }
+        for (from, to) in [(0, 1), (0, offset), (offset - 1, offset + 1), (0, u64::MAX)] {
+            assert_eq!(
+                capture_rows(path.clone(), from, to).await,
+                clip_all(&sidecar, from, to),
+                "from {from}, to {to}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]

@@ -250,7 +250,16 @@ it returns `{text, offset, done}`, where `offset` is the raw offset just after
 the returned bytes, and `done` that the session had finished (or its worker
 had died) before the read, so nothing follows. While the session runs, a
 trailing truncated UTF-8 char or unterminated ANSI escape is held back until it
-completes; once it has finished, nothing is held back. With `--grep`, a line
+completes; once it has finished, nothing is held back. A CSI run ends at its
+final byte, an nF run such as `ESC ( B` at the first byte after its
+intermediates (`0x20`-`0x2f`) in `0x30`-`0x7e`, an OSC at BEL or at the next
+ESC (such as ST's, `ESC \`), and DCS, SOS, PM and APC strings (`ESC P`,
+`ESC X`, `ESC ^`, `ESC _`: sixel, kitty graphics) only at the next ESC (such
+as ST's), as in the terminal parser that decodes text; CAN or SUB ends any
+run. An escape run held back for more than 64 MiB (counted from
+its ESC, the same bound as `expect`'s largest window) is output as it is, so a
+stray escape start such as a program killed mid-write does not stall readers
+or fill their memory. With `--grep`, a line
 still being written is left for the next poll. With `--raw` and without
 `--grep` and `--json`, the bytes of a `--since` or `--follow` read are written
 unchanged; otherwise invalid UTF-8 becomes U+FFFD.
@@ -261,6 +270,17 @@ the current end of the log if there is none. No line starting at or after
 `BYTES` is output, `--until 0` outputs nothing, and the log is not read past
 that line. If `--until` is not after `--since`, the output is empty unless
 `--since` lies inside the line that holds `BYTES-1`, which is then completed.
+
+`--timestamps` (with `--since`, `--raw` and `--json`; also with `--until`)
+adds `timestamps`: the capture rows `[start, length, unix_ms]` of
+`output.timestamps.jsonl` that overlap the returned range `[--since, offset)`,
+clipped to it. Rows from bytes outside that range are never returned, and only
+the part of the sidecar that holds the range is read, so a reader that needs
+the capture time of one line passes `--since` its start and `--until` its end.
+Missing, malformed or non-UTF-8 sidecar rows are skipped; bytes no row covers
+have no capture time. The session writes rows in offset order and the read
+relies on it to find the range: a sidecar with out-of-order rows (corruption)
+can lose rows near them.
 
 `--skip-json K=V[,K=V...]` (repeatable, requires `--raw`) elides large JSONL
 lines, such as `agent_end` events or `get_messages` responses of
@@ -274,22 +294,23 @@ $ babysit log -s rpc --raw --since 0 --json \
 A complete line (ending in LF; a CR before it belongs to the line) is replaced
 by the marker line `ESC _ babysit-skip:N ESC \` + LF, where `N` is the byte
 length of the original line including its LF, when it begins (after optional
-whitespace) with `{` and its leading top-level members contain every `K` of one
-flag with exactly the string value `V`. Only the first 1 KiB of a line is read;
-members whose key and value are strings without escapes count, numbers,
-`true`, `false` and `null` are skipped over, and the scan stops at the first
-array value or anything unparsable. An object value is descended into: its
-leading members count under the dotted path `parent.key` (recursively, within
-the same 1 KiB, stopping at an array or anything unparsable at any level), and
-once it ends the scan continues with the parent's members after it. So
-`--skip-json type=message_start,message.role=toolResult` matches
+whitespace) with `{` and its leading members (dotted `K` for nested objects)
+contain every `K` of one flag with exactly the string value `V`. Only the first
+1 KiB of a line is read; members whose key and value are strings without
+escapes count, numbers, `true`, `false` and `null` are skipped over, and the
+scan stops at the first array value or anything unparsable. An object value is
+descended into: its leading members count under the dotted path `parent.key`
+(recursively, within the same 1 KiB, stopping at an array or anything
+unparsable at any level), and once it ends the scan continues with the parent's
+members after it. So `--skip-json type=message_start,message.role=toolResult`
+matches
 `{"type":"message_start","message":{"role":"toolResult","content":[...]}}`.
 Below a key with an escape nothing counts. A `K` that is not seen within the
-head does not match. Other lines are output byte for
-byte. A line is only judged when its start is known: it starts at offset 0, or
-the byte before it is an LF, so the first line of a `--since` read that starts
-inside a line passes unchanged (see `--skip-partial` below). While the session runs, an unfinished last
-line that could still be replaced (its first bytes do not decide yet, or
+head does not match. Other lines are output byte for byte. A line is only
+judged when its start is known: it starts at offset 0, or the byte before it is
+an LF, so the first line of a `--since` read that starts inside a line passes
+unchanged (see `--skip-partial` below). While the session runs, an unfinished
+last line that could still be replaced (its first bytes do not decide yet, or
 already match) is held back, and the `--json` offset stops before it; with
 `--follow` it is written once it is complete. Once the session has finished,
 such a line will never be complete and is output unchanged. An unfinished line

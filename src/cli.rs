@@ -350,7 +350,8 @@ pub enum Command {
     /// bytes that `--since` or `--follow` read are written unchanged.
     ///
     /// `--skip-json` is for JSONL output such as `pi --mode rpc`: a complete
-    /// line whose leading top-level string members match one rule is replaced
+    /// line whose leading string members (dotted paths into nested objects)
+    /// match one rule is replaced
     /// by the marker line `ESC _ babysit-skip:N ESC \` + LF, where N is the
     /// byte length of the original line including its LF. Offsets stay those
     /// of the original log.
@@ -381,8 +382,11 @@ pub enum Command {
         #[arg(long)]
         raw: bool,
         /// Only output bytes after this raw-log offset. Pair with --json to
-        /// get the new offset back for incremental polling. With --grep, a
-        /// line still being written is left for the next poll.
+        /// get the new offset back for incremental polling. While the session
+        /// runs, a trailing truncated UTF-8 char or unterminated escape is
+        /// held back until it completes (an escape run longer than 64 MiB is
+        /// output as it is). With --grep, a line still being written is left
+        /// for the next poll.
         #[arg(long, value_name = "BYTES")]
         since: Option<u64>,
         /// With --since, stop after the line that holds byte BYTES-1: output
@@ -393,24 +397,25 @@ pub enum Command {
             long,
             value_name = "BYTES",
             requires = "since",
-            conflicts_with_all = ["follow", "grep", "tail", "timestamps"]
+            conflicts_with_all = ["follow", "grep", "tail"]
         )]
         until: Option<u64>,
-        /// Replace each complete JSONL line whose leading top-level members
-        /// have every K with exactly the string value V by a marker line
-        /// `ESC _ babysit-skip:N ESC \` + LF (N = original line length
-        /// including its LF). Only members whose key and value are strings
-        /// without escapes count; numbers, true, false and null are skipped
-        /// over; the scan stops at the first object or array value and reads
-        /// at most the line's first 1 KiB. Repeat for alternatives (a line
-        /// matching any one flag is skipped). A dotted K such as message.role
-        /// names a member of a nested object: an object value is descended
-        /// into (within the same 1 KiB), and the scan continues with the
-        /// members after it once it ends. A first line whose start lies
-        /// before --since is not judged (see --skip-partial). While the session runs, an
-        /// unfinished last line that could still be replaced is held back (the
-        /// JSON offset stops before it); once it has finished, such a line is
-        /// output unchanged. Requires --raw.
+        /// Replace each complete JSONL line whose leading members (dotted K
+        /// for nested objects) have every K with exactly the string value V
+        /// by a marker line `ESC _ babysit-skip:N ESC \` + LF (N = original
+        /// line length including its LF). Only members whose key and value
+        /// are strings without escapes count; numbers, true, false and null
+        /// are skipped over; the scan stops at the first array value or
+        /// anything unparsable and reads at most the line's first 1 KiB.
+        /// Repeat for alternatives (a line matching any one flag is skipped).
+        /// A dotted K such as message.role names a member of a nested object:
+        /// an object value is descended into (within the same 1 KiB), and the
+        /// scan continues with the members after it once it ends. A first
+        /// line whose start lies before --since is not judged (see
+        /// --skip-partial). While the session runs, an unfinished last line
+        /// that could still be replaced is held back (the JSON offset stops
+        /// before it); once it has finished, such a line is output unchanged.
+        /// Requires --raw.
         #[arg(
             long = "skip-json",
             value_name = "K=V[,K=V...]",
@@ -459,7 +464,9 @@ pub enum Command {
         #[arg(long)]
         json: bool,
         /// With `--since --raw --json`, add `timestamps`: capture rows
-        /// `[start, length, unix_ms]` clipped to the returned raw-byte range.
+        /// `[start, length, unix_ms]` clipped to the returned raw-byte range
+        /// [--since, offset). Only the sidecar rows of that range are read;
+        /// pair with --until to time a single line.
         #[arg(long, requires_all = ["since", "raw", "json"], conflicts_with_all = ["grep", "follow"])]
         timestamps: bool,
     },
@@ -740,7 +747,8 @@ pub enum Command {
     Attach {
         #[command(flatten)]
         sel: SessionSel,
-        /// Return if the SSH transport drops instead of reconnecting
+        /// With --host: return if the connection to the remote host drops
+        /// instead of reconnecting (a local attach has nothing to reconnect)
         #[arg(long)]
         no_reconnect: bool,
         /// Stream output from this raw-log byte offset on instead of replaying
