@@ -46,6 +46,7 @@ impl Babysit {
                         |ListEntry {
                              meta: m,
                              status: s,
+                             alive,
                              note,
                              title,
                              activity,
@@ -54,7 +55,7 @@ impl Babysit {
                             if let Some(max) = cmd_max {
                                 session::truncate_cmd(&mut cmd, max);
                             }
-                            let alive = is_owner_alive(m, s);
+                            let alive = *alive;
                             let mut row = serde_json::json!({
                                 "id": m.id,
                                 "namespace": m.namespace,
@@ -133,16 +134,30 @@ impl Babysit {
 
     pub async fn status(&self, session: Option<String>, json: bool) -> Result<()> {
         let id = session::resolve(self, session).await?;
-        // Prefer the live state via the control socket; fall back to disk if
-        // the babysit process isn't running.
-        let resp = request(self, &id, &Request::Status).await;
-        let mut data = match resp {
-            Ok(r) if r.ok => r.data,
-            _ => {
-                // Disk fallback (worker dead). Keep the same shape an agent
-                // polls for: `output_bytes` from the log size; `screen_seq` is
-                // live-only, so report it as null.
-                let mut obj = serde_json::to_value(session::read_status(self, &id).await?)?;
+        let StatusView {
+            source,
+            status: s,
+            alive,
+            meta,
+        } = decide_status(
+            async || session::read_meta(self, &id).await.ok(),
+            session::is_worker_alive,
+            // Prefer the live state via the control socket; fall back to
+            // disk if the worker does not answer.
+            async || match request(self, &id, &Request::Status).await {
+                Ok(r) if r.ok => Some(r.data),
+                _ => None,
+            },
+            async || session::read_status(self, &id).await,
+        )
+        .await?;
+        let mut data = match source {
+            StatusSource::Worker(data) => data,
+            StatusSource::Disk => {
+                // Keep the same shape an agent polls for: `output_bytes` from
+                // the log size; `screen_seq` is live-only, so report it as
+                // null.
+                let mut obj = serde_json::to_value(&s)?;
                 if let serde_json::Value::Object(map) = &mut obj {
                     let output_bytes = tokio::fs::metadata(self.output_log_path(&id))
                         .await
@@ -156,9 +171,6 @@ impl Babysit {
         };
         // Whether the worker is still there, in `list --json`'s terms: a
         // `running` state whose worker died is `dead`.
-        let s: Status = serde_json::from_value(data.clone())?;
-        let meta = session::read_meta(self, &id).await.ok();
-        let alive = meta.as_ref().is_some_and(|m| is_owner_alive(m, &s));
         if let serde_json::Value::Object(map) = &mut data {
             map.insert("alive".into(), alive.into());
             map.insert("status".into(), session::status_str(s.state, alive).into());
@@ -173,7 +185,7 @@ impl Babysit {
             if let Some(m) = meta.as_ref() {
                 println!("cmd:     {}", m.cmd.join(" "));
             }
-            println!("state:   {}", state_label_for(meta.as_ref(), &s));
+            println!("state:   {}", state_label_for(&s, alive));
             if let Some(c) = s.exit_code {
                 println!("exit:    {c}");
             }
@@ -375,10 +387,7 @@ impl Babysit {
             .filter(|id| !id.is_empty());
         let mut results = Vec::new();
         let mut failed = 0usize;
-        for entry in entries
-            .iter()
-            .filter(|e| is_owner_alive(&e.meta, &e.status))
-        {
+        for entry in entries.iter().filter(|e| e.alive) {
             let id = &entry.meta.id;
             if own.as_deref() == Some(id.as_str()) {
                 if !json {
@@ -784,20 +793,13 @@ impl Babysit {
         let deadline = timeout.map(|d| std::time::Instant::now() + d);
 
         loop {
-            if let Ok(status) = session::read_status(self, &id).await {
-                match status.state {
-                    // An exit without a code is never a success.
-                    State::Exited => return Ok(status.exit_code.unwrap_or(1)),
-                    State::Killed => return Ok(status.exit_code.unwrap_or(130)),
-                    State::Starting | State::Running => {
-                        // Owner gone without a terminal state ⇒ it crashed.
-                        if let Ok(meta) = session::read_meta(self, &id).await
-                            && !session::is_pid_alive(meta.babysit_pid)
-                        {
-                            eprintln!("babysit: session {id} owner died before exiting");
-                            return Ok(137);
-                        }
-                    }
+            match observe_finish(self, &id).await {
+                Observed::Running => {}
+                Observed::Ended(status) => return Ok(exit_code_of(&status)),
+                // Owner gone without a terminal state ⇒ it crashed.
+                Observed::WorkerDied => {
+                    eprintln!("babysit: session {id} owner died before exiting");
+                    return Ok(137);
                 }
             }
             if let Some(dl) = deadline
@@ -833,6 +835,10 @@ impl Babysit {
             if !filter.matches(meta.namespace.as_deref()) {
                 continue;
             }
+            // Checked before the status is read, so the status of a dead
+            // worker is final, including the `last_change` that
+            // `--older-than` compares (see `session::owner_alive`).
+            let alive = session::is_worker_alive(&meta);
             let status = session::read_status(self, id).await.ok();
             if let Some(cutoff) = cutoff {
                 let last_change = status
@@ -842,7 +848,6 @@ impl Babysit {
                     continue;
                 }
             }
-            let alive = session::is_pid_alive(meta.babysit_pid);
             let should_delete = match status.as_ref().map(|s| s.state) {
                 Some(State::Exited | State::Killed) => true,
                 // Starting/Running with a dead owner ⇒ "dead" in `babysit list`.
@@ -891,6 +896,25 @@ impl Babysit {
                 }
                 let _ = tokio::fs::remove_file(self.control_socket_path(id)).await;
                 let _ = tokio::fs::remove_file(self.legacy_control_socket_path(id)).await;
+                // The files `put` received for the session go with it, so a
+                // later session with the same id starts without them.
+                if let Err(e) = session::remove_uploads(self, id).await {
+                    failed += 1;
+                    let uploads = self.uploads_dir(id);
+                    if !json {
+                        eprintln!(
+                            "babysit: deleted {id}, but failed to remove {}: {e}",
+                            uploads.display()
+                        );
+                    }
+                    results.push(serde_json::json!({
+                        "id": id,
+                        "cmd": cmd,
+                        "deleted": true,
+                        "error": format!("removing {}: {e}", uploads.display()),
+                    }));
+                    continue;
+                }
                 if !json {
                     println!("deleted {id}  {cmd}");
                 }
@@ -904,7 +928,10 @@ impl Babysit {
         if json {
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
-        anyhow::ensure!(failed == 0, "failed to delete {failed} session(s)");
+        anyhow::ensure!(
+            failed == 0,
+            "failed to delete {failed} session(s) or their uploads"
+        );
         Ok(())
     }
 }
@@ -966,6 +993,9 @@ fn truncate_cols(s: &str, max: usize) -> String {
 struct ListEntry {
     meta: Meta,
     status: Status,
+    /// Whether its worker is alive and its status not terminal
+    /// ([`session::owner_alive`]).
+    alive: bool,
     note: Option<String>,
     title: Option<String>,
     /// Stored activity; reported only while the session is live.
@@ -982,12 +1012,16 @@ async fn gather_list_entries(
     let mut entries: Vec<_> = session::read_sessions(bs, filter, since)
         .await?
         .into_iter()
-        .map(|files| ListEntry {
-            status: session::status_or_starting(files.status, &files.meta),
-            meta: files.meta,
-            note: files.note,
-            title: files.title,
-            activity: files.activity,
+        .map(|files| {
+            let status = session::status_or_starting(files.status, &files.meta);
+            ListEntry {
+                alive: session::owner_alive(&status, files.worker_alive),
+                status,
+                meta: files.meta,
+                note: files.note,
+                title: files.title,
+                activity: files.activity,
+            }
         })
         .collect();
     // Most-recently-active first.
@@ -1019,6 +1053,7 @@ fn render_list_text(
             |ListEntry {
                  meta: m,
                  status: s,
+                 alive,
                  note,
                  title,
                  ..
@@ -1035,7 +1070,7 @@ fn render_list_text(
                 };
                 (
                     m.id.clone(),
-                    state_label_for(Some(m), s),
+                    state_label_for(s, *alive),
                     age,
                     format!("{cmd}{suffix}"),
                 )
@@ -1202,18 +1237,145 @@ impl Finish {
     }
 }
 
-/// See [`Finish`]. A session without a status file is still starting while
-/// its worker lives. Without readable metadata the worker cannot be checked,
-/// so the session counts as running.
+/// See [`Finish`] and [`observe_finish`].
 async fn finish_state(bs: &Babysit, id: &str) -> Finish {
-    if let Ok(status) = session::read_status(bs, id).await
-        && status.state.is_terminal()
-    {
-        return Finish::Ended;
+    match observe_finish(bs, id).await {
+        Observed::Running => Finish::Running,
+        Observed::Ended(_) => Finish::Ended,
+        Observed::WorkerDied => Finish::WorkerDied,
     }
-    match session::read_meta(bs, id).await {
-        Ok(meta) if !session::is_pid_alive(meta.babysit_pid) => Finish::WorkerDied,
-        _ => Finish::Running,
+}
+
+/// What one look at a session's files shows about whether it finished.
+#[derive(Debug, Clone, PartialEq)]
+enum Observed {
+    /// Starting or running, with a live worker (or one that cannot be
+    /// checked).
+    Running,
+    /// A terminal state is recorded.
+    Ended(Status),
+    /// The worker is gone without recording a terminal state.
+    WorkerDied,
+}
+
+/// Whether session `id` finished, from its status and its worker's liveness
+/// (see [`decide_finish`]).
+async fn observe_finish(bs: &Babysit, id: &str) -> Observed {
+    decide_finish(
+        async || {
+            let meta = session::read_meta(bs, id).await.ok()?;
+            Some(session::is_worker_alive(&meta))
+        },
+        async || session::read_status(bs, id).await.ok(),
+    )
+    .await
+}
+
+/// Decide whether a session finished. `worker_alive` checks its worker
+/// (`None` when its metadata cannot be read, so it cannot be checked), and
+/// is called first; `read_status` then reads its status (`None` when absent
+/// or unreadable).
+///
+/// A session without a status file is still starting while its worker
+/// lives, and a session whose worker cannot be checked counts as running.
+/// The worker records its terminal status and then exits, so a worker found
+/// dead before the read had recorded whatever it was going to: a
+/// non-terminal (or missing) status read after that is final, and the
+/// session counts as dead (see `session::owner_alive`). Reading the status
+/// first would report a clean exit between the two as a crash.
+async fn decide_finish(
+    worker_alive: impl AsyncFnOnce() -> Option<bool>,
+    read_status: impl AsyncFnOnce() -> Option<Status>,
+) -> Observed {
+    let alive = worker_alive().await;
+    match read_status().await {
+        Some(status) if status.state.is_terminal() => Observed::Ended(status),
+        _ if alive == Some(false) => Observed::WorkerDied,
+        _ => Observed::Running,
+    }
+}
+
+/// Where `status` took a session's state from.
+#[derive(Debug, PartialEq)]
+enum StatusSource {
+    /// The worker's answer over its control socket, live fields included.
+    Worker(serde_json::Value),
+    /// `status.json`, or `starting` as of the start when it has none.
+    Disk,
+}
+
+/// What `status` reports (see [`decide_status`]).
+#[derive(Debug)]
+struct StatusView {
+    source: StatusSource,
+    status: Status,
+    /// Whether the session has a live owner ([`session::owner_alive`]).
+    alive: bool,
+    meta: Option<Meta>,
+}
+
+/// Decide what `status` reports. `read_meta` reads the session's metadata
+/// (`None` when unreadable), `probe` checks its worker
+/// ([`session::is_worker_alive`]), `ask_worker` asks the worker for its live
+/// status (`None` when it does not answer), and `read_status` reads
+/// `status.json`.
+///
+/// The worker is checked before the status is read, so a worker that records
+/// its exit and exits in between is not shown `dead` (see
+/// `session::owner_alive`). A starting worker writes its metadata before any
+/// status, so metadata that cannot be read at first is read again after the
+/// status; the worker is checked then, and a non-terminal status read before
+/// a failed check is read again. A session without a readable status file is
+/// `starting` as of its start, as `list` shows it, and a worker that cannot
+/// be checked (no readable metadata) counts as alive, as in
+/// [`decide_finish`]. Only a session with neither readable metadata nor a
+/// status is an error.
+async fn decide_status(
+    mut read_meta: impl AsyncFnMut() -> Option<Meta>,
+    probe: impl Fn(&Meta) -> bool,
+    ask_worker: impl AsyncFnOnce() -> Option<serde_json::Value>,
+    mut read_status: impl AsyncFnMut() -> Result<Status>,
+) -> Result<StatusView> {
+    let mut meta = read_meta().await;
+    let mut worker_alive = meta.as_ref().map(&probe);
+    let (mut source, mut status) = match ask_worker().await {
+        Some(data) => {
+            let status = serde_json::from_value::<Status>(data.clone())?;
+            (StatusSource::Worker(data), Ok(status))
+        }
+        None => (StatusSource::Disk, read_status().await),
+    };
+    if worker_alive.is_none() {
+        meta = read_meta().await;
+        if let Some(m) = &meta {
+            let alive = probe(m);
+            worker_alive = Some(alive);
+            if !alive && !status.as_ref().is_ok_and(|s| s.state.is_terminal()) {
+                source = StatusSource::Disk;
+                status = read_status().await;
+            }
+        }
+    }
+    let status = match (status, &meta) {
+        (Ok(status), _) => status,
+        (Err(_), Some(m)) => session::status_or_starting(None, m),
+        (Err(error), None) => return Err(error),
+    };
+    let alive = session::owner_alive(&status, worker_alive.unwrap_or(true));
+    Ok(StatusView {
+        source,
+        status,
+        alive,
+        meta,
+    })
+}
+
+/// The exit code `wait` reports for a terminal `status`. An exit without a
+/// code is never a success.
+fn exit_code_of(status: &Status) -> i32 {
+    match status.state {
+        State::Killed => status.exit_code.unwrap_or(130),
+        _ => status.exit_code.unwrap_or(1),
     }
 }
 
@@ -1643,12 +1805,14 @@ fn state_color(label: &str) -> &'static str {
     }
 }
 
-fn state_label_for(meta: Option<&Meta>, s: &Status) -> String {
+/// The `list` and `status` label for status `s`, where `alive` is
+/// [`session::owner_alive`] for it.
+fn state_label_for(s: &Status, alive: bool) -> String {
     // A persisted Starting/Running state only reflects reality while the owning
     // babysit process is still alive. If the process is gone (crash, kill -9,
     // reboot, or an early spawn failure that bailed before writing a terminal
     // state) the on-disk value is stale — surface that instead.
-    if matches!(s.state, State::Starting | State::Running) && !is_owner_alive_meta(meta) {
+    if matches!(s.state, State::Starting | State::Running) && !alive {
         return "dead".into();
     }
     match s.state {
@@ -1660,15 +1824,6 @@ fn state_label_for(meta: Option<&Meta>, s: &Status) -> String {
         },
         State::Killed => "killed".into(),
     }
-}
-
-fn is_owner_alive_meta(meta: Option<&Meta>) -> bool {
-    meta.map(|m| session::is_pid_alive(m.babysit_pid))
-        .unwrap_or(false)
-}
-
-fn is_owner_alive(meta: &Meta, s: &Status) -> bool {
-    session::is_owner_alive(meta, s)
 }
 
 fn format_age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -1905,5 +2060,282 @@ mod tests {
     #[test]
     fn grep_filter_none_is_passthrough() {
         assert_eq!(grep_filter("a\nb\n".into(), None), "a\nb\n");
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::{Observed, StatusSource, StatusView, decide_finish, decide_status, exit_code_of};
+    use crate::session::{Meta, State, Status};
+    use std::cell::RefCell;
+
+    fn status(state: State, exit_code: Option<i32>) -> Status {
+        Status {
+            exit_code,
+            state,
+            ..Status::starting()
+        }
+    }
+
+    /// Decide with a status file holding `before`. During the liveness check,
+    /// which reports `alive`, the worker replaces it with `after` (if any)
+    /// and exits, as a finishing worker does. Also returns the order of the
+    /// calls.
+    async fn decide(
+        before: Option<Status>,
+        after: Option<Status>,
+        alive: Option<bool>,
+    ) -> (Observed, Vec<&'static str>) {
+        let file = RefCell::new(before);
+        let calls = RefCell::new(Vec::new());
+        let observed = decide_finish(
+            async || {
+                calls.borrow_mut().push("probe");
+                if let Some(after) = after {
+                    *file.borrow_mut() = Some(after);
+                }
+                alive
+            },
+            async || {
+                calls.borrow_mut().push("status");
+                file.borrow().clone()
+            },
+        )
+        .await;
+        (observed, calls.into_inner())
+    }
+
+    /// The worker is checked before the status is read, so a clean exit
+    /// recorded right before the worker exits is never reported as a dead
+    /// worker (`wait` 137, `expect` "worker died"), and a non-terminal
+    /// status read after a failed check is final.
+    #[tokio::test]
+    async fn the_worker_is_checked_before_the_status_is_read() {
+        let exited = status(State::Exited, Some(0));
+        let running = status(State::Running, None);
+        let ended = |status: &Status| (Observed::Ended(status.clone()), vec!["probe", "status"]);
+        let only = |observed| (observed, vec!["probe", "status"]);
+        // The worker records its exit and exits during the check.
+        assert_eq!(
+            decide(Some(running.clone()), Some(exited.clone()), Some(false)).await,
+            ended(&exited)
+        );
+        // Also while no status file was written before.
+        assert_eq!(
+            decide(None, Some(exited.clone()), Some(false)).await,
+            ended(&exited)
+        );
+        // A worker that is gone with a live state (or none) recorded died.
+        assert_eq!(
+            decide(Some(running.clone()), None, Some(false)).await,
+            only(Observed::WorkerDied)
+        );
+        assert_eq!(
+            decide(None, None, Some(false)).await,
+            only(Observed::WorkerDied)
+        );
+        // A live worker, or one that cannot be checked, is running.
+        assert_eq!(
+            decide(Some(running.clone()), None, Some(true)).await,
+            only(Observed::Running)
+        );
+        assert_eq!(
+            decide(Some(running), None, None).await,
+            only(Observed::Running)
+        );
+        assert_eq!(decide(None, None, None).await, only(Observed::Running));
+        // A recorded terminal state wins whatever the check found.
+        assert_eq!(
+            decide(Some(exited.clone()), None, Some(true)).await,
+            ended(&exited)
+        );
+        assert_eq!(
+            decide(Some(exited.clone()), None, Some(false)).await,
+            ended(&exited)
+        );
+    }
+
+    /// A session as `status` sees it: the metadata reads (in order; the last
+    /// repeats), the probe result, the worker's answer and the status reads
+    /// (in order; the last repeats; `None` is a missing file).
+    struct Scripted {
+        metas: Vec<bool>,
+        alive: bool,
+        answer: Option<Status>,
+        statuses: Vec<Option<Status>>,
+    }
+
+    /// Records the call `name` and takes the next of `list`.
+    fn next<T: Clone>(
+        calls: &RefCell<Vec<&'static str>>,
+        name: &'static str,
+        list: &mut Vec<T>,
+    ) -> T {
+        calls.borrow_mut().push(name);
+        if list.len() > 1 {
+            list.remove(0)
+        } else {
+            list[0].clone()
+        }
+    }
+
+    async fn decide_status_of(script: Scripted) -> (anyhow::Result<StatusView>, Vec<&'static str>) {
+        let Scripted {
+            metas,
+            alive,
+            answer,
+            statuses,
+        } = script;
+        let calls = &RefCell::new(Vec::new());
+        let (mut metas, mut statuses) = (metas, statuses);
+        let view = decide_status(
+            async || {
+                next(calls, "meta", &mut metas).then(|| Meta {
+                    id: "s".into(),
+                    cmd: vec!["cmd".into()],
+                    babysit_pid: 1,
+                    babysit_start: None,
+                    started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
+                    namespace: None,
+                    parent: None,
+                    cwd: None,
+                })
+            },
+            |_| {
+                calls.borrow_mut().push("probe");
+                alive
+            },
+            async move || {
+                calls.borrow_mut().push("ask");
+                answer.map(|s| serde_json::to_value(s).unwrap())
+            },
+            async || next(calls, "status", &mut statuses).ok_or_else(|| anyhow::anyhow!("missing")),
+        )
+        .await;
+        (view, calls.take())
+    }
+
+    fn shown(view: &StatusView) -> (&'static str, bool) {
+        (
+            crate::session::status_str(view.status.state, view.alive),
+            view.source == StatusSource::Disk,
+        )
+    }
+
+    /// `status` checks the worker before it reads the status, and neither a
+    /// starting session (no metadata yet) nor one without a status file is
+    /// shown `dead` or fails unless its worker is gone.
+    #[tokio::test]
+    async fn status_checks_the_worker_before_the_status_and_never_guesses_dead() {
+        let starting = status(State::Starting, None);
+        let running = status(State::Running, None);
+        let exited = status(State::Exited, Some(0));
+
+        // Readable metadata: probe, then the worker, then disk.
+        let (view, calls) = decide_status_of(Scripted {
+            metas: vec![true],
+            alive: false,
+            answer: None,
+            statuses: vec![Some(running.clone())],
+        })
+        .await;
+        assert_eq!(shown(&view.unwrap()), ("dead", true));
+        assert_eq!(calls, ["meta", "probe", "ask", "status"]);
+
+        // A starting worker writes its metadata and status between the first
+        // metadata read and the status read: alive, not dead.
+        let (view, calls) = decide_status_of(Scripted {
+            metas: vec![false, true],
+            alive: true,
+            answer: None,
+            statuses: vec![Some(starting.clone())],
+        })
+        .await;
+        let view = view.unwrap();
+        assert_eq!(shown(&view), ("starting", true));
+        assert!(view.meta.is_some());
+        assert_eq!(calls, ["meta", "ask", "status", "meta", "probe"]);
+        // Also when the worker answers by then.
+        let (view, _) = decide_status_of(Scripted {
+            metas: vec![false, true],
+            alive: true,
+            answer: Some(running.clone()),
+            statuses: vec![None],
+        })
+        .await;
+        assert_eq!(shown(&view.unwrap()), ("running", false));
+
+        // Checked after the status was read and found gone: the status is
+        // read again, so an exit recorded in between is not shown dead.
+        let (view, calls) = decide_status_of(Scripted {
+            metas: vec![false, true],
+            alive: false,
+            answer: None,
+            statuses: vec![Some(running.clone()), Some(exited.clone())],
+        })
+        .await;
+        assert_eq!(shown(&view.unwrap()), ("exited", true));
+        assert_eq!(calls, ["meta", "ask", "status", "meta", "probe", "status"]);
+        let (view, _) = decide_status_of(Scripted {
+            metas: vec![false, true],
+            alive: false,
+            answer: Some(running.clone()),
+            statuses: vec![Some(exited.clone())],
+        })
+        .await;
+        assert_eq!(shown(&view.unwrap()), ("exited", true));
+        // A terminal status needs no second read.
+        let (view, calls) = decide_status_of(Scripted {
+            metas: vec![false, true],
+            alive: false,
+            answer: None,
+            statuses: vec![Some(exited.clone())],
+        })
+        .await;
+        assert_eq!(shown(&view.unwrap()), ("exited", true));
+        assert_eq!(calls, ["meta", "ask", "status", "meta", "probe"]);
+
+        // No status file: `starting` as of the start, alive or dead as the
+        // worker is.
+        for (alive, expected) in [(true, "starting"), (false, "dead")] {
+            let (view, _) = decide_status_of(Scripted {
+                metas: vec![true],
+                alive,
+                answer: None,
+                statuses: vec![None],
+            })
+            .await;
+            let view = view.unwrap();
+            assert_eq!(shown(&view), (expected, true));
+            assert_eq!(view.status.last_change, view.meta.unwrap().started_at);
+        }
+
+        // Metadata that never becomes readable: the worker cannot be
+        // checked, so it counts as alive; without a status it is an error.
+        let (view, _) = decide_status_of(Scripted {
+            metas: vec![false],
+            alive: false,
+            answer: None,
+            statuses: vec![Some(running.clone())],
+        })
+        .await;
+        assert_eq!(shown(&view.unwrap()), ("running", true));
+        let (view, calls) = decide_status_of(Scripted {
+            metas: vec![false],
+            alive: false,
+            answer: None,
+            statuses: vec![None],
+        })
+        .await;
+        assert!(view.is_err());
+        assert_eq!(calls, ["meta", "ask", "status", "meta"]);
+    }
+
+    #[test]
+    fn wait_exit_codes() {
+        assert_eq!(exit_code_of(&status(State::Exited, Some(3))), 3);
+        assert_eq!(exit_code_of(&status(State::Exited, None)), 1);
+        assert_eq!(exit_code_of(&status(State::Killed, Some(143))), 143);
+        assert_eq!(exit_code_of(&status(State::Killed, None)), 130);
     }
 }

@@ -677,7 +677,7 @@ async fn unreachable_session(bs: &Babysit, id: &str) -> Option<Connection> {
         return Some(Connection::Finished);
     }
     let meta = session::read_meta(bs, id).await.ok()?;
-    if session::is_pid_alive(meta.babysit_pid) {
+    if session::is_worker_alive(&meta) {
         return None;
     }
     // The worker writes its terminal state before it exits; read the status

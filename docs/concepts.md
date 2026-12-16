@@ -71,6 +71,38 @@ wrapped command the id is exported as `$BABYSIT_SESSION_ID`.
 Without `--id`, `run` generates a random id of 12 lowercase letters and
 digits, unique across hosts in practice.
 
+## State on disk
+
+Session files hold command lines, working directories and output that often
+contains secrets, so they are private whatever the umask. When a worker
+starts, it creates the state root (`~/.babysit`) and `sessions/` with mode
+0700, or removes group and other permissions from them if they exist and
+belong to you (a symlinked root is followed; a directory owned by another
+user is left as it is). Each session directory is 0700, and every file
+babysit writes in it (`meta.json`, `status.json`, `output.log`,
+`output.timestamps.jsonl`, `note`, `title`, `size`, `activity`) is 0600.
+Session directories created by older versions keep their modes; the private
+root protects them. `meta.json`, `status.json`, `note`, `title`, `size` and
+`activity` are replaced atomically (a temp file, then a rename), so a reader
+never sees a partial file.
+
+A session is `dead` when its worker is gone without recording an exit: its
+status is still `starting` or `running`, or it has no status file at all.
+`list`, `events`, `status` and `prune` show or treat it as `dead`, and `wait`
+exits 137 for it. `meta.json` records the worker's pid (`babysit_pid`) and
+its process start time (`babysit_start`), so a pid reused by another process
+(after a reboot or a crash), including another user's, does not make a dead
+session look alive. The pid alone decides, so any process with that pid
+keeps the session alive, when the start time is not recorded (a session
+recorded by an older version) or cannot be read now (a platform other than
+Linux and macOS, or a `/proc` that hides other users' processes). Readers
+check the worker before they read the status, so a worker that records its
+exit and then exits is never reported `dead`.
+
+`babysit put -s ID NAME` stores files under `~/.babysit/uploads/ID/`.
+`prune` removes a session's uploads with the session, and a new session that
+reuses an id starts without the files of an earlier session with that id.
+
 ## Idempotent send
 
 `send --key KEY` sends at most once per key, so a client that lost the

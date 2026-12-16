@@ -12,6 +12,13 @@ pub struct Meta {
     pub id: String,
     pub cmd: Vec<String>,
     pub babysit_pid: u32,
+    /// When the process `babysit_pid` started, in an OS-specific unit (see
+    /// [`process_start_time`]). Lets a liveness check tell the worker from an
+    /// unrelated process that reused its pid. Absent in metadata written by
+    /// older versions, or where the start time cannot be read; such a session
+    /// is alive while any process has its pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub babysit_start: Option<u64>,
     pub started_at: DateTime<Utc>,
     /// Optional grouping label (`run --namespace`, `$BABYSIT_NAMESPACE`).
     /// Fixed for the session's lifetime; absent in pre-namespace metadata.
@@ -136,7 +143,7 @@ fn default_tty() -> bool {
 }
 
 /// Live state, updated as the wrapped command transitions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub state: State,
     pub child_pid: Option<u32>,
@@ -203,14 +210,17 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// `worker_alive` is the result of [`is_worker_alive`] for `meta`, taken
+    /// before `status` was read (see [`owner_alive`]).
     pub(crate) fn from_parts(
         meta: Meta,
         status: Status,
+        worker_alive: bool,
         note: Option<String>,
         title: Option<String>,
         activity: Option<Activity>,
     ) -> Self {
-        let alive = is_owner_alive(&meta, &status);
+        let alive = owner_alive(&status, worker_alive);
         Self {
             activity: live_activity(activity, alive),
             alive,
@@ -330,7 +340,9 @@ fn session_infos(sessions: Vec<SessionFiles>) -> Vec<SessionInfo> {
     entries.sort_by_key(|e| std::cmp::Reverse(e.0.last_change));
     entries
         .into_iter()
-        .map(|(s, f)| SessionInfo::from_parts(f.meta, s, f.note, f.title, f.activity))
+        .map(|(s, f)| {
+            SessionInfo::from_parts(f.meta, s, f.worker_alive, f.note, f.title, f.activity)
+        })
         .collect()
 }
 
@@ -350,6 +362,10 @@ pub(crate) struct SessionFiles {
     pub(crate) meta: Meta,
     /// Absent or unreadable while starting.
     pub(crate) status: Option<Status>,
+    /// Whether the worker was alive ([`is_worker_alive`]) right before
+    /// `status` was read; `false` for a session read from the list cache,
+    /// which is finished.
+    pub(crate) worker_alive: bool,
     pub(crate) note: Option<String>,
     pub(crate) title: Option<String>,
     /// The stored activity, read only for an unfinished session (a finished
@@ -408,6 +424,17 @@ fn read_sessions_blocking(
     since: Option<DateTime<Utc>>,
     now: std::time::SystemTime,
 ) -> Result<(Vec<SessionFiles>, usize)> {
+    read_sessions_probed(bs, filter, since, now, &is_worker_alive)
+}
+
+/// [`read_sessions_blocking`] that checks workers with `probe`.
+fn read_sessions_probed(
+    bs: &Babysit,
+    filter: &NamespaceFilter,
+    since: Option<DateTime<Utc>>,
+    now: std::time::SystemTime,
+    probe: &(impl Fn(&Meta) -> bool + Sync),
+) -> Result<(Vec<SessionFiles>, usize)> {
     let ids = list_ids_blocking(bs)?;
     let mut cache = ListCache::load(bs);
     // A session without a readable status is starting, so always recent.
@@ -425,6 +452,7 @@ fn read_sessions_blocking(
             let files = reported(&finished.meta, Some(&finished.status)).then(|| SessionFiles {
                 meta: finished.meta.clone(),
                 status: Some(finished.status.clone()),
+                worker_alive: false,
                 note: finished.note.clone(),
                 title: finished.title.clone(),
                 activity: None,
@@ -447,6 +475,8 @@ fn read_sessions_blocking(
                 hit: false,
             };
         };
+        // Probed before the status is read (see `owner_alive`).
+        let worker_alive = probe(&meta);
         let status = std::fs::read(bs.status_path(&id))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
@@ -478,6 +508,7 @@ fn read_sessions_blocking(
             files: reported(&meta, status.as_ref()).then(|| SessionFiles {
                 meta,
                 status,
+                worker_alive,
                 note,
                 title: title.flatten(),
                 activity,
@@ -552,27 +583,150 @@ fn map_in_parallel<T: Send, U: Send>(items: Vec<T>, f: &(impl Fn(T) -> U + Sync)
     })
 }
 
-/// True if `pid` corresponds to a process this user can see.
+/// True if a process with `pid` exists (owned by any user).
 ///
-/// Used to distinguish a session whose babysit owner is still running from
-/// one whose owner died (crash, kill -9, reboot) without writing a terminal
-/// state. Subject to PID reuse, but in practice good enough for display.
+/// Subject to pid reuse: to check a session's worker, use
+/// [`is_worker_alive`], which also compares the recorded start time. Pid 0
+/// and pids above `i32::MAX` name no single process (`kill` would probe a
+/// process group), so they are never alive.
 pub fn is_pid_alive(pid: u32) -> bool {
     use nix::errno::Errno;
     use nix::sys::signal::kill;
     use nix::unistd::Pid;
-    matches!(
-        kill(Pid::from_raw(pid as i32), None),
-        Ok(_) | Err(Errno::EPERM)
-    )
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    raw > 0 && matches!(kill(Pid::from_raw(raw), None), Ok(_) | Err(Errno::EPERM))
+}
+
+/// When process `pid` started, as an opaque value that only compares equal
+/// for the same process on this host: on Linux the start time in clock ticks
+/// since boot (`/proc/<pid>/stat` field 22), on macOS in microseconds since
+/// the epoch (`kp_proc.p_starttime` from `sysctl`). Both sources are readable
+/// for another user's process. `None` when the process does not exist, the
+/// value cannot be read, or the platform has no such source.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    platform_start_time(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_start(&stat)
+}
+
+/// Field 22 (`starttime`) of a `/proc/<pid>/stat` line. The command name
+/// (field 2) is in parentheses and may contain spaces and `)`, so fields are
+/// counted from the last `)`: the next field is 3.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_start(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_ascii_whitespace().nth(22 - 3)?.parse().ok()
+}
+
+/// `struct kinfo_proc` as `sysctl(KERN_PROC_PID)` fills it, reduced to the
+/// one field read here. `libc` does not define it for macOS. Its first
+/// member, `kp_proc` (`struct extern_proc`), starts with the union `p_un`,
+/// whose `__p_starttime` member (`p_starttime`) is a `struct timeval` at
+/// offset 0. The struct is 648 bytes on every 64-bit macOS target.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct KinfoProc {
+    p_starttime: nix::libc::timeval,
+    _rest: [u8; KINFO_PROC_SIZE - std::mem::size_of::<nix::libc::timeval>()],
+}
+
+#[cfg(target_os = "macos")]
+const KINFO_PROC_SIZE: usize = 648;
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<KinfoProc>() == KINFO_PROC_SIZE);
+
+/// The start time from `sysctl([CTL_KERN, KERN_PROC, KERN_PROC_PID, pid])`,
+/// which `ps -o lstart` uses. Unlike `proc_pidinfo(PROC_PIDTBSDINFO)`, it does
+/// not require the process to belong to the caller's user, so a worker pid
+/// reused by a root daemon is still told apart.
+#[cfg(target_os = "macos")]
+fn platform_start_time(pid: i32) -> Option<u64> {
+    use nix::libc;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut info = std::mem::MaybeUninit::<KinfoProc>::zeroed();
+    let mut len = std::mem::size_of::<KinfoProc>();
+    // SAFETY: `name` holds 4 ints, and `info` is a writable buffer of `len`
+    // bytes; the kernel writes at most `len` bytes and stores in `len` how
+    // many it wrote. Nothing is written to the kernel (null `newp`).
+    let result = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            4,
+            info.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // A pid without a process succeeds with nothing written; a size other
+    // than the expected one means the layout above does not apply.
+    if result != 0 || len != KINFO_PROC_SIZE {
+        return None;
+    }
+    // SAFETY: the kernel filled the whole struct (checked above), and it is
+    // plain old data that was zero-initialized.
+    let start = unsafe { info.assume_init() }.p_starttime;
+    u64::try_from(start.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(u64::try_from(start.tv_usec).ok()?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn platform_start_time(_pid: i32) -> Option<u64> {
+    None
+}
+
+/// True while the session's worker process is running: a process has
+/// `meta.babysit_pid`, and, when `meta` records the worker's start time, it
+/// started then. A pid reused by another process (after a reboot or a
+/// crash) therefore does not keep a dead session alive. When the start time
+/// is not recorded (older metadata) or cannot be read now (a platform without
+/// a source, or a restricted `/proc`), the pid alone decides.
+///
+/// Used to tell a session whose worker is still running from one whose
+/// worker died (crash, kill -9, reboot) without recording a terminal state.
+pub fn is_worker_alive(meta: &Meta) -> bool {
+    worker_alive(meta.babysit_pid, meta.babysit_start)
+}
+
+/// [`is_worker_alive`] for a worker `pid` that started at `start`, if known.
+pub(crate) fn worker_alive(pid: u32, start: Option<u64>) -> bool {
+    is_pid_alive(pid)
+        && start.is_none_or(|start| process_start_time(pid).is_none_or(|now| now == start))
 }
 
 /// True while the wrapped command's babysit owner is still running: a terminal
-/// state is never alive; otherwise the owner pid must exist. Canonical check
-/// shared by the CLI (`sub::list`) and the library API (`list_sessions`) so the
-/// two can never drift.
+/// state is never alive; otherwise the worker must be alive
+/// ([`is_worker_alive`]).
+///
+/// This probes after `status` was read, so a worker that records its exit
+/// and then exits in between makes a clean exit look `dead`. Babysit's own
+/// readers ([`Babysit::list_sessions`], `list`, `events`) probe the worker
+/// before they read the status instead.
 pub fn is_owner_alive(meta: &Meta, status: &Status) -> bool {
-    matches!(status.state, State::Starting | State::Running) && is_pid_alive(meta.babysit_pid)
+    owner_alive(status, is_worker_alive(meta))
+}
+
+/// Whether a session with `status` has a live owner, where `worker_alive`
+/// is the result of [`is_worker_alive`] taken *before* `status` was read.
+/// Canonical check shared by the CLI (`list`, `status`, namespace
+/// operations), `events` and the library API (`list_sessions`).
+///
+/// A worker records its terminal status and then exits. So a worker found
+/// dead before the read had already recorded whatever it was going to
+/// record: a non-terminal status read after that probe is final, and the
+/// session is `dead`. Probing after the read would race with a clean exit.
+pub(crate) fn owner_alive(status: &Status, worker_alive: bool) -> bool {
+    !status.state.is_terminal() && worker_alive
 }
 
 /// Resolve the session id for a new run: validate a user-supplied `--id`,
@@ -594,12 +748,151 @@ pub async fn make_id(bs: &Babysit, requested: Option<String>) -> Result<String> 
 }
 
 /// Only the detached worker that atomically claims the directory may start a child.
+///
+/// The state root and `sessions/` are made private first (see
+/// [`ensure_state_dirs`]), and the session directory is created 0700. Files
+/// left in `uploads/<id>` by an earlier, pruned session with the same id are
+/// removed, so the new session does not inherit them: no `put` can target
+/// this id before the claim, since `put` needs the session directory. That
+/// removal is best effort: failing the claim would leave a claimed directory
+/// without metadata, which blocks the id.
 pub(crate) async fn claim_worker_id(bs: &Babysit, id: &str) -> Result<()> {
     validate_id(id)?;
-    tokio::fs::create_dir_all(bs.sessions_dir()).await?;
-    tokio::fs::create_dir(bs.session_dir(id))
+    ensure_state_dirs(bs).await?;
+    tokio::fs::DirBuilder::new()
+        .mode(PRIVATE_DIR_MODE)
+        .create(bs.session_dir(id))
         .await
-        .with_context(|| format!("claiming session `{id}`"))
+        .with_context(|| format!("claiming session `{id}`"))?;
+    let _ = remove_uploads(bs, id).await;
+    Ok(())
+}
+
+/// Remove `uploads/<id>` (the files `put` received for session `id`). A
+/// missing directory is fine.
+pub(crate) async fn remove_uploads(bs: &Babysit, id: &str) -> std::io::Result<()> {
+    match tokio::fs::remove_dir_all(bs.uploads_dir(id)).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Mode of the state root, `sessions/` and every session directory.
+const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Mode of every file babysit creates in a session directory.
+pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Make the state root and `<root>/sessions` private: create each missing
+/// one with mode 0700 (the root's missing ancestors get the default mode),
+/// and remove group and other permissions from an existing one (best effort:
+/// a refused `chmod` is ignored, while a failed creation is an error).
+///
+/// Session files hold command lines, working directories and output that
+/// often contains secrets, so the registry must not be readable by other
+/// users whatever the umask. Tightening an existing directory is safe only
+/// for a directory the effective user owns, so a directory owned by someone
+/// else (a root an embedder shares on purpose) is left as it is; a symlinked
+/// root (moved to another disk) is followed.
+pub(crate) async fn ensure_state_dirs(bs: &Babysit) -> Result<()> {
+    let root = bs.root().to_path_buf();
+    let sessions = bs.sessions_dir();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        ensure_private_state_dir(&root)?;
+        ensure_private_state_dir(&sessions)
+    })
+    .await?
+}
+
+/// See [`ensure_state_dirs`]: `path`'s parent must exist.
+fn ensure_private_state_dir(path: &Path) -> Result<()> {
+    ensure_private_state_dir_with(path, |path, permissions| {
+        std::fs::set_permissions(path, permissions)
+    })
+}
+
+/// [`ensure_private_state_dir`] that changes modes with `set_permissions`.
+fn ensure_private_state_dir_with(
+    path: &Path,
+    set_permissions: impl FnOnce(&Path, std::fs::Permissions) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new()
+        .mode(PRIVATE_DIR_MODE)
+        .create(path)
+    {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("creating {}", path.display()));
+        }
+    }
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    anyhow::ensure!(metadata.is_dir(), "{} is not a directory", path.display());
+    let mode = metadata.mode() & 0o7777;
+    if metadata.uid() == nix::unistd::Uid::effective().as_raw() && mode & 0o077 != 0 {
+        // Best effort: a filesystem with fixed permissive modes (vfat, exfat,
+        // some FUSE or SMB mounts) refuses `chmod` on every start, and such a
+        // root still works. New session directories are created 0700 anyway.
+        let _ = set_permissions(path, std::fs::Permissions::from_mode(mode & !0o077));
+    }
+    Ok(())
+}
+
+/// Create session `id`'s directory (mode 0700) if it does not exist yet,
+/// making the state directories private first.
+async fn ensure_session_dir(bs: &Babysit, id: &str) -> Result<()> {
+    let dir = bs.session_dir(id);
+    if tokio::fs::metadata(&dir).await.is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    ensure_state_dirs(bs).await?;
+    match tokio::fs::DirBuilder::new()
+        .mode(PRIVATE_DIR_MODE)
+        .create(&dir)
+        .await
+    {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(error).with_context(|| format!("creating {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Replace the file at `path` with `bytes` atomically: write a private (0600)
+/// temp file in the same directory, then rename it over `path`. Readers
+/// never see a torn or partial file, a failed write (a full disk) leaves the
+/// old file in place and no temp file behind, and every write gets a new
+/// inode, so a stamp comparison (`babysit events`, the list cache) always
+/// sees it.
+pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        anyhow::bail!("cannot write {} by rename", path.display());
+    };
+    let tmp = unique_temp_path(dir, &name.to_string_lossy());
+    let written = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&tmp)
+            .await?;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if let Err(error) = written {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 /// Reject ids that aren't safe as a directory name. Keeps a user-supplied
@@ -693,20 +986,11 @@ fn size_path(bs: &Babysit, id: &str) -> PathBuf {
 /// rendered from the log after the worker is gone uses the size the command
 /// last drew at. Written atomically (temp file + rename).
 pub(crate) async fn write_size(bs: &Babysit, id: &str, (cols, rows): (u16, u16)) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let path = size_path(bs, id);
-    let tmp = bs.session_dir(id).join(format!(
-        ".size.{}.{}.tmp",
-        std::process::id(),
-        WRITES.fetch_add(1, Ordering::Relaxed)
-    ));
-    tokio::fs::write(&tmp, serde_json::to_vec(&TermSize { cols, rows })?).await?;
-    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error.into());
-    }
-    Ok(())
+    write_atomic(
+        &size_path(bs, id),
+        &serde_json::to_vec(&TermSize { cols, rows })?,
+    )
+    .await
 }
 
 /// A session's last terminal size `(cols, rows)`: the last recorded resize,
@@ -727,21 +1011,17 @@ pub async fn read_size(bs: &Babysit, id: &str) -> Option<(u16, u16)> {
         .valid()
 }
 
+/// Write `meta.json` atomically, creating the session directory (private)
+/// if needed: a reader never sees torn metadata, and a failed write leaves
+/// none.
 async fn write_meta_json(bs: &Babysit, meta: &Meta, json: Vec<u8>) -> Result<()> {
-    let dir = bs.session_dir(&meta.id);
-    tokio::fs::create_dir_all(&dir).await?;
-    tokio::fs::write(bs.meta_path(&meta.id), json).await?;
-    Ok(())
+    ensure_session_dir(bs, &meta.id).await?;
+    write_atomic(&bs.meta_path(&meta.id), &json).await
 }
 
+/// Record a session's live state atomically (temp file + rename).
 pub async fn write_status(bs: &Babysit, id: &str, status: &Status) -> Result<()> {
-    let path = bs.status_path(id);
-    let json = serde_json::to_vec_pretty(status)?;
-    // Write atomically via rename to avoid torn reads.
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, json).await?;
-    tokio::fs::rename(&tmp, &path).await?;
-    Ok(())
+    write_atomic(&bs.status_path(id), &serde_json::to_vec_pretty(status)?).await
 }
 
 pub async fn read_meta(bs: &Babysit, id: &str) -> Result<Meta> {
@@ -770,17 +1050,8 @@ pub async fn read_status(bs: &Babysit, id: &str) -> Result<Status> {
 /// Write an attention note for a session (`babysit flag`). Creates the
 /// session dir if needed so it works regardless of the worker's state.
 pub async fn write_note(bs: &Babysit, id: &str, message: &str) -> Result<()> {
-    tokio::fs::create_dir_all(bs.session_dir(id)).await?;
-    // By rename: readers never see a torn note, and every write gets a new
-    // inode, so a stamp comparison (`babysit events`, the list cache) always
-    // sees it.
-    let path = bs.note_path(id);
-    let tmp = unique_temp_path(&bs.session_dir(id), "note");
-    tokio::fs::write(&tmp, message.as_bytes()).await?;
-    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error.into());
-    }
+    ensure_session_dir(bs, id).await?;
+    write_atomic(&bs.note_path(id), message.as_bytes()).await?;
     mark_registry_changed(bs).await
 }
 
@@ -892,15 +1163,9 @@ pub fn require_title(title: &str) -> Result<String> {
 /// must already exist. Returns the stored title.
 pub async fn write_title(bs: &Babysit, id: &str, title: &str) -> Result<String> {
     let title = require_title(title)?;
-    let path = bs.title_path(id);
-    let tmp = unique_temp_path(&bs.session_dir(id), "title");
-    tokio::fs::write(&tmp, title.as_bytes())
+    write_atomic(&bs.title_path(id), title.as_bytes())
         .await
         .with_context(|| format!("writing title for {id}"))?;
-    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error).with_context(|| format!("writing title for {id}"));
-    }
     // A title can change on a finished session, which `babysit events` only
     // re-checks when the registry is marked.
     mark_registry_changed(bs).await?;
@@ -962,25 +1227,19 @@ pub(crate) fn live_activity(stored: Option<Activity>, alive: bool) -> Option<Act
     stored.filter(|_| alive)
 }
 
-/// Set a session's activity (`babysit activity`), atomically: a temp file in
-/// the session dir, then a rename, so every write gets a new inode and a stamp
-/// comparison sees it. The session dir must already exist.
+/// Set a session's activity (`babysit activity`), with [`write_atomic`]: a
+/// private temp file in the session dir, then a rename, so every write gets a
+/// new inode and a stamp comparison sees it. The session dir must already
+/// exist.
 ///
 /// The registry is not marked: only a live session reports its activity, and
 /// `babysit events` re-checks every live session's files on each scan, while a
 /// mark would make every stream re-check every finished session on each turn
 /// of a busy program.
 pub async fn write_activity(bs: &Babysit, id: &str, activity: Activity) -> Result<()> {
-    let path = bs.activity_path(id);
-    let tmp = unique_temp_path(&bs.session_dir(id), "activity");
-    tokio::fs::write(&tmp, activity.as_str().as_bytes())
+    write_atomic(&bs.activity_path(id), activity.as_str().as_bytes())
         .await
-        .with_context(|| format!("writing activity for {id}"))?;
-    if let Err(error) = tokio::fs::rename(&tmp, &path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(error).with_context(|| format!("writing activity for {id}"));
-    }
-    Ok(())
+        .with_context(|| format!("writing activity for {id}"))
 }
 
 /// Remove a session's activity. A missing one is fine.
@@ -1014,14 +1273,26 @@ fn list_ids_blocking(bs: &Babysit) -> Result<Vec<String>> {
     };
     let mut ids = Vec::new();
     for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && let Some(name) = entry.file_name().to_str()
-        {
-            ids.push(name.to_string());
-        }
+        let entry = entry.with_context(|| format!("reading registry {}", dir.display()))?;
+        ids.extend(registry_id(
+            &entry.file_name(),
+            entry.file_type().map(|t| t.is_dir()),
+        ));
     }
     Ok(ids)
+}
+
+/// The session id of a registry entry named `name`, given whether it is a
+/// directory. An entry whose type cannot be read is skipped like any entry
+/// that is not a session: on filesystems without `d_type` the type comes
+/// from an `lstat` that fails with `NotFound` when a concurrent `prune`
+/// removed the session after the listing, which must not fail the whole
+/// listing.
+fn registry_id(name: &std::ffi::OsStr, is_dir: std::io::Result<bool>) -> Option<String> {
+    match is_dir {
+        Ok(true) => name.to_str().map(str::to_string),
+        Ok(false) | Err(_) => None,
+    }
 }
 
 /// Resolve a user-supplied session reference into an id.
@@ -1074,6 +1345,7 @@ mod tests {
             id: id.to_string(),
             cmd: vec!["pi".to_string()],
             babysit_pid: 123,
+            babysit_start: None,
             started_at: "2025-01-01T00:00:00Z".parse().unwrap(),
             namespace: None,
             parent: None,
@@ -1352,6 +1624,7 @@ mod tests {
             let Ok(meta) = read_meta(bs, &id).await else {
                 continue;
             };
+            let worker_alive = is_worker_alive(&meta);
             let status = read_status(bs, &id).await.unwrap_or(Status {
                 last_change: meta.started_at,
                 ..Status::starting()
@@ -1359,13 +1632,13 @@ mod tests {
             let note = read_note(bs, &id).await;
             let title = read_title(bs, &id).await;
             let activity = read_activity(bs, &id).await;
-            entries.push((meta, status, note, title, activity));
+            entries.push((meta, status, worker_alive, note, title, activity));
         }
         entries.sort_by_key(|e| std::cmp::Reverse(e.1.last_change));
         entries
             .into_iter()
-            .map(|(m, s, note, title, activity)| {
-                SessionInfo::from_parts(m, s, note, title, activity)
+            .map(|(m, s, worker_alive, note, title, activity)| {
+                SessionInfo::from_parts(m, s, worker_alive, note, title, activity)
             })
             .collect()
     }
@@ -1405,6 +1678,7 @@ mod tests {
                 } else {
                     std::process::id()
                 },
+                babysit_start: None,
                 started_at: Utc::now(),
                 namespace: (n % 3 == 0).then(|| format!("ns/{}", n % 2)),
                 parent: None,
@@ -1570,6 +1844,7 @@ mod tests {
             id: "s000".into(),
             cmd: vec!["reused".into()],
             babysit_pid: std::process::id(),
+            babysit_start: None,
             started_at: Utc::now(),
             namespace: None,
             parent: None,
@@ -1613,6 +1888,7 @@ mod tests {
                     id: id.into(),
                     cmd: vec!["cmd".into()],
                     babysit_pid: owner,
+                    babysit_start: None,
                     started_at: old,
                     namespace: Some(if id.ends_with("-b") { "b" } else { "a" }.into()),
                     parent: None,
@@ -1688,6 +1964,286 @@ mod tests {
         .unwrap();
         assert_eq!(dead_row.status, "dead");
 
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "babysit-session-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ))
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn pids_that_name_no_single_process_are_never_alive() {
+        // `kill(0, 0)` would probe our own process group, and a pid above
+        // `i32::MAX` a negative (group) pid.
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_pid_alive(i32::MAX as u32 + 1));
+        assert!(is_pid_alive(std::process::id()));
+        assert_eq!(process_start_time(0), None);
+        assert_eq!(process_start_time(u32::MAX), None);
+    }
+
+    /// The start time of another user's process is readable, so a worker
+    /// pid reused by a root daemon is not taken for the worker. Pid 1
+    /// (`launchd`) belongs to root; `proc_pidinfo(PROC_PIDTBSDINFO)` refuses it
+    /// to a normal user.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn start_time_of_a_root_process_is_readable() {
+        let start = process_start_time(1).expect("start time of pid 1");
+        // Microseconds since the epoch, after 2001 and not in the future.
+        let now = u64::try_from(Utc::now().timestamp_micros()).unwrap();
+        assert!(start > 1_000_000_000_000_000 && start <= now, "{start}");
+        // Our own process started after launchd.
+        let own = process_start_time(std::process::id()).unwrap();
+        assert!(own >= start && own <= now, "{own}");
+    }
+
+    #[test]
+    fn proc_stat_start_time_is_field_22_after_the_command_name() {
+        // A command name may contain spaces and parentheses.
+        let stat = "42 (a) b (c) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 10";
+        assert_eq!(parse_proc_stat_start(stat), Some(98765));
+        assert_eq!(parse_proc_stat_start("42 (x) S 1 2"), None);
+        assert_eq!(parse_proc_stat_start("garbage"), None);
+    }
+
+    /// A pid reused by another process does not keep a session alive once
+    /// the worker's start time is recorded; metadata without one keeps the
+    /// pid-only check.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn worker_liveness_compares_the_recorded_start_time() {
+        let pid = std::process::id();
+        let start = process_start_time(pid).expect("own start time is readable");
+        assert_eq!(process_start_time(pid), Some(start));
+        let mut meta = test_meta("w");
+        meta.babysit_pid = pid;
+        meta.babysit_start = Some(start);
+        assert!(is_worker_alive(&meta));
+        meta.babysit_start = Some(start + 1);
+        assert!(!is_worker_alive(&meta));
+        meta.babysit_start = None;
+        assert!(is_worker_alive(&meta));
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        meta.babysit_pid = dead.id();
+        assert!(!is_worker_alive(&meta));
+        // The field is optional on disk, and round-trips.
+        meta.babysit_start = Some(start);
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["babysit_start"], start);
+        let parsed: Meta = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.babysit_start, Some(start));
+        let old: Meta = serde_json::from_str(
+            r#"{"id":"a","cmd":["x"],"babysit_pid":1,"started_at":"2025-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.babysit_start, None);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("babysit_start")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn registry_entries_whose_type_cannot_be_read_are_skipped() {
+        use std::ffi::OsStr;
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(registry_id(OsStr::new("a"), Err(gone)), None);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(registry_id(OsStr::new("a"), Err(denied)), None);
+        assert_eq!(registry_id(OsStr::new("a"), Ok(false)), None);
+        assert_eq!(registry_id(OsStr::new("a"), Ok(true)), Some("a".into()));
+    }
+
+    /// The worker's claim makes the state root, `sessions/` and the session
+    /// directory private, and every session file babysit writes is 0600.
+    #[tokio::test]
+    async fn session_state_is_private() {
+        let root = temp_root("private");
+        let bs = Babysit::new(&root);
+        claim_worker_id(&bs, "p").await.unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&bs.sessions_dir()), 0o700);
+        assert_eq!(mode(&bs.session_dir("p")), 0o700);
+        write_meta_with_tty(&bs, &test_meta("p"), true, (80, 24))
+            .await
+            .unwrap();
+        write_status(&bs, "p", &Status::starting()).await.unwrap();
+        write_note(&bs, "p", "n").await.unwrap();
+        write_title(&bs, "p", "t").await.unwrap();
+        write_size(&bs, "p", (100, 30)).await.unwrap();
+        write_activity(&bs, "p", Activity::Busy).await.unwrap();
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(bs.session_dir("p")).unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(mode(&entry.path()), 0o600, "{:?}", entry.file_name());
+            names.push(entry.file_name().into_string().unwrap());
+        }
+        names.sort();
+        // No temp file is left behind.
+        assert_eq!(
+            names,
+            [
+                "activity",
+                "meta.json",
+                "note",
+                "size",
+                "status.json",
+                "title"
+            ]
+        );
+        assert_eq!(read_size(&bs, "p").await, Some((100, 30)));
+        assert_eq!(read_meta(&bs, "p").await.unwrap().id, "p");
+        // A second claim of the same id fails.
+        assert!(claim_worker_id(&bs, "p").await.is_err());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// An existing root and `sessions/` with group or other permissions are
+    /// tightened (keeping the owner's bits), and a symlinked root is
+    /// followed, not replaced.
+    #[tokio::test]
+    async fn existing_state_dirs_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_root("tighten");
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sessions")).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            real.join("sessions"),
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let bs = Babysit::new(&link);
+        ensure_state_dirs(&bs).await.unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(mode(&real), 0o700);
+        assert_eq!(mode(&real.join("sessions")), 0o700);
+        // A refused `chmod` (a filesystem with fixed modes) is not an error.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tried = false;
+        ensure_private_state_dir_with(&real, |_, permissions| {
+            assert_eq!(permissions.mode() & 0o777, 0o700);
+            tried = true;
+            Err(std::io::Error::from_raw_os_error(nix::libc::EPERM))
+        })
+        .unwrap();
+        assert!(tried);
+        assert_eq!(mode(&real), 0o755);
+        // A root that is a file is an error, not replaced.
+        let file = base.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(ensure_state_dirs(&Babysit::new(&file)).await.is_err());
+        tokio::fs::remove_dir_all(base).await.unwrap();
+    }
+
+    /// A failed atomic write leaves neither the target nor a temp file.
+    #[tokio::test]
+    async fn failed_atomic_write_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_root("atomic");
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        // Renaming a file over a non-empty directory fails after the temp
+        // file was written.
+        std::fs::write(dir.join("target").join("x"), b"x").unwrap();
+        assert!(write_atomic(&dir.join("target"), b"data").await.is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["target"]);
+        write_atomic(&dir.join("ok"), b"data").await.unwrap();
+        assert_eq!(std::fs::read(dir.join("ok")).unwrap(), b"data");
+        assert_eq!(
+            std::fs::metadata(dir.join("ok"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    /// A claim removes uploads left by an earlier session with the same id.
+    #[tokio::test]
+    async fn claim_removes_stale_uploads() {
+        let root = temp_root("uploads");
+        let bs = Babysit::new(&root);
+        std::fs::create_dir_all(bs.uploads_dir("u")).unwrap();
+        std::fs::write(bs.uploads_dir("u").join("old"), b"x").unwrap();
+        std::fs::create_dir_all(bs.uploads_dir("other")).unwrap();
+        claim_worker_id(&bs, "u").await.unwrap();
+        assert!(!bs.uploads_dir("u").exists());
+        assert!(bs.uploads_dir("other").exists());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// A listing probes each worker before reading its status: a worker
+    /// that records its exit and exits right after the probe is listed as
+    /// exited, and one found dead before the read is dead.
+    #[tokio::test]
+    async fn list_probes_the_worker_before_reading_the_status() {
+        let root = temp_root("probe-order");
+        let bs = Babysit::new(&root);
+        for id in ["exits", "died"] {
+            claim_worker_id(&bs, id).await.unwrap();
+            write_meta(&bs, &test_meta(id)).await.unwrap();
+            let running = Status {
+                state: State::Running,
+                ..Status::starting()
+            };
+            write_status(&bs, id, &running).await.unwrap();
+        }
+        let exited = Status {
+            state: State::Exited,
+            exit_code: Some(0),
+            ..Status::starting()
+        };
+        let exited_json = serde_json::to_vec(&exited).unwrap();
+        // The worker of `exits` finishes cleanly between the probe and the
+        // status read; the worker of `died` is already gone.
+        let probe = |meta: &Meta| {
+            if meta.id == "exits" {
+                std::fs::write(bs.status_path(&meta.id), &exited_json).unwrap();
+            }
+            false
+        };
+        let (sessions, _) = read_sessions_probed(
+            &bs,
+            &NamespaceFilter::All,
+            None,
+            std::time::SystemTime::now(),
+            &probe,
+        )
+        .unwrap();
+        let infos = session_infos(sessions);
+        let status = |id: &str| {
+            let info = infos.iter().find(|info| info.id == id).unwrap();
+            (info.status.clone(), info.alive)
+        };
+        assert_eq!(status("exits"), ("exited".into(), false));
+        assert_eq!(status("died"), ("dead".into(), false));
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }

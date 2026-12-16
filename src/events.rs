@@ -161,6 +161,9 @@ struct Registry {
     generation: u64,
     /// `list`'s cache of finished sessions, during the first scan.
     seed: Option<ListCache>,
+    /// Checks a worker's pid and start time ([`session::worker_alive`]);
+    /// replaced in tests to finish a session at the moment of the check.
+    probe: fn(u32, Option<u64>) -> bool,
     counters: Counters,
 }
 
@@ -179,7 +182,9 @@ struct CachedSession {
     files: Stamps,
     info: SessionInfo,
     last_change: DateTime<Utc>,
-    owner: Option<u32>,
+    /// The worker of an unfinished session: its pid and, if recorded, its
+    /// start time (see [`session::is_worker_alive`]).
+    owner: Option<(u32, Option<u64>)>,
     /// The stored activity, and the stamp of its file when it was read. Only
     /// a session with an owner (unfinished) reads or checks it: a finished
     /// one never reports an activity.
@@ -261,6 +266,7 @@ impl Registry {
             swept_at: None,
             generation: 0,
             seed: None,
+            probe: session::worker_alive,
             counters: Counters::default(),
         }
     }
@@ -446,7 +452,7 @@ impl Registry {
         }
 
         let paths = session_paths(bs, &id);
-        let files = paths.each_ref().map(|path| stamp(&mut self.counters, path));
+        let mut files = paths.each_ref().map(|path| stamp(&mut self.counters, path));
         if let Some(old) = self.sessions.get_mut(&id)
             && old.dir == dir
             && old.files == files
@@ -454,25 +460,41 @@ impl Registry {
         {
             // The worker can die without updating status.json. Only an
             // unfinished session has an owner, and is therefore recent.
-            let alive = old.owner.is_some_and(session::is_pid_alive);
-            let mut changed = old.info.alive != alive;
-            // Its program reports its activity without marking the registry.
-            if old.owner.is_some() {
-                let path = bs.activity_path(&id);
-                let activity_stamp = stamp(&mut self.counters, &path);
-                if activity_stamp != old.activity_stamp {
-                    (old.activity, old.activity_stamp) =
-                        read_activity(&mut self.counters, &path, activity_stamp);
-                    changed |= old.info.activity != session::live_activity(old.activity, alive);
+            let probe = self.probe;
+            let alive = old.owner.is_some_and(|(pid, start)| probe(pid, start));
+            // A worker records its terminal status and then exits, possibly
+            // after the stamps above were taken: a status stamped again after
+            // the probe that changed since is read again below (probe, then
+            // read, see `session::owner_alive`) instead of reporting the
+            // session dead.
+            let mut raced = false;
+            if old.info.alive && !alive {
+                let status = stamp(&mut self.counters, &paths[1]);
+                raced = status != files[1];
+                // Taken before the read below, like the others.
+                files[1] = status;
+            }
+            if !raced {
+                let mut changed = old.info.alive != alive;
+                // Its program reports its activity without marking the
+                // registry.
+                if old.owner.is_some() {
+                    let path = bs.activity_path(&id);
+                    let activity_stamp = stamp(&mut self.counters, &path);
+                    if activity_stamp != old.activity_stamp {
+                        (old.activity, old.activity_stamp) =
+                            read_activity(&mut self.counters, &path, activity_stamp);
+                        changed |= old.info.activity != session::live_activity(old.activity, alive);
+                    }
                 }
+                if changed {
+                    old.info.set_alive(alive, old.activity);
+                    old.reported = true;
+                    changes.changed.push((old.last_change, old.info.clone()));
+                }
+                old.seen = generation;
+                return;
             }
-            if changed {
-                old.info.set_alive(alive, old.activity);
-                old.reported = true;
-                changes.changed.push((old.last_change, old.info.clone()));
-            }
-            old.seen = generation;
-            return;
         }
 
         let previous = self.sessions.remove(&id);
@@ -531,6 +553,11 @@ impl Registry {
             return;
         }
         let meta = meta.expect("in-scope metadata was read");
+        // The worker is probed before its status is read, so a non-terminal
+        // status read after a failed probe is final (see
+        // `session::owner_alive`). A cached session is finished, so it has no
+        // worker to probe.
+        let worker_alive = rest.is_none() && (self.probe)(meta.babysit_pid, meta.babysit_start);
         // Each file is `None` when it could not be read. The note and the
         // title are optional files: a missing one reads as `None` too, and a
         // title file without a title as `Some(None)`.
@@ -552,7 +579,7 @@ impl Registry {
             last_change: meta.started_at,
             ..Status::starting()
         });
-        let owner = (!status.state.is_terminal()).then_some(meta.babysit_pid);
+        let owner = (!status.state.is_terminal()).then_some((meta.babysit_pid, meta.babysit_start));
         let (activity, activity_stamp) = if owner.is_some() {
             let path = bs.activity_path(&id);
             let activity_stamp = stamp(&mut self.counters, &path);
@@ -562,7 +589,7 @@ impl Registry {
         };
         let last_change = status.last_change;
         let recent = self.is_recent(status.state.is_terminal(), last_change);
-        let info = SessionInfo::from_parts(meta, status, note, title, activity);
+        let info = SessionInfo::from_parts(meta, status, worker_alive, note, title, activity);
         let was_reported = previous.as_ref().is_some_and(|old| old.reported);
         let reported = was_reported || recent;
         if reported && (!was_reported || previous.as_ref().is_none_or(|old| old.info != info)) {
@@ -629,6 +656,7 @@ mod tests {
             id: id.into(),
             cmd: vec!["first".into()],
             babysit_pid: owner.id(),
+            babysit_start: None,
             started_at: Utc::now(),
             namespace: None,
             parent: None,
@@ -714,6 +742,7 @@ mod tests {
                 id: id.into(),
                 cmd: vec!["true".into()],
                 babysit_pid: 1,
+                babysit_start: None,
                 started_at: Utc::now(),
                 namespace: namespace.map(Into::into),
                 parent: None,
@@ -770,6 +799,7 @@ mod tests {
             id: id.into(),
             cmd: vec!["cmd".into(), id.into()],
             babysit_pid: owner,
+            babysit_start: None,
             started_at: Utc::now(),
             namespace: None,
             parent: None,
@@ -782,6 +812,73 @@ mod tests {
             ..Status::starting()
         };
         session::write_status(bs, id, &status).await
+    }
+
+    /// The status file the worker of [`finishing_probe`] writes, and what.
+    static FINISHING: std::sync::Mutex<Option<(std::path::PathBuf, Vec<u8>)>> =
+        std::sync::Mutex::new(None);
+
+    /// A worker check during which the worker records its exit (the status
+    /// in [`FINISHING`], if set, written atomically) and exits.
+    fn finishing_probe(_pid: u32, _start: Option<u64>) -> bool {
+        if let Some((path, bytes)) = FINISHING.lock().unwrap().take() {
+            let tmp = path.with_extension("finishing");
+            fs::write(&tmp, bytes).unwrap();
+            fs::rename(&tmp, &path).unwrap();
+        }
+        false
+    }
+
+    /// A worker that records its exit and exits right as a scan checks it
+    /// is reported as exited, never as dead: both when the session's stamps
+    /// were unchanged (the status is stamped again after the check) and when
+    /// its files are read (the worker is checked before the status is read).
+    #[tokio::test]
+    async fn a_worker_that_exits_during_the_check_is_not_reported_dead() -> Result<()> {
+        let root = temp_root("registry-finishing");
+        let bs = Babysit::new(&root);
+        let exited = serde_json::to_vec(&Status {
+            state: session::State::Exited,
+            exit_code: Some(0),
+            ..Status::starting()
+        })?;
+        let finish = |id: &str| {
+            *FINISHING.lock().unwrap() = Some((bs.status_path(id), exited.clone()));
+        };
+
+        // Unchanged stamps: a live session seen running, then finishing.
+        let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
+        write_session(&bs, "seen", owner.id(), session::State::Running).await?;
+        let (mut registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        assert_eq!(snapshot[0].status, "running");
+        registry.probe = finishing_probe;
+        finish("seen");
+        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["seen"]);
+        assert_eq!(
+            (changed[0].status.as_str(), changed[0].alive),
+            ("exited", false)
+        );
+        owner.kill()?;
+        owner.wait()?;
+
+        // Files read for the first time: a new session, finishing.
+        write_session(&bs, "new", 1, session::State::Running).await?;
+        finish("new");
+        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["new"]);
+        assert_eq!(
+            (changed[0].status.as_str(), changed[0].alive),
+            ("exited", false)
+        );
+
+        // A worker that is gone without recording an exit is dead.
+        write_session(&bs, "died", 1, session::State::Running).await?;
+        let (_, changed, _) = registry.scan(&bs, false).await?;
+        assert_eq!(ids(&changed), ["died"]);
+        assert_eq!(changed[0].status, "dead");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn ids(sessions: &[SessionInfo]) -> Vec<&str> {
@@ -836,8 +933,9 @@ mod tests {
         assert!(!changed[0].alive);
         assert_eq!(
             registry.counters.stats - before.stats,
-            5,
-            "only the live session's files and its activity"
+            6,
+            "only the live session's files and its activity, and its status again after the owner \
+             was found dead"
         );
         assert_eq!(registry.counters.reads, before.reads);
 
@@ -913,6 +1011,7 @@ mod tests {
                     id: id.into(),
                     cmd: vec!["cmd".into(), id.into()],
                     babysit_pid: owner,
+                    babysit_start: None,
                     started_at: old,
                     namespace: None,
                     parent: None,
@@ -1094,6 +1193,7 @@ mod tests {
                 id: id.into(),
                 cmd: vec!["cmd".into(), id.into()],
                 babysit_pid: 1,
+                babysit_start: None,
                 started_at: Utc::now(),
                 namespace: Some(namespace.into()),
                 parent: None,
@@ -1227,7 +1327,9 @@ mod tests {
         let before = registry.counters;
         let (registry, changed, _) = registry.scan(&bs, false).await?;
         assert_eq!(registry.counters.listings, before.listings);
-        assert_eq!(registry.counters.stats - before.stats, 5);
+        // Its four files, its activity, and its status again after the owner
+        // was found dead.
+        assert_eq!(registry.counters.stats - before.stats, 6);
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "dead");
 
