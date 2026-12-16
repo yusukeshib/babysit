@@ -2703,7 +2703,6 @@ function parseEventLine(progress: Progress, raw: string): boolean {
 			progress.compacting = false;
 			break;
 		case "agent_end":
-			statusDue = true;
 			progress.agentEnds++;
 			progress.lastEndWasProcessWait = isParkedMessages(
 				Array.isArray(event.messages) ? (event.messages as ParkedMessage[]) : undefined,

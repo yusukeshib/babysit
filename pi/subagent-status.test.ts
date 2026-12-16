@@ -76,7 +76,8 @@ rl.on('line', (line) => {
     emit({ type: 'agent_start' });
     emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'the answer' }], usage: { input: 1, output: 2, totalTokens: 3, cost: { total: 0.001 } } } });
   }, 1500);
-  setTimeout(() => { emit({ type: 'agent_end', messages: [] }); emit({ type: 'agent_settled' }); }, 3500);
+  setTimeout(() => emit({ type: 'agent_end', messages: [] }), 2500);
+  setTimeout(() => emit({ type: 'agent_settled' }), 3500);
 });
 `,
 		{ mode: 0o755 },
