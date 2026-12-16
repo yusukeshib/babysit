@@ -235,9 +235,10 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
                 since,
                 from_now,
             } => {
+                // No `$BABYSIT_SESSION_ID` fallback: it names a local session,
+                // and no other remote command reads it either.
                 let id = sel
                     .session
-                    .or_else(|| std::env::var("BABYSIT_SESSION_ID").ok())
                     .context("remote attach requires --session <ID>")?;
                 let since = match (since, from_now) {
                     (_, true) => Some(remote::output_end(&bs, &host, &id).await?),

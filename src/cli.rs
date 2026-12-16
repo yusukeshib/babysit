@@ -201,7 +201,8 @@ pub enum Command {
         #[arg(long = "idle-timeout", value_name = "DUR")]
         idle_timeout: Option<String>,
         /// Initial terminal size as COLSxROWS for deterministic TUI layout
-        /// (default 80x24; an attaching client overrides it).
+        /// (default 80x24; an attaching client whose stdout is a terminal
+        /// overrides it).
         #[arg(long, value_name = "COLSxROWS")]
         size: Option<String>,
         /// Pipe the attach view through this shell command before it reaches an
@@ -743,6 +744,11 @@ pub enum Command {
         json: bool,
     },
     /// Attach your terminal to a session (detach with Ctrl-\ Ctrl-\)
+    ///
+    /// The detach hotkey is read only from a terminal: piped stdin is
+    /// forwarded byte for byte. Only a client whose stdout is a terminal
+    /// gives the session its size. With `--host`, `-s` is required
+    /// (`$BABYSIT_SESSION_ID` names a local session).
     #[command(alias = "a")]
     Attach {
         #[command(flatten)]

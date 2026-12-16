@@ -17,6 +17,7 @@ const S_EXIT: u8 = 2;
 const S_DETACHED: u8 = 3;
 const S_OUTPUT_OFFSET: u8 = 4;
 const S_READY: u8 = 5;
+const S_ERROR: u8 = 6;
 const C_INPUT: u8 = 1;
 
 /// What a terminal is left with after a client cleaned up the modes the
@@ -746,4 +747,109 @@ fn detach_checks_the_response() {
             assert!(stderr.contains("nope"), "{stderr}");
         }
     }
+}
+
+/// An error ending the attach after output was shown cleans up the terminal
+/// like every other abnormal end: the program may have left modes on.
+#[test]
+fn a_terminal_attach_cleans_up_after_an_error() {
+    let root = temp_root("error");
+    let (code, output) = attach_in_pty(
+        &root,
+        r#"{"tty":true}"#,
+        |stream| {
+            stream.write_all(&frame(S_OUTPUT, b"\x1b[?1049h")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            stream.write_all(&frame(S_ERROR, b"lagged")).unwrap();
+        },
+        |_| {},
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, 1);
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("lagged"), "{text:?}");
+    assert!(contains(&output, CLEANUP_START), "{text:?}");
+}
+
+/// A client that does not render to a terminal (piped stdout) leaves the
+/// session's size alone: a terminal may be showing it. The client runs in a
+/// session of its own (no controlling terminal) and the size is unusual, so
+/// the runner's terminal cannot make the test pass.
+#[test]
+fn a_pipe_attach_does_not_resize_the_session() {
+    let root = temp_root("size");
+    let cli = |args: &[&str]| {
+        Command::new(bin())
+            .env("HOME", &root)
+            .env_remove("BABYSIT_SESSION_ID")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started = cli(&[
+        "run",
+        "-d",
+        "--json",
+        "--size",
+        "123x45",
+        "--",
+        "sh",
+        "-c",
+        "read x; echo marker; sleep 30",
+    ]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let id = serde_json::from_slice::<serde_json::Value>(&started.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut attach = Command::new(bin());
+    attach
+        .env("HOME", &root)
+        .args(["attach", "-s", &id, "--from-now"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut attach, || {
+            nix::unistd::setsid()
+                .map(drop)
+                .map_err(std::io::Error::from)
+        });
+    }
+    let mut attached = attach.spawn().unwrap();
+    // The client forwards its piped stdin only once the session has read the
+    // hello, so the marker the line triggers shows the hello was handled.
+    let mut stdin = attached.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    let mut stdout = attached.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        while !contains(&seen, b"marker") {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        seen
+    });
+    let seen = reader.join().unwrap();
+    assert!(contains(&seen, b"marker"), "{seen:?}");
+    assert!(cli(&["detach", "-s", &id]).status.success());
+    drop(stdin);
+    let detached = wait_child(&mut attached);
+    let shot = cli(&["screenshot", "-s", &id, "--format", "json"]);
+    let _ = cli(&["kill", "-s", &id]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(detached.success(), "{detached}");
+    let shot: serde_json::Value = serde_json::from_slice(&shot.stdout).unwrap();
+    assert_eq!(
+        (shot["cols"].as_u64(), shot["rows"].as_u64()),
+        (Some(123), Some(45))
+    );
 }
