@@ -168,6 +168,39 @@ test("an agent's idle reap terminates the processes it started without a timeout
 	expect(result.stdout).toContain("scenario passed");
 });
 
+test("a self-exit keeps the notification of a process whose worker died", () => {
+	// The worker died before the cleanup (its `dead` state not yet seen by the
+	// poller): the kill fails, and the crash must not be recorded as a kill.
+	const result = runFakeScenario(
+		`
+await startSession();
+const exits = [];
+const realExit = process.exit;
+process.exit = (code) => { exits.push(code); };
+const started = await call('run', { name: 'dev', command: 'serve', timeout: 'none', continueAfterStart: true });
+assert(!started.isError, text(started));
+const id = meta('dev').babysitId;
+const state = read();
+Object.assign(state.sessions.local[id], { state: 'dead', alive: false, exit_code: null });
+set({ sessions: state.sessions, killError: { code: 1, stderr: 'error: session ' + id + ' is not running' } });
+const all = new Map();
+extension({ registerTool() {}, on: (n, h) => all.set(n, [...(all.get(n) ?? []), h]), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {}, appendUsage() {} });
+const emit = async (name, event = {}) => { for (const handler of all.get(name) ?? []) await handler({ type: name, ...event }, ctx); };
+await emit('agent_end', { messages: [] });
+await emit('agent_settled');
+for (const end = Date.now() + 10_000; exits.length === 0 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+process.exit = realExit;
+assert.equal(exits.length, 1, 'no self-exit');
+assert(read().calls.some((c) => c.args[0] === 'kill' && c.args.includes(id)), 'the cleanup did not try to kill the process');
+assert.notEqual(meta('dev').killNotificationSuppressed, true, 'the dead worker was recorded as a shutdown kill');
+`,
+		{},
+		{ env: { PI_BABYSIT_SUBAGENT: "1", PI_BABYSIT_REAP_AFTER: "100ms" } },
+	);
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+});
+
 test("a self-exit kills its own processes first, while another host's registry does not answer", () => {
 	// A reference on a host whose events stream never answers: a registry
 	// listing first (as before) used up the whole cleanup bound on it.

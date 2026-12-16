@@ -51,7 +51,8 @@ import { spawnSync } from "node:child_process";
  *   (default 0.43.0; null sends none, like versions before it).
  * - `hostsError`: `{ code, stderr }` result of `hosts`.
  * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
- *   (default `{ state: 'killed', alive: false }`).
+ *   (default `{ state: 'killed', alive: false }`). `killError`
+ *   (`{ code, stderr }`) makes `kill` fail and leave the record as it is.
  * Every call ends once its parent process is gone (FAKE_NO_PARENT_GUARD=1
  * turns that off, to test the extension's own cleanup).
  * Positional values that start with `-` and are not after `--` are rejected
@@ -175,6 +176,8 @@ if (command === 'wait') {
 if (command === 'kill') {
 	const delay = read().killDelayMs ?? 0;
 	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+	const killError = read().killError;
+	if (killError) exit(killError.code, killError.stderr);
 	update((s) => Object.assign(s.sessions[host][id], s.killResult ?? { state: 'killed', alive: false }));
 	console.log(JSON.stringify({ killed: true, confirmed: true }));
 	process.exit(0);

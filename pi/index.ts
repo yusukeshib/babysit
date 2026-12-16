@@ -1221,10 +1221,11 @@ async function terminateOwnProcessesOnQuit(entries: Array<{ id: string; meta: Me
 						console.error(`Babysit shutdown cleanup unknown for ${id} on ${where}: ${lookup.error}`);
 						return;
 					}
-					// Ended before the kill: its completion stays deliverable.
-					if (result.code !== 0 && (state === undefined || isConfirmedTerminalState(state))) return;
-					// `dead` has no live worker left, as for babysit_kill.
-					if (!state || !(isConfirmedTerminalState(state) || state === "dead")) {
+					// Ended before the kill, or its worker died (`dead`): its completion
+					// stays deliverable, so a crash is not reported as a shutdown kill.
+					if (result.code !== 0 && (state === undefined || isResolvedState(state))) return;
+					// `dead` after an accepted kill has no live worker left, as for babysit_kill.
+					if (!isResolvedState(state)) {
 						console.error(`Cleanup unverified for ${id} on ${where}: ${result.stderr.trim() || state || "terminal state unavailable"}`);
 						return;
 					}
