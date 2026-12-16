@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Static metadata, written once at session start.
+/// Session metadata. Only the parent can change after launch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub id: String,
@@ -17,9 +17,7 @@ pub struct Meta {
     /// Fixed for the session's lifetime; absent in pre-namespace metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
-    /// The session this one was started from (the `$BABYSIT_SESSION_ID` its
-    /// `run` inherited, on whichever host), if any. Fixed for the session's
-    /// lifetime.
+    /// The current parent, initially the `$BABYSIT_SESSION_ID` inherited by `run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// The working directory the command was started in. Absent in
@@ -180,7 +178,7 @@ impl Status {
 pub struct SessionInfo {
     pub id: String,
     pub namespace: Option<String>,
-    /// The session this one was started from, if any (see [`Meta::parent`]).
+    /// The current parent, if any (see [`Meta::parent`]).
     pub parent: Option<String>,
     /// Where the command was started, if recorded (see [`Meta::cwd`]).
     pub cwd: Option<PathBuf>,
@@ -767,16 +765,48 @@ pub async fn read_status(bs: &Babysit, id: &str) -> Result<Status> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Change only the parent link. The worker keeps its own session id and control socket.
+pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: &str) -> Result<()> {
+    // Two concurrent changes must not each pass the cycle check against the old tree.
+    let registry = std::fs::File::open(bs.sessions_dir())?;
+    registry.try_lock().context("locking the session tree")?;
+    let mut seen = std::collections::HashSet::from([id.to_owned()]);
+    let mut next = Some(resolve_one(bs, parent).await?);
+    while let Some(current) = next {
+        if !seen.insert(current.clone()) {
+            return Err(anyhow!("parent {parent} would create a cycle"));
+        }
+        let meta = read_meta(bs, &current).await?;
+        if current == parent && !is_owner_alive(&meta, &read_status(bs, parent).await?) {
+            return Err(anyhow!("parent {parent} is not running"));
+        }
+        // Further ancestors can be remote or already pruned.
+        next = match meta.parent {
+            Some(ancestor) => resolve_one(bs, &ancestor).await.ok(),
+            None => None,
+        };
+    }
+    // Meta omits stored fields such as tty and size. Keep those and unknown fields.
+    let mut stored: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&read_meta_bytes(bs, id).await?)?;
+    stored.insert("parent".into(), parent.into());
+    replace_session_file(bs, bs.meta_path(id), &serde_json::to_vec_pretty(&stored)?).await
+}
+
 /// Write an attention note for a session (`babysit flag`). Creates the
 /// session dir if needed so it works regardless of the worker's state.
 pub async fn write_note(bs: &Babysit, id: &str, message: &str) -> Result<()> {
     tokio::fs::create_dir_all(bs.session_dir(id)).await?;
-    // By rename: readers never see a torn note, and every write gets a new
-    // inode, so a stamp comparison (`babysit events`, the list cache) always
-    // sees it.
-    let path = bs.note_path(id);
-    let tmp = unique_temp_path(&bs.session_dir(id), "note");
-    tokio::fs::write(&tmp, message.as_bytes()).await?;
+    replace_session_file(bs, bs.note_path(id), message.as_bytes()).await
+}
+
+// Rename gives readers a complete file and `events` and the list cache a new inode.
+async fn replace_session_file(bs: &Babysit, path: PathBuf, bytes: &[u8]) -> Result<()> {
+    let tmp = unique_temp_path(
+        path.parent().context("missing session directory")?,
+        "session",
+    );
+    tokio::fs::write(&tmp, bytes).await?;
     if let Err(error) = tokio::fs::rename(&tmp, &path).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(error.into());
@@ -1156,6 +1186,34 @@ mod tests {
             assert!(resolve(&bs, Some(bad.into())).await.is_err(), "{bad}");
         }
         tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parent_changes_preserve_worker_metadata_and_reject_cycles() {
+        let root = std::env::temp_dir().join(format!("babysit-parent-{}", new_id()));
+        let bs = Babysit::new(&root);
+        for id in ["a", "b", "c"] {
+            let mut meta = test_meta(id);
+            meta.babysit_pid = std::process::id();
+            write_meta_with_tty(&bs, &meta, false, (120, 40))
+                .await
+                .unwrap();
+            write_status(&bs, id, &Status::starting()).await.unwrap();
+        }
+        write_parent(&bs, "b", "a").await.unwrap();
+        write_parent(&bs, "c", "b").await.unwrap();
+        for parent in ["a", "c", "missing"] {
+            assert!(write_parent(&bs, "a", parent).await.is_err());
+        }
+        assert_eq!(read_meta(&bs, "a").await.unwrap().parent, None);
+        write_parent(&bs, "c", "a").await.unwrap();
+        assert_eq!(
+            read_meta(&bs, "c").await.unwrap().parent.as_deref(),
+            Some("a")
+        );
+        assert!(!read_tty(&bs, "c").await.unwrap());
+        assert_eq!(read_size(&bs, "c").await, Some((120, 40)));
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

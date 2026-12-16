@@ -38,7 +38,11 @@ test("an agent starts an agent; parents are recorded; killing the middle agent l
 	expect(world.record(leaf)?.state).toBe("running");
 	expect(world.record(lead)?.state).toBe("running");
 
-	// The orphaned child still works and answers.
+	// The lead can take the orphan's parent link without interrupting its pending RPC task.
+	const changed = world.bs(["parent", "-s", leaf, lead, "--json"]);
+	expect(JSON.parse(changed.stdout)).toEqual({ id: leaf, parent: lead });
+	expect(world.record(leaf)).toMatchObject({ id: leaf, parent: lead, state: "running" });
+	expect((await world.rpc(leaf, { type: "get_state" })).isStreaming).toBe(true);
 	world.openGate("leaf");
 	await world.settled(leaf);
 	expect(lastAnswer(world, leaf)).toBe("leaf done");

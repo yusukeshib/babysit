@@ -64,9 +64,12 @@ parent, and babysit-app shows it under that agent. `noParent: true` passes
 top-level. It changes nothing else. Host is an orthogonal attribute: an agent
 can run on any tailnet host.
 
-The recorded parent is also the only record of who started a session. pi
-records it in its metadata at launch (and reads it from the registry when it
-adopts a session by host and id): a session is **started here** when its
+An agent can run `babysit parent -s CHILD NEW_PARENT` with `babysit_run`
+to change the registry link without interrupting the child. Use babysit ids
+on the same host. This does not move tasks between Pi sessions.
+
+Pi records the parent in its metadata at launch (and reads it from the registry
+when it adopts a session by host and id): a session is **started here** when its
 parent is this pi's own babysit session. Everything else this pi tracks is a
 **reference** it messages, reads or kills explicitly: an agent started with
 `noParent`, a session addressed by host and babysit id (another pi's agent or

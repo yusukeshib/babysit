@@ -103,7 +103,7 @@ stderr.
 
 ## Parents
 
-A session records the session it was started from as `parent`: `run` takes
+A session initially records the session it was started from as `parent`: `run` takes
 the `$BABYSIT_SESSION_ID` it inherits, however many processes sit in between
 (a shell, an agent and its tools). A session started from outside any
 session has none. Remote `run` forwards it, so a parent can be on another
@@ -114,6 +114,10 @@ starts a session without a parent. `run --no-parent` records none on purpose,
 even inside a session, and starts a top-level session; sessions started from
 within it still record it as their parent. With `--host`, it forwards no parent, so it works
 with a remote babysit of any version.
+
+`babysit parent -s CHILD NEW_PARENT` changes one link in the registry without
+restarting the session or its children. The new parent must be running on
+the same host. This does not transfer Pi's pending replies or usage records.
 
 ## Namespaces
 

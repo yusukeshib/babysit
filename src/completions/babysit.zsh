@@ -126,6 +126,7 @@ _babysit() {
                 'resize:Resize the wrapped command terminal (COLSxROWS)'
                 'flag:Flag a session for human attention'
                 'unflag:Clear a session attention flag'
+                'parent:Change a session parent'
                 'title:Set or clear a session title'
                 'activity:Report a session busy or idle, or clear it'
                 'attach:Attach your terminal to a session (detach: Ctrl-\ Ctrl-\)'
@@ -274,6 +275,13 @@ _babysit() {
                         '--namespace-prefix=[Kill every live session under this prefix]:prefix:' \
                         '--json[Emit a JSON result]'
                     ;;
+                parent)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
+                        '--json[Emit a JSON result]' \
+                        '1:parent:__babysit_sessions'
+                    ;;
                 title)
                     _arguments \
                         "$__bs_host_spec" \
@@ -378,7 +386,7 @@ _babysit() {
                             run list hosts host-label host-description events status log
                             screenshot cat put
                             wait restart kill send key expect wait-idle resize
-                            flag unflag title activity attach detach prune upgrade serve
+                            flag unflag parent title activity attach detach prune upgrade serve
                             tailnet pi config
                         )
                         _describe 'subcommand' helpcmds
