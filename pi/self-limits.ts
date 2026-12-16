@@ -23,20 +23,21 @@
  *     delivers the steering. If the task is still running when the grace ends,
  *     the agent reports the reason in its event stream (a `setStatus` UI
  *     request with key BUDGET_STATUS_KEY, which the starter shows as the task's
- *     error) and exits.
+ *     error), runs the quit cleanup (`beforeExit`, bounded) and exits.
  *
  * Time warning: babysit stops the worker at its absolute `--timeout`, measured
  * from launch. The deadline is this process's start plus the timeout, on this
  * host's clock. When 80 % of the timeout has elapsed, a running task is
- * steered once to finish. A task that starts inside that window is not warned
- * again: its prompt already states the remaining time.
+ * steered once to finish. A task that starts inside that window is warned at
+ * its start instead (a message added to its run), unless its prompt already
+ * states the remaining time (the launcher's time note, TIME_NOTE_PREFIX).
  *
  * Self-steering is a custom message delivered as steering (LIMIT_MESSAGE_TYPE):
  * while a run streams, Pi delivers it before the next model call; while the
  * agent idles parked on a process, it is appended for the run that resumes.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { fmtDuration, isParked, parseDurationMs } from "./self-reap";
+import { type BeforeExit, exitAfterCleanup, fmtDuration, isParked, parseDurationMs, refuseWorkWhileExiting } from "./self-reap";
 
 export interface SubagentBudget {
 	maxCost?: number;
@@ -141,6 +142,12 @@ export function subagentTimeWarningDue(
 	return now >= deadlineAt - timeoutMs * (1 - ratio) && now < deadlineAt;
 }
 
+/**
+ * How the time note in a task's prompt starts (index.ts subagentTimeNote): a
+ * task whose prompt has it already knows the remaining time.
+ */
+export const TIME_NOTE_PREFIX = "Time limit: this worker is stopped at ";
+
 export function subagentTimeWarning(deadlineAt: number, now: number): string {
 	return (
 		`Time check: about ${fmtDuration(deadlineAt - now)} remain before this worker is stopped at ${isoSeconds(deadlineAt)}. ` +
@@ -187,6 +194,12 @@ export interface SelfLimitsDeps {
 	setTimer?: (fn: () => void, ms: number) => unknown;
 	clearTimer?: (timer: unknown) => void;
 	exit?: (code: number) => void;
+	/**
+	 * Cleanup before the budget exit (the quit cleanup, which process.exit would
+	 * skip), bounded by `beforeExitBoundMs` (default BEFORE_EXIT_BOUND_MS).
+	 */
+	beforeExit?: BeforeExit;
+	beforeExitBoundMs?: number;
 	/** Called just before a self-steering message is queued (its `customType`). */
 	onSteer?: (customType: string) => void;
 	exitFlushMs?: number;
@@ -291,7 +304,7 @@ export function installSelfLimits(
 				} catch {
 					// Exit regardless.
 				}
-				setTimer(() => exit(BUDGET_EXIT_CODE), exitFlushMs);
+				setTimer(() => void exitAfterCleanup(BUDGET_EXIT_CODE, deps.beforeExit, exit, deps.beforeExitBoundMs), exitFlushMs);
 			});
 			return;
 		}
@@ -327,14 +340,29 @@ export function installSelfLimits(
 			interrupted = false;
 			return;
 		}
-		if ((event as { messageType?: string }).messageType === "custom") return;
+		const start = event as { messageType?: string; prompt?: unknown };
+		if (start.messageType === "custom") return;
 		stopTask();
 		taskActive = true;
 		lastEndWasParked = false;
 		usage = { cost: 0, turns: 0, toolCallCount: 0, usageTokens: 0 };
 		softWarned = false;
 		hardReason = undefined;
-		timeWarned = subagentTimeWarningDue(deadlineAt, timeoutMs, now());
+		const at = now();
+		timeWarned = subagentTimeWarningDue(deadlineAt, timeoutMs, at);
+		// A task that starts inside the warning window is warned now unless its
+		// prompt states the remaining time: one from someone other than the
+		// launcher (another pi, a human in babysit-app) does not.
+		if (timeWarned && deadlineAt !== undefined && !(typeof start.prompt === "string" && start.prompt.includes(TIME_NOTE_PREFIX))) {
+			return {
+				message: {
+					customType: LIMIT_MESSAGE_TYPE,
+					content: subagentTimeWarning(deadlineAt, at),
+					display: true,
+					details: { limit: "time" satisfies LimitKind },
+				},
+			};
+		}
 	});
 
 	pi.on("turn_start", (_event, ctx) => {
@@ -367,6 +395,10 @@ export function installSelfLimits(
 	pi.on("agent_end", (event) => {
 		lastEndWasParked = isParked((event as { messages?: Parameters<typeof isParked>[0] }).messages);
 	});
+
+	// The over-budget run keeps going until the exit, after its cleanup: it
+	// must start no process the cleanup has already missed, and take no task.
+	refuseWorkWhileExiting(pi, () => exiting);
 
 	pi.on("agent_settled", (event, ctx) => {
 		remember(ctx);

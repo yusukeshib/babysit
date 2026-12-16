@@ -120,8 +120,8 @@ of that call.
 | `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`/`host`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start an agent (`description`, `profile: "subagent"`, `task`, optional `host`/`name`/`model`/`tools`/`timeout`/`reapAfter`/budget fields/`noParent`): it records this pi as its parent unless `noParent: true`, and its answer is optional to read with `babysit_wait`. Subagent `continueAfterStart: true` is accepted as a compatibility alias for the default background behavior. Quick commands return inline; longer process runs notify in the background |
 | `babysit_check` | Without an id, list this pi session's sessions with state/kind filters; `scope: "agents"` lists running pi agent sessions on every tailnet host instead, and `scope: "hosts"` lists this machine and every babysit host with its label, description and current usage. With an id (and optional `host`), inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; an agent shows the progress of this pi's task with it and the [latest answer](#an-agents-latest-answer) of its most recent settled task, whoever asked; `maxBytes` overrides the 4 KB default up to 24 KB |
 | `babysit_send` | Process: type `text` / press `keys` into the PTY. Agent: every message starts with your sender line. An agent started here: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); `auto` resumes an interrupted (aborted) task with a prompt that continues it; explicit task mode rejects busy, parked, interrupted, or unknown state. Any other agent (optional `host`): a prompt when it is idle or steering while it streams |
-| `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), agent task completion or answer; `latest: true` returns an agent's [latest answer](#an-agents-latest-answer), whoever asked. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
-| `babysit_kill` | Terminate a session (optional `host`), verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself |
+| `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker, processes only), agent task completion or answer; `latest: true` (agents only) returns an agent's [latest answer](#an-agents-latest-answer), whoever asked. `timeout` is a duration (`"0s"` checks once without waiting); omitted or `"none"` waits indefinitely. Multi-wait: up to 32 unique `ids` (one optional `host` for all) + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
+| `babysit_kill` | Terminate a session (optional `host`), verify terminal state, then suppress the exit notification; `id: "self"` ends this pi session itself (so no session gets the id `self`: `name: "self"` becomes `self-2`, and a babysit session named `self` cannot be addressed) |
 
 ### Addressing any session
 
@@ -313,8 +313,15 @@ Agents use the same registries and commands, so `host` works for them too:
   process it starts never inherits them.
 - **Progress** comes from Pi's RPC event stream, read with
   `babysit log --raw --since N --json` once and then streamed by one resident
-  `babysit log --raw --follow --since N` per running subagent. Results show
+  `babysit log --raw --follow --since N` per running agent started here or
+  owing this pi an answer, and for the length of a `babysit_wait` on any other
+  agent; otherwise (a reference that is only inspected) an agent is read
+  incrementally when a tool call asks, with no resident stream. Results show
   `babysit [--host …] log -s … --raw` as the log locator.
+- **Responses** to the RPC commands pi-babysit sends (`get_state`, `prompt`,
+  `steer`) are awaited with `babysit expect --json` and read from the front of
+  the range, up to the offset `expect` reports, with streaming updates
+  skipped (`--skip-json`), however much the agent writes after answering.
 
 ## Remote processes over the tailnet
 
@@ -400,6 +407,16 @@ at most once every 2.5s, with backoff (free for two consecutive failures, then
 work. Explicit `babysit_check`/`wait`/`kill` calls for a session always query
 its registry; session lists, the session widget and quit cleanup report persisted
 terminal states without contacting hosts that have nothing else running.
+
+A status that cannot be read (the registry is unreachable, or its `babysit
+events` stream ended, as it does after `babysit upgrade`) is unknown, never
+"exited" or "missing". A `babysit_wait` on an agent keeps retrying it about
+once a second until its `timeout`, then reports a timeout that names the
+transport error (an interrupted wait names it too), and does not collect the
+agent's answer, which is still delivered once it is read. A `babysit_wait` on
+a process retries a few times and then returns as interrupted, naming the
+error. `babysit_send` sends nothing and
+`babysit_kill` reports the kill as unverified, naming the error.
 
 ## Session widget
 
@@ -662,7 +679,9 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   interruption, or working after one), and `babysit_check` shows the state.
   Whatever run starts next, whoever started it (the user's message after the
   Esc, the compaction's continuation, this pi's message), continues the same
-  task; the task ends at its first settle that is not aborted. That answer is
+  task; the task ends at its first settle that is not aborted (a model error
+  of the aborted run, such as a cancelled retry, is then not its outcome;
+  a task that nothing resumes keeps it in its exit diagnostic). That answer is
   labeled "answered after N interruption(s); resumed by: …" with the first
   line of the message that resumed it, because it may reply to that message
   rather than finish the task. `babysit_send` (mode `auto`) to an idle
@@ -674,7 +693,14 @@ because blindly rerunning an arbitrary command can duplicate side effects.
 Every agent runs `self-reap.ts` (installed by pi-babysit in the agent when
 `PI_BABYSIT_SUBAGENT=1`), which exits an idle finished agent after a
 grace window using the same parked-turn rule, so an agent waiting on a long
-build is never false-killed. Callers can set `reapAfter: "5m"` on
+build is never false-killed. Before this exit, and before the budget exit
+below, the agent runs the same cleanup as a pi quit (it terminates the
+processes it started with `timeout: "none"` and the work their commands
+started), for at most 20s; then it exits regardless. The tracked processes are
+killed first, without waiting for a registry read. From the start of the exit,
+the agent takes no new work: a prompt or steering message is handled without
+a run (`babysit_send` reports that no answer will come) and tool calls are
+blocked. Callers can set `reapAfter: "5m"` on
 `babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`; the
 default is 120s for every agent. The starter hands the value to the agent as
 `PI_BABYSIT_REAP_AFTER`.
@@ -727,8 +753,10 @@ in UTC and the time remaining, with `date -u` as the clock, so the worker can
 plan its work instead of being cut off without notice. When 80% of the timeout
 has elapsed (measured from the worker's start on its own host), the worker
 steers its running task once to finish or return its best result. A follow-up
-task that starts inside that window already gets the remaining time in its
-prompt instead. `timeout: "none"` adds neither.
+task that starts inside that window is told the remaining time at its start
+instead: by the time note in its prompt when its prompt carries one (the
+launcher's `mode: "task"` messages do), else by the same warning, added to
+the task's first turn. `timeout: "none"` adds neither.
 
 ## Environment overrides
 

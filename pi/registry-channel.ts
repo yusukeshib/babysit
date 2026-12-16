@@ -4,7 +4,8 @@ import { createInterface } from "node:readline";
 /** `babysit events` protocol version this client speaks. */
 export const EVENTS_PROTOCOL = 1;
 const CONNECT_TIMEOUT_MS = 30_000;
-const SYNC_TIMEOUT_MS = 10_000;
+/** Limit of a `sync` barrier on a connected registry (self-reap.ts BEFORE_EXIT_BOUND_MS leaves room for it). */
+export const SYNC_TIMEOUT_MS = 10_000;
 
 /**
  * Client for `babysit [--host H] [--dir D] events`: a registry snapshot kept

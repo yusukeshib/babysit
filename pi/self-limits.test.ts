@@ -11,6 +11,7 @@ import {
 	type SelfLimitsDeps,
 	selfLimitsEnv,
 	testBudgetGraceMs,
+	TIME_NOTE_PREFIX,
 } from "./self-limits.ts";
 
 /** A subagent pi with a manual clock: events, self-steering, status and exit. */
@@ -48,9 +49,8 @@ function harness(limits: SelfLimits, startedAt = 0, extra: SelfLimitsDeps = {}) 
 		exitFlushMs: 10,
 		...extra,
 	});
-	const emit = (name: string, event: Record<string, unknown> = {}) => {
-		for (const handler of hooks.get(name) ?? []) handler({ type: name, ...event }, ctx);
-	};
+	const emit = (name: string, event: Record<string, unknown> = {}): unknown[] =>
+		(hooks.get(name) ?? []).map((handler) => handler({ type: name, ...event }, ctx));
 	const advance = (ms: number) => {
 		const until = clock + ms;
 		for (;;) {
@@ -70,7 +70,7 @@ function harness(limits: SelfLimits, startedAt = 0, extra: SelfLimitsDeps = {}) 
 		notified,
 		emit,
 		advance,
-		prompt: () => emit("before_agent_start", { messageType: "user" }),
+		prompt: (prompt = "Work") => emit("before_agent_start", { messageType: "user", prompt }),
 		assistant: (cost: number, totalTokens = 0) =>
 			emit("message_end", { message: { role: "assistant", content: [], usage: { totalTokens, cost: { total: cost } } } }),
 		settle: (messages: unknown[] = []) => {
@@ -249,9 +249,63 @@ test("a running task is warned once at 80% of the timeout; a task starting later
 	// already states the remaining time.
 	const idle = harness({ timeoutMs });
 	idle.advance(timeoutMs * 0.9);
-	idle.prompt();
+	expect(idle.prompt(`Next task\n\n${TIME_NOTE_PREFIX}1970-01-01T00:10:00Z (its 10m00s timeout); about 1m00s remain now.`)).toEqual([undefined]);
 	idle.advance(timeoutMs);
 	expect(idle.steered).toEqual([]);
+});
+
+test("a late task whose prompt lacks the time note is told the remaining time at its start", () => {
+	// A message from someone other than the launcher (another pi, a human in
+	// babysit-app) carries no time note.
+	const timeoutMs = 10 * 60_000;
+	const h = harness({ timeoutMs });
+	h.advance(timeoutMs * 0.9);
+	const [started] = h.prompt("Message from agent \"lead\" (host local, session lead):\n\nOne more thing");
+	expect(started).toEqual({
+		message: {
+			customType: LIMIT_MESSAGE_TYPE,
+			content: "Time check: about 1m00s remain before this worker is stopped at 1970-01-01T00:10:00Z. Finish now, or give your final answer and state what remains unfinished.",
+			display: true,
+			details: { limit: "time" },
+		},
+	});
+	// Once per task: the timer does not warn it again.
+	h.advance(30_000);
+	expect(h.steered).toEqual([]);
+	// A task before the window gets nothing at its start.
+	const early = harness({ timeoutMs });
+	expect(early.prompt("Work")).toEqual([undefined]);
+	// A run resumed by a process-exit notification is not a new task.
+	h.settle();
+	expect(h.emit("before_agent_start", { messageType: "custom" })).toEqual([undefined]);
+});
+
+test("the budget exit runs the quit cleanup first, and exits after its bound if it hangs", async () => {
+	const order: string[] = [];
+	const h = harness({ budget: { maxTurns: 1 } }, 0, {
+		beforeExit: async () => {
+			order.push("cleanup");
+		},
+		exit: (code) => order.push(`exit ${code}`),
+	});
+	h.prompt();
+	h.emit("turn_start");
+	h.advance(SUBAGENT_BUDGET_GRACE_MS + 10);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	expect(order).toEqual(["cleanup", `exit ${BUDGET_EXIT_CODE}`]);
+
+	const hung: number[] = [];
+	const stuck = harness({ budget: { maxTurns: 1 } }, 0, {
+		beforeExit: () => new Promise<void>(() => {}),
+		beforeExitBoundMs: 20,
+		exit: (code) => hung.push(code),
+	});
+	stuck.prompt();
+	stuck.emit("turn_start");
+	stuck.advance(SUBAGENT_BUDGET_GRACE_MS + 10);
+	expect(hung).toEqual([]);
+	await new Promise((resolve) => setTimeout(resolve, 60));
+	expect(hung).toEqual([BUDGET_EXIT_CODE]);
 });
 
 test("a hard budget steer supersedes the time warning", () => {

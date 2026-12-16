@@ -24,22 +24,38 @@ import { spawnSync } from "node:child_process";
  *   honor `--until` and `--skip-json` (top-level K=V rules, complete lines
  *   become babysit's length markers); `--timestamps` returns
  *   `timestamps[babysitId]` rows `[start, length, ms]` overlapping the range.
+ *   `oldTimestamps: true` rejects `--until` with `--timestamps` (exit 2), as
+ *   babysit did before it allowed the combination.
  * - `run`: `{ code, stderr, record? }` makes `run -d` fail; `record` is
  *   registered first (babysit keeps a record of a command that could not
  *   start).
  * - `waitExit[babysitId]`: exit code a `wait` records before returning.
+ *   `waitHang: true`: a `wait` on a running session without one blocks until
+ *   it is terminated, like babysit's `wait --timeout 0`.
  * - `logDelayMs`: delay before every `log` answer.
+ * - `followOpen: true`: `log --follow` stays open after writing the log, like
+ *   babysit's follower of a running session, until it is terminated; each
+ *   SIGTERM it gets counts in `followStops`.
+ * - `disposition`: `data.disposition` of `prompt` and `steer` responses.
  * - `splitLogAt`: plain `log` output is written in two chunks split at this byte.
  * - `expect`: `{ code, stderr }` result of `expect` (default exit 124), after
- *   `expectDelayMs`.
+ *   `expectDelayMs`. A match with `--json` prints `{matched, offset}`, where
+ *   `offset` is the log end (`expectOffset` overrides it), as babysit reports
+ *   how far it had read.
+ * - `hostDown[host]`: every call for that host fails like a lost tailnet
+ *   connection (exit 255): `true` always, a number for that many more calls.
  * - `hangEvents`: hosts whose `events` never answers (silently dropped SSH).
+ * - `dropEvents`: hosts whose open `events` streams end (a lost connection).
  * - `hosts`: the rows `hosts --json` prints (default []).
  * - `sessionStats`: the data of `get_session_stats` responses to RPC sends.
+ * - `rpcTrailer`: text appended after every RPC response (output an agent
+ *   writes right after answering, such as streaming updates).
  * - `versions[host]`: the babysit version `events` announces in its hello
  *   (default 0.43.0; null sends none, like versions before it).
  * - `hostsError`: `{ code, stderr }` result of `hosts`.
  * - `killDelayMs`, `killResult`: delay of `kill`, and the record it leaves
- *   (default `{ state: 'killed', alive: false }`).
+ *   (default `{ state: 'killed', alive: false }`). `killError`
+ *   (`{ code, stderr }`) makes `kill` fail and leave the record as it is.
  * Every call ends once its parent process is gone (FAKE_NO_PARENT_GUARD=1
  * turns that off, to test the extension's own cleanup).
  * Positional values that start with `-` and are not after `--` are rejected
@@ -71,6 +87,9 @@ if (args[0] === 'activity') {
 }
 const agentEnv = ['PI_BABYSIT_SUBAGENT', 'PI_BABYSIT_REAP_AFTER', 'PI_BABYSIT_TIMEOUT', 'PI_BABYSIT_MAX_COST', 'PI_BABYSIT_MAX_TURNS', 'PI_BABYSIT_MAX_TOOL_CALLS', 'PI_BABYSIT_MAX_USAGE_TOKENS'].filter((name) => process.env[name] !== undefined);
 update((s) => { s.calls.push({ host, args, env: { BABYSIT_SESSION_ID: process.env.BABYSIT_SESSION_ID ?? null, BABYSIT_NAMESPACE: process.env.BABYSIT_NAMESPACE ?? null }, agentEnv }); });
+if (update((s) => { const down = s.hostDown?.[host]; if (typeof down === 'number' && down > 0) s.hostDown[host] = down - 1; return down === true || (typeof down === 'number' && down > 0); })) {
+	console.error('babysit: ' + host + ': connection reset by peer'); process.exit(255);
+}
 const command = args[0];
 const sep = args.indexOf('--');
 const before = sep < 0 ? args : args.slice(0, sep);
@@ -90,6 +109,7 @@ if (['send', 'expect', 'key'].includes(command)) {
 	}
 }
 if (command === 'log') {
+	if (read().oldTimestamps && before.includes('--until') && before.includes('--timestamps')) { console.error("error: the argument '--until <BYTES>' cannot be used with '--timestamps'"); process.exit(2); }
 	const i = before.indexOf('--grep');
 	if (i >= 0 && before[i + 1]?.startsWith('-')) { console.error("error: a value is required for '--grep <GREP>'"); process.exit(2); }
 }
@@ -108,6 +128,7 @@ if (command === 'events') {
 	// Push changes like babysit does, and answer sync barriers.
 	let last = JSON.stringify(sessions());
 	setInterval(() => {
+		if ((read().dropEvents ?? []).includes(host)) process.exit(255);
 		const now = sessions();
 		const text = JSON.stringify(now);
 		if (text === last) return;
@@ -152,6 +173,7 @@ if (command === 'title') process.exit(0);
 if (!session) exit(1, 'error: no such session: ' + id);
 if (command === 'wait') {
 	const code = read().waitExit?.[id];
+	if (session.state === 'running' && code === undefined && read().waitHang) await new Promise(() => {});
 	if (session.state === 'running' && code === undefined) exit(124);
 	if (session.state === 'running') update((s) => Object.assign(s.sessions[host][id], { state: 'exited', alive: false, exit_code: code }));
 	process.exit(0);
@@ -159,6 +181,8 @@ if (command === 'wait') {
 if (command === 'kill') {
 	const delay = read().killDelayMs ?? 0;
 	if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+	const killError = read().killError;
+	if (killError) exit(killError.code, killError.stderr);
 	update((s) => Object.assign(s.sessions[host][id], s.killResult ?? { state: 'killed', alive: false }));
 	console.log(JSON.stringify({ killed: true, confirmed: true }));
 	process.exit(0);
@@ -190,6 +214,11 @@ if (command === 'log') {
 		console.log(JSON.stringify({ text: out, offset: end, done: session.state !== 'running', ...(timestamps ? { timestamps } : {}) }));
 		process.exit(0);
 	}
+	if (before.includes('--follow') && read().followOpen) {
+		process.on('SIGTERM', () => { update((s) => { s.followStops = (s.followStops ?? 0) + 1; }); process.exit(0); });
+		process.stdout.write(bytes.subarray(since));
+		await new Promise(() => {});
+	}
 	if (before.includes('--follow')) { process.stdout.write(bytes.subarray(since), () => process.exit(0)); await new Promise(() => {}); }
 	const split = read().splitLogAt;
 	if (split === undefined) { process.stdout.write(bytes); process.exit(0); }
@@ -208,8 +237,12 @@ if (command === 'expect') {
 	// the patterns pi-babysit uses).
 	const pattern = positionals.at(-1) ?? before.at(-1);
 	const flags = pattern.startsWith('(?m)') ? 'm' : '';
-	const log = Buffer.from(read().logs?.[id] ?? '').subarray(Math.max(0, Number(flagValue('--since') ?? 0) || 0)).toString();
-	exit(new RegExp(flags ? pattern.slice(4) : pattern, flags).test(log) ? 0 : 124);
+	const all = Buffer.from(read().logs?.[id] ?? '');
+	const log = all.subarray(Math.max(0, Number(flagValue('--since') ?? 0) || 0)).toString();
+	const match = new RegExp(flags ? pattern.slice(4) : pattern, flags).exec(log);
+	if (!match) exit(124);
+	console.log(before.includes('--json') ? JSON.stringify({ matched: match[0], offset: read().expectOffset ?? all.length }) : match[0]);
+	process.exit(0);
 }
 if (command === 'send' || command === 'key') {
 	// An RPC command (a JSON object with a type) gets pi's response appended
@@ -220,8 +253,8 @@ if (command === 'send' || command === 'key') {
 	const offset = update((s) => {
 		const current = s.logs?.[id] ?? '';
 		if (rpc && typeof rpc.type === 'string') {
-			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}), ...(rpc.type === 'get_session_stats' && s.sessionStats ? { data: s.sessionStats } : {}) };
-			(s.logs ??= {})[id] = current + JSON.stringify(response) + '\\n';
+			const response = { ...(rpc.id ? { id: rpc.id } : {}), type: 'response', command: rpc.type, success: true, ...(rpc.type === 'get_state' ? { data: { isStreaming: s.streaming ?? false, model: { id: 'fake-model' } } } : {}), ...(rpc.type === 'get_session_stats' && s.sessionStats ? { data: s.sessionStats } : {}), ...((rpc.type === 'prompt' || rpc.type === 'steer') && s.disposition ? { data: { disposition: s.disposition } } : {}) };
+			(s.logs ??= {})[id] = current + JSON.stringify(response) + '\\n' + (s.rpcTrailer ?? '');
 		}
 		return Buffer.byteLength(current);
 	});
