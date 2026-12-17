@@ -3611,8 +3611,6 @@ dependencies = [
 [[package]]
 name = "ts_netstack_smoltcp"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6680a0ee790ac59b012a96386855b4a1770ffd80fce1d666bdb7737419025659"
 dependencies = [
  "bytes",
  "flume",
