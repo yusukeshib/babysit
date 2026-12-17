@@ -265,7 +265,7 @@ test("a late task whose prompt lacks the time note is told the remaining time at
 		message: {
 			customType: LIMIT_MESSAGE_TYPE,
 			content: "Time check: about 1m00s remain before this worker is stopped at 1970-01-01T00:10:00Z. Finish now, or give your final answer and state what remains unfinished.",
-			display: true,
+			display: false,
 			details: { limit: "time" },
 		},
 	});

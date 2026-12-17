@@ -272,7 +272,7 @@ export function installSelfLimits(
 		deps.onSteer?.(LIMIT_MESSAGE_TYPE);
 		try {
 			pi.sendMessage(
-				{ customType: LIMIT_MESSAGE_TYPE, content: text, display: true, details: { limit: kind, ...(reason ? { reason } : {}) } },
+				{ customType: LIMIT_MESSAGE_TYPE, content: text, display: false, details: { limit: kind, ...(reason ? { reason } : {}) } },
 				{ deliverAs: "steer" },
 			);
 		} catch {
@@ -358,7 +358,7 @@ export function installSelfLimits(
 				message: {
 					customType: LIMIT_MESSAGE_TYPE,
 					content: subagentTimeWarning(deadlineAt, at),
-					display: true,
+					display: false,
 					details: { limit: "time" satisfies LimitKind },
 				},
 			};

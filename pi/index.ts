@@ -2180,7 +2180,7 @@ export interface ProcessCompletionNotice {
 interface ProcessCompletionMessage {
 	customType: "pi-babysit-process-end";
 	content: string;
-	display: true;
+	display: false;
 	details: {
 		id?: string;
 		exitCode?: number | null;
@@ -2319,7 +2319,7 @@ export function buildProcessCompletionMessage(
 	return {
 		customType: "pi-babysit-process-end",
 		content,
-		display: true,
+		display: false,
 		details: {
 			id: single?.id,
 			exitCode: single?.exitCode,
@@ -5870,7 +5870,7 @@ export default function (pi: ExtensionAPI) {
 					`${deliverable.length === 1 ? "An agent you started or messaged has" : `${deliverable.length} agents you started or messaged have`} settled:\n` +
 					deliverable.map(line).join("\n") +
 					"\nRead an answer with babysit_wait { description, id } if you need it.",
-				display: true,
+				display: false,
 				details: { subagents: deliverable.map(({ id, state, description }) => ({ id, state, description })) },
 			},
 			{ triggerTurn: true, deliverAs: "steer" },
