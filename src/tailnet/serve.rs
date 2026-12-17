@@ -604,8 +604,7 @@ async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
         Ok(Err(_)) | Err(_) => None,
     };
     let answered = health::control_heard(last, Instant::now());
-    if answered
-        && let Ok(Ok(node)) = tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await
+    if answered && let Ok(Ok(node)) = tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await
     {
         *shared.self_node.lock().unwrap() = Some(node);
     }
@@ -1214,7 +1213,13 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
             frame::write_line(&mut stream, &hosts).await
         }
         LocalRequest::Exec { peer } => {
-            let remote = match dial(shared, &peer).await {
+            let Some(dialed) = unless_closed(&stream, dial(shared, &peer)).await else {
+                log(format!(
+                    "dial to {peer} abandoned: the local client went away"
+                ));
+                return Ok(());
+            };
+            let remote = match dialed {
                 Ok(remote) => remote,
                 Err(error) => {
                     let reply = ExecReply {
@@ -1235,6 +1240,27 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
             relay(stream, remote).await;
             Ok(())
         }
+    }
+}
+
+/// Run `work` unless the local client closes `stream` first; then drop
+/// `work` and return `None`. A client sends nothing while it waits for its
+/// answer, so the socket turns readable only when the client is gone (for
+/// example after its own timeout). Dropping a dial also drops its pending
+/// connect, so the peer is not left with a connection nobody uses.
+async fn unless_closed<T>(
+    stream: &UnixStream,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let closed = async {
+        match stream.ready(tokio::io::Interest::READABLE).await {
+            Ok(ready) if !ready.is_read_closed() => std::future::pending().await,
+            _ => {}
+        }
+    };
+    tokio::select! {
+        output = work => Some(output),
+        () = closed => None,
     }
 }
 
@@ -1552,6 +1578,48 @@ fn raise_open_file_limit() {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Sets its flag when dropped.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A dial whose local client gave up is dropped (with its pending
+    /// connect) instead of running to completion for nobody.
+    #[tokio::test]
+    async fn work_is_dropped_when_the_local_client_leaves() {
+        let (serve_end, client_end) = UnixStream::pair().unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let work = async move {
+            let _flag = flag;
+            std::future::pending::<()>().await
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(client_end);
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), unless_closed(&serve_end, work))
+            .await
+            .expect("the work outlived its client");
+        assert!(result.is_none());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// While the client waits, the work runs to completion.
+    #[tokio::test]
+    async fn work_completes_while_the_local_client_waits() {
+        let (serve_end, _client_end) = UnixStream::pair().unwrap();
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            7
+        };
+        assert_eq!(unless_closed(&serve_end, work).await, Some(7));
+    }
 
     #[test]
     fn state_dir_is_prepared_on_a_fresh_root() {
