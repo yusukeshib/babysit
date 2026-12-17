@@ -80,6 +80,7 @@ tailscale = { path = "vendor/tailscale/tailscale" }
 ts_control = { path = "vendor/tailscale/ts_control" }
 ts_dataplane = { path = "vendor/tailscale/ts_dataplane" }
 ts_derp = { path = "vendor/tailscale/ts_derp" }
+ts_netstack_smoltcp = { path = "vendor/tailscale/ts_netstack_smoltcp" }
 ts_runtime = { path = "vendor/tailscale/ts_runtime" }
 ts_tunnel = { path = "vendor/tailscale/ts_tunnel" }
 # tailscale-rs's actor library, patched (see patches/kameo/).

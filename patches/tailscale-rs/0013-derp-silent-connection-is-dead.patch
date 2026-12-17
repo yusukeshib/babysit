@@ -1,0 +1,422 @@
+ts_derp, ts_runtime: treat a silent DERP connection as dead
+
+Client::recv_one waited for the next frame with no deadline (the KeepAlive
+timer was a TODO), and the runner dialed a region with no bound. When the
+path to a DERP server died without a reset (seen after a Mac rebooted: the
+home region's connection went quiet about a minute after it was opened and
+nothing noticed it for nine minutes, until serve was restarted by hand),
+the connection looked open forever and peers could not reach the node
+through its home region.
+
+The server sends a KeepAlive at least every 60 s (frame::KEEP_ALIVE). A
+client now counts its connection dead once no frame at all has arrived for
+SILENCE_LIMIT (two keepalives, 120 s): reads and writes then fail with
+TimedOut. The deadline runs from the last frame, so a select loop that
+drops and restarts the receive does not reset it. The runner bounds
+dialing and the handshake at 30 s. Both errors take patch 0011's
+reconnect path (the home region reconnects at once).
+
+diff --git a/ts_derp/Cargo.toml b/ts_derp/Cargo.toml
+index de5ea74..cf7bdec 100644
+--- a/ts_derp/Cargo.toml
++++ b/ts_derp/Cargo.toml
+@@ -81,6 +81,7 @@ version = "1"
+ features = [
+     "rt-multi-thread",
+     "macros",
++    "time",
+ ]
+ default-features = false
+ 
+diff --git a/ts_derp/src/client.rs b/ts_derp/src/client.rs
+index aafe4a0..ab67caa 100644
+--- a/ts_derp/src/client.rs
++++ b/ts_derp/src/client.rs
+@@ -1,10 +1,11 @@
+-use core::fmt;
++use core::{fmt, time::Duration};
+ 
+ use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
+ use futures::{SinkExt, StreamExt};
+ use tokio::{
+     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
+     sync::Mutex,
++    time::Instant,
+ };
+ use tokio_util::codec::{FramedRead, FramedWrite};
+ use ts_http_util::Client as _;
+@@ -23,10 +24,22 @@ type DefaultIo = ts_http_util::Upgraded;
+ /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
+ pub type DefaultClient = Client<DefaultIo>;
+ 
++/// How long a connection may go without a frame from the server before it counts as dead.
++///
++/// The server sends a [`KeepAlive`](frame::KeepAlive) at least every
++/// [`KEEP_ALIVE`](frame::KEEP_ALIVE) seconds, so this is two missed keepalives. Without it, a
++/// connection whose path died silently (no reset, e.g. after the network changed under a
++/// NAT) looked open forever, and peers could no longer reach this node through the server.
++pub const SILENCE_LIMIT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
++
+ /// Single-region DERP client.
+ pub struct Client<Io> {
+     read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
+     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
++    /// When the last frame arrived from the server.
++    last_frame: std::sync::Mutex<Instant>,
++    /// See [`SILENCE_LIMIT`].
++    silence_limit: Duration,
+ }
+ 
+ /// Establish and upgrade a http connection to the derp region.
+@@ -114,10 +127,38 @@ where
+         let info = decrypt_server_info(node_keypair, sk, si, payload)?;
+         tracing::trace!(server_info = ?info);
+ 
+-        Ok(Self {
+-            read_conn: Mutex::new(fr),
+-            write_conn: Mutex::new(fw),
+-        })
++        Ok(Self::from_framed(fr, fw, SILENCE_LIMIT))
++    }
++
++    fn from_framed(
++        read_conn: FramedRead<ReadHalf<Io>, frame::Codec>,
++        write_conn: FramedWrite<WriteHalf<Io>, frame::Codec>,
++        silence_limit: Duration,
++    ) -> Self {
++        Self {
++            read_conn: Mutex::new(read_conn),
++            write_conn: Mutex::new(write_conn),
++            last_frame: std::sync::Mutex::new(Instant::now()),
++            silence_limit,
++        }
++    }
++
++    /// When the connection counts as dead unless a frame arrives first. Reads and writes
++    /// both end with an error then: a write blocked on a dead connection would otherwise
++    /// hold its caller as long as the kernel keeps retransmitting.
++    fn deadline(&self) -> Instant {
++        *self.last_frame.lock().unwrap() + self.silence_limit
++    }
++
++    fn silent(&self) -> Error {
++        std::io::Error::new(
++            std::io::ErrorKind::TimedOut,
++            format!(
++                "no frame from the derp server for {}s",
++                self.silence_limit.as_secs_f32()
++            ),
++        )
++        .into()
+     }
+ 
+     /// Send a message to a nodekey on the derp server.
+@@ -142,10 +183,12 @@ where
+     ) -> Result<(), Error> {
+         let raw = RawFrame::from_body(frame, additional_payload.len())?;
+ 
+-        {
++        tokio::time::timeout_at(self.deadline(), async {
+             let mut wr = self.write_conn.lock().await;
+-            wr.send((raw, additional_payload)).await?;
+-        }
++            wr.send((raw, additional_payload)).await
++        })
++        .await
++        .map_err(|_| self.silent())??;
+ 
+         Ok(())
+     }
+@@ -159,12 +202,18 @@ where
+         // for data messages.
+ 
+         loop {
+-            let frame = {
++            // The deadline does not restart when a caller drops this future and calls again
++            // (as a select loop does whenever it sends).
++            let frame = tokio::time::timeout_at(self.deadline(), async {
+                 let mut r = self.read_conn.lock().await;
+-                r.next().await.ok_or_else(|| {
+-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
+-                })??
+-            };
++                r.next().await
++            })
++            .await
++            .map_err(|_| self.silent())?
++            .ok_or_else(|| {
++                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
++            })??;
++            *self.last_frame.lock().unwrap() = Instant::now();
+             let frame = frame.get();
+ 
+             match frame.header.typ {
+@@ -172,8 +221,7 @@ where
+                 // TODO (dylan): handle other data message types (ForwardPacket, etc)
+                 #[allow(deprecated)]
+                 FrameType::KeepAlive => {
+-                    // TODO (dylan): do we need to do anything on KeepAlive other than reset a timer?
+-                    // TODO (dylan): handle KeepAlive timer
++                    // Every frame resets the deadline above.
+                     tracing::trace!("received KeepAlive frame");
+                 }
+                 FrameType::Ping => {
+@@ -323,3 +371,96 @@ where
+             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+     }
+ }
++
++#[cfg(test)]
++mod test {
++    use std::time::Duration;
++
++    use tokio::io::DuplexStream;
++
++    use super::*;
++
++    /// A client over `io` without the handshake. The far end of `io` speaks the same framing,
++    /// so a second one plays the server.
++    fn over(io: DuplexStream, silence_limit: Duration) -> Client<DuplexStream> {
++        let (read, write) = tokio::io::split(io);
++        Client::from_framed(
++            FramedRead::new(read, frame::Codec),
++            FramedWrite::new(write, frame::Codec),
++            silence_limit,
++        )
++    }
++
++    fn timed_out(result: Result<impl fmt::Debug, Error>) -> bool {
++        matches!(result, Err(Error::IoFailure(e)) if e.kind() == std::io::ErrorKind::TimedOut)
++    }
++
++    /// A server that stops sending (a path that died without a reset) fails the receive
++    /// once the silence limit has passed, instead of leaving it waiting forever.
++    #[tokio::test]
++    async fn recv_fails_when_the_server_goes_silent() {
++        let (ours, theirs) = tokio::io::duplex(1 << 16);
++        let client = over(ours, Duration::from_millis(200));
++        let _server = theirs;
++
++        let result = tokio::time::timeout(Duration::from_secs(5), client.recv_one())
++            .await
++            .expect("recv_one did not give up on a silent server");
++        assert!(timed_out(result));
++    }
++
++    /// Keepalives keep a connection without traffic alive, and the limit counts from the
++    /// last frame, also across receive calls that a caller dropped.
++    #[tokio::test]
++    async fn keepalives_keep_a_quiet_connection_alive() {
++        let (ours, theirs) = tokio::io::duplex(1 << 16);
++        let client = over(ours, Duration::from_millis(300));
++        let server = over(theirs, Duration::from_secs(60));
++        let peer = NodeKeyPair::random().public;
++
++        tokio::spawn(async move {
++            for _ in 0..10 {
++                tokio::time::sleep(Duration::from_millis(100)).await;
++                #[allow(deprecated)]
++                server.send_frame(&frame::KeepAlive).await.unwrap();
++            }
++            server
++                .send_frame_with_extra(&frame::RecvPacket { src: peer }, b"hello")
++                .await
++                .unwrap();
++            // Stay connected until the client is done.
++            tokio::time::sleep(Duration::from_secs(5)).await;
++        });
++
++        // A receive that a select loop drops does not restart the limit.
++        assert!(
++            tokio::time::timeout(Duration::from_millis(150), client.recv_one())
++                .await
++                .is_err()
++        );
++        let (src, packet) = tokio::time::timeout(Duration::from_secs(5), client.recv_one())
++            .await
++            .expect("recv_one hung")
++            .expect("a connection with keepalives counted as dead");
++        assert_eq!(src, peer);
++        assert_eq!(packet.as_ref(), b"hello");
++    }
++
++    /// A write that cannot complete because the server stopped reading fails once nothing
++    /// has arrived for the silence limit.
++    #[tokio::test]
++    async fn send_fails_when_the_server_goes_silent() {
++        let (ours, theirs) = tokio::io::duplex(64);
++        let client = over(ours, Duration::from_millis(200));
++        let _server = theirs;
++        let peer = NodeKeyPair::random().public;
++
++        let result = tokio::time::timeout(
++            Duration::from_secs(5),
++            client.send_one(peer, &[0; 4096]),
++        )
++        .await
++        .expect("send_one did not give up on a silent server");
++        assert!(timed_out(result));
++    }
++}
+diff --git a/ts_runtime/src/multiderp/uniderp.rs b/ts_runtime/src/multiderp/uniderp.rs
+index 1331a53..a3b3f6c 100644
+--- a/ts_runtime/src/multiderp/uniderp.rs
++++ b/ts_runtime/src/multiderp/uniderp.rs
+@@ -101,6 +101,7 @@ impl kameo::Actor for Uniderp {
+             to_dataplane,
+             keys: args.env.keys.node_keys.clone(),
+             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
++            connect_timeout: CONNECT_TIMEOUT,
+         };
+ 
+         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
+@@ -224,6 +225,8 @@ struct Runner {
+     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
+     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
+     keys: NodeKeyPair,
++    /// [`CONNECT_TIMEOUT`], shorter in tests.
++    connect_timeout: Duration,
+ }
+ 
+ /// What [`Runner::wait_for_activity`] waited for.
+@@ -250,6 +253,10 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+ /// Reconnect delays double up to this.
+ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+ 
++/// Bound on dialing a region's server and the DERP handshake. A server that accepts the TCP
++/// connection but never answers (or a path that dies meanwhile) held the runner forever.
++const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
++
+ /// Capped exponential backoff between failed DERP connections.
+ #[derive(Default)]
+ struct RetryDelay(Option<Duration>);
+@@ -370,7 +377,17 @@ impl Runner {
+     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
+         tracing::trace!("establishing derp connection");
+ 
+-        let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
++        let transport = tokio::time::timeout(
++            self.connect_timeout,
++            ts_derp::DefaultClient::connect(&self.region.servers, &self.keys),
++        )
++        .await
++        .map_err(|_| {
++            std::io::Error::new(
++                std::io::ErrorKind::TimedOut,
++                "connecting to the derp server timed out",
++            )
++        })??;
+ 
+         if let Some((info, pending)) = pending {
+             tracing::trace!("sending queued packet");
+@@ -467,10 +484,9 @@ mod test {
+         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
+     }
+ 
+-    /// A home region whose server drops every connection: the runner keeps reconnecting (it used
+-    /// to stop for good after the first error) and ends once the dataplane closes its queue.
+-    #[tokio::test]
+-    async fn runner_reconnects_after_errors_until_the_queue_closes() {
++    /// A local TCP server for one DERP region that counts its connections. It drops each one
++    /// at once, or with `hold` keeps it open without ever answering.
++    async fn server(hold: bool) -> (u16, Arc<AtomicUsize>) {
+         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+             .await
+             .unwrap();
+@@ -479,18 +495,29 @@ mod test {
+         tokio::spawn({
+             let accepts = accepts.clone();
+             async move {
++                let mut held = Vec::new();
+                 loop {
+                     let (conn, _) = listener.accept().await.unwrap();
+                     accepts.fetch_add(1, Ordering::SeqCst);
+-                    drop(conn);
++                    if hold {
++                        held.push(conn);
++                    }
+                 }
+             }
+         });
++        (port, accepts)
++    }
+ 
+-        let (_home_tx, home_derp_rx) = watch::channel(true);
++    /// A runner for the home region served on `port`, the sender of its queue, and the sender
++    /// of its home-region flag (a dropped one would make the runner spin).
++    fn home_runner(
++        port: u16,
++        connect_timeout: Duration,
++    ) -> (Runner, Tx<ToUnderlay>, watch::Sender<bool>) {
++        let (home_tx, home_derp_rx) = watch::channel(true);
+         let (to_dataplane, _from_runner) = tokio::sync::mpsc::unbounded_channel();
+         let (to_runner, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+-        let mut runner = Runner {
++        let runner = Runner {
+             region_id: RegionId(NonZeroU32::new(1).unwrap()),
+             region: DerpRegion {
+                 info: RegionInfo {
+@@ -517,17 +544,36 @@ mod test {
+             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+             peer_db: Arc::new(RwLock::new(None)),
+             keys: NodeKeyPair::random(),
++            connect_timeout,
+         };
+-        let run = tokio::spawn(async move { runner.run().await });
++        (runner, to_runner, home_tx)
++    }
+ 
+-        // The first attempt is immediate, the second after FIRST_RETRY_DELAY.
++    async fn wait_for_accepts(accepts: &AtomicUsize, n: usize, what: &str) {
+         tokio::time::timeout(Duration::from_secs(10), async {
+-            while accepts.load(Ordering::SeqCst) < 2 {
++            while accepts.load(Ordering::SeqCst) < n {
+                 tokio::time::sleep(Duration::from_millis(20)).await;
+             }
+         })
+         .await
+-        .expect("the runner did not reconnect after a failed connection");
++        .unwrap_or_else(|_| panic!("{what}"));
++    }
++
++    /// A home region whose server drops every connection: the runner keeps reconnecting (it used
++    /// to stop for good after the first error) and ends once the dataplane closes its queue.
++    #[tokio::test]
++    async fn runner_reconnects_after_errors_until_the_queue_closes() {
++        let (port, accepts) = server(false).await;
++        let (mut runner, to_runner, _home_tx) = home_runner(port, CONNECT_TIMEOUT);
++        let run = tokio::spawn(async move { runner.run().await });
++
++        // The first attempt is immediate, the second after FIRST_RETRY_DELAY.
++        wait_for_accepts(
++            &accepts,
++            2,
++            "the runner did not reconnect after a failed connection",
++        )
++        .await;
+         assert!(!run.is_finished());
+ 
+         drop(to_runner);
+@@ -536,4 +582,22 @@ mod test {
+             .expect("the runner did not stop after its queue closed")
+             .unwrap();
+     }
++
++    /// A server that accepts the connection and then says nothing: the runner gives up on it
++    /// after the connect timeout and connects again (it used to wait forever).
++    #[tokio::test]
++    async fn runner_reconnects_when_the_server_goes_silent() {
++        let (port, accepts) = server(true).await;
++        let (mut runner, _to_runner, _home_tx) = home_runner(port, Duration::from_millis(200));
++        let run = tokio::spawn(async move { runner.run().await });
++
++        wait_for_accepts(
++            &accepts,
++            2,
++            "the runner did not reconnect after a server went silent",
++        )
++        .await;
++        assert!(!run.is_finished());
++        run.abort();
++    }
+ }

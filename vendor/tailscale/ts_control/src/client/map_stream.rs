@@ -99,27 +99,46 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
 }
 
+/// How long a streaming map request may go without a map response before the stream counts
+/// as dead. Control sends a keepalive response about once a minute on a stream that asked for
+/// them (as [`MapRequestBuilder::as_stream`](crate::MapRequestBuilder::as_stream) does); the
+/// Go client gives up after the same 120 s. Without it, a stream whose path died silently
+/// looked open forever and the node never reconnected to control.
+pub const MAP_RESPONSE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(120);
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
+///
+/// The stream ends when a response does not arrive within [`MAP_RESPONSE_TIMEOUT`] of the
+/// previous one.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
-    futures_util::stream::unfold(reader, async |mut reader| {
-        let msg_len = reader
-            .read_u32_le()
-            .await
-            .inspect_err(|e| {
+    map_stream_within(reader, MAP_RESPONSE_TIMEOUT)
+}
+
+fn map_stream_within(
+    reader: impl AsyncRead + Unpin,
+    limit: core::time::Duration,
+) -> impl Stream<Item = StateUpdate> {
+    futures_util::stream::unfold((reader, limit), async |(mut reader, limit)| {
+        let read = async {
+            let msg_len = reader.read_u32_le().await.inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap length");
-            })
-            .ok()?;
+            })?;
 
-        let mut buf = PacketMut::new(msg_len as usize);
-        tracing::trace!(?msg_len, "reading netmap");
+            let mut buf = PacketMut::new(msg_len as usize);
+            tracing::trace!(?msg_len, "reading netmap");
 
-        reader
-            .read_exact(buf.as_mut())
-            .await
-            .inspect_err(|e| {
+            reader.read_exact(buf.as_mut()).await.inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap");
-            })
-            .ok()?;
+            })?;
+            Ok::<_, std::io::Error>((msg_len, buf))
+        };
+        let (msg_len, buf) = match tokio::time::timeout(limit, read).await {
+            Ok(read) => read.ok()?,
+            Err(_) => {
+                tracing::error!(?limit, "no map response from control in time; ending the stream");
+                return None;
+            }
+        };
 
         let map_response: MapResponse = serde_json::from_slice(buf.as_ref())
             .inspect_err(|e| {
@@ -213,7 +232,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 }),
                 dial_plan: map_response.control_dial_plan.map(Into::into),
             },
-            reader,
+            (reader, limit),
         ))
     })
 }
@@ -277,4 +296,48 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[cfg(test)]
+mod test {
+    use core::time::Duration;
+
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    async fn send(server: &mut tokio::io::DuplexStream, body: &[u8]) {
+        server.write_u32_le(body.len() as u32).await.unwrap();
+        server.write_all(body).await.unwrap();
+    }
+
+    /// Keepalive responses keep the stream going; once control goes silent it ends, so the
+    /// control runner reconnects.
+    #[tokio::test]
+    async fn the_stream_ends_when_control_goes_silent() {
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let stream = map_stream_within(client, Duration::from_millis(300));
+        tokio::pin!(stream);
+
+        let keepalives = tokio::spawn(async move {
+            for _ in 0..5 {
+                send(&mut server, br#"{"KeepAlive":true}"#).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // Silent from here on, without closing the connection.
+            server
+        });
+        for _ in 0..5 {
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .expect("the stream ended while keepalives arrived");
+        }
+        let _server = keepalives.await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream did not end after control went silent");
+        assert!(end.is_none());
+    }
 }

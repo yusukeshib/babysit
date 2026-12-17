@@ -91,7 +91,12 @@ const RESTART_DELAY: Duration = Duration::from_secs(3);
 const MIN_UPTIME_BEFORE_REBUILD: Duration = Duration::from_secs(30);
 /// Connection timeouts rebuild the node at most once per this window.
 const CONNECT_TIMEOUT_REBUILD_WINDOW: Duration = Duration::from_secs(120);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a dial may take to connect to the peer. Longer than the
+/// tailnet runtime's new-handshake timeout (15 s, patch 0004) plus a round
+/// trip: after a peer restarts, the first packets go to its old session and
+/// are dropped until that timeout starts a new handshake, so a 15-second
+/// bound failed nearly every first dial to a restarted peer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long an accepted connection may wait for the peer lookup that
 /// authorizes it.
 const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -582,24 +587,27 @@ async fn runtime_answers(device: &Device) -> Result<()> {
 }
 
 /// The periodic health check of a listening node: the runtime must answer
-/// ([`runtime_answers`]), and control must answer this node's own lookup.
+/// ([`runtime_answers`]), and control must have sent this node a map
+/// response recently ([`control_heard`]).
 ///
-/// The self node comes from control's connection: when control drops it
-/// (it does so for every node at once now and then), the runtime's control
-/// actor starts again and the lookup waits (or fails while that actor is
-/// being replaced) until it has reconnected, while the runtime and its
-/// connections to peers keep working. That is no reason to rebuild the node,
-/// which could not get back on the tailnet before control answers anyway;
-/// only a lookup that keeps failing for [`CONTROL_GRACE`] is.
+/// The self node lookup does not tell: the runtime answers it from a cache
+/// that outlives a dead control connection. When control drops the
+/// connection (it does so for every node at once now and then), or its path
+/// dies silently, the runtime's control actor starts again and reconnects,
+/// while the runtime and its connections to peers keep working. That is no
+/// reason to rebuild the node, which could not get back on the tailnet
+/// before control answers anyway; only silence for [`CONTROL_GRACE`] is.
 async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
     runtime_answers(device).await?;
-    let answered = match tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await {
-        Ok(Ok(node)) => {
-            *shared.self_node.lock().unwrap() = Some(node);
-            true
-        }
-        Ok(Err(_)) | Err(_) => false,
+    let last = match tokio::time::timeout(LOOKUP_TIMEOUT, device.last_map_response()).await {
+        Ok(Ok(last)) => last,
+        Ok(Err(_)) | Err(_) => None,
     };
+    let answered = health::control_heard(last, Instant::now());
+    if answered && let Ok(Ok(node)) = tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await
+    {
+        *shared.self_node.lock().unwrap() = Some(node);
+    }
     let verdict = shared
         .control
         .lock()
@@ -608,7 +616,8 @@ async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
     match verdict {
         ControlVerdict::Fine => {}
         ControlVerdict::Unanswered => log(format!(
-            "control does not answer this node's lookup; keeping the node (connections to known peers keep working) for up to {}s",
+            "control has sent this node nothing for over {}s; keeping the node (connections to known peers keep working) for up to {}s while it reconnects",
+            health::CONTROL_SILENCE.as_secs(),
             CONTROL_GRACE.as_secs()
         )),
         ControlVerdict::Recovered { for_ } => {
@@ -616,7 +625,7 @@ async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
         }
         ControlVerdict::Rebuild { for_ } => {
             bail!(
-                "control did not answer this node's lookup for {}s",
+                "control has sent this node nothing for another {}s",
                 for_.as_secs()
             )
         }
@@ -680,8 +689,8 @@ const HOSTS_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 /// at hand.
 const STATUS_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client waits for serve's answer to `exec`: a dial answers
-/// within 18 seconds (see [`PEER_LOOKUP_TIMEOUT`]).
-const EXEC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+/// within 28 seconds (see [`PEER_LOOKUP_TIMEOUT`]).
+const EXEC_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Send `request` to the local serve and read its one-line answer, within
 /// `limit` (a wedged serve, the case self-healing is for, never answers).
@@ -1204,7 +1213,13 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
             frame::write_line(&mut stream, &hosts).await
         }
         LocalRequest::Exec { peer } => {
-            let remote = match dial(shared, &peer).await {
+            let Some(dialed) = unless_closed(&stream, dial(shared, &peer)).await else {
+                log(format!(
+                    "dial to {peer} abandoned: the local client went away"
+                ));
+                return Ok(());
+            };
+            let remote = match dialed {
                 Ok(remote) => remote,
                 Err(error) => {
                     let reply = ExecReply {
@@ -1225,6 +1240,27 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
             relay(stream, remote).await;
             Ok(())
         }
+    }
+}
+
+/// Run `work` unless the local client closes `stream` first; then drop
+/// `work` and return `None`. A client sends nothing while it waits for its
+/// answer, so the socket turns readable only when the client is gone (for
+/// example after its own timeout). Dropping a dial also drops its pending
+/// connect, so the peer is not left with a connection nobody uses.
+async fn unless_closed<T>(
+    stream: &UnixStream,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let closed = async {
+        match stream.ready(tokio::io::Interest::READABLE).await {
+            Ok(ready) if !ready.is_read_closed() => std::future::pending().await,
+            _ => {}
+        }
+    };
+    tokio::select! {
+        output = work => Some(output),
+        () = closed => None,
     }
 }
 
@@ -1253,8 +1289,8 @@ where
 }
 
 /// How long a dial may take to find the peer. With [`CONNECT_TIMEOUT`], a
-/// dial answers the client within 18 seconds, before `remote::verify` and
-/// `remote::capture` give up on the transport (20 seconds), so their
+/// dial answers the client within 28 seconds, before `remote::verify` and
+/// `remote::capture` give up on the transport (30 seconds), so their
 /// callers see why the dial failed.
 const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -1542,6 +1578,48 @@ fn raise_open_file_limit() {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Sets its flag when dropped.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A dial whose local client gave up is dropped (with its pending
+    /// connect) instead of running to completion for nobody.
+    #[tokio::test]
+    async fn work_is_dropped_when_the_local_client_leaves() {
+        let (serve_end, client_end) = UnixStream::pair().unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let work = async move {
+            let _flag = flag;
+            std::future::pending::<()>().await
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(client_end);
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), unless_closed(&serve_end, work))
+            .await
+            .expect("the work outlived its client");
+        assert!(result.is_none());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// While the client waits, the work runs to completion.
+    #[tokio::test]
+    async fn work_completes_while_the_local_client_waits() {
+        let (serve_end, _client_end) = UnixStream::pair().unwrap();
+        let work = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            7
+        };
+        assert_eq!(unless_closed(&serve_end, work).await, Some(7));
+    }
 
     #[test]
     fn state_dir_is_prepared_on_a_fresh_root() {

@@ -1,0 +1,202 @@
+ts_netstack_smoltcp: abort the socket of a connect whose caller gave up
+
+A TCP connect creates its socket at once and answers only when the socket
+is established or reset. When the caller dropped the request first (as a
+timeout around Device::tcp_connect does), process_one_cmd dropped the
+pending command but left the socket in the socket set. The socket kept
+retransmitting its SYN and, once the peer became reachable, completed a
+handshake nobody used: the peer accepted a connection that never sent a
+byte (babysit serve: "timed out waiting for the exec header", from every
+peer that had tried to reach a restarted Mac), and the socket stayed in
+the dialing node's netstack for good.
+
+A pending connect owns its socket until it answers, so when its caller is
+gone the socket is now aborted (the peer gets a reset) and dropped once
+closed. The same holds for a Connected or Accepted answer that can no
+longer be delivered because the caller left in between.
+
+diff --git a/ts_netstack_smoltcp/src/netcore/mod.rs b/ts_netstack_smoltcp/src/netcore/mod.rs
+index 91ba506..eed1d36 100644
+--- a/ts_netstack_smoltcp/src/netcore/mod.rs
++++ b/ts_netstack_smoltcp/src/netcore/mod.rs
+@@ -200,6 +200,16 @@ impl Netstack {
+     ) {
+         if resp.is_disconnected() && !complete_if_channel_dropped {
+             tracing::trace!("caller channel dropped, bail");
++
++            // A pending connect owns its socket until it answers: nobody else knows the
++            // handle, so abort the socket rather than leave it retransmitting its SYN and
++            // completing a handshake nobody uses.
++            if let (Command::TcpStream(tcp::stream::Command::Connect { .. }), Some(handle)) =
++                (&command, handle)
++            {
++                tracing::debug!(?handle, "connect abandoned by its caller, aborting");
++                self.abort_tcp(handle);
++            }
+             return;
+         }
+ 
+@@ -228,11 +238,30 @@ impl Netstack {
+ 
+                 if let Err(resp) = resp.send(otherwise) {
+                     tracing::debug!(resp = ?resp.0, "response channel closed");
++
++                    // The caller left between the check above and now: a new connection it
++                    // would have owned has no owner.
++                    match resp.0 {
++                        Response::TcpStream(tcp::stream::Response::Connected { handle })
++                        | Response::TcpListen(tcp::listen::Response::Accepted { handle, .. }) => {
++                            self.abort_tcp(handle);
++                        }
++                        _ => {}
++                    }
+                 }
+             }
+         }
+     }
+ 
++    /// Abort the TCP connection of `handle` (the peer gets a reset) and drop its socket once
++    /// closed.
++    fn abort_tcp(&mut self, handle: SocketHandle) {
++        self.socket_set
++            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
++            .abort();
++        self.pending_tcp_closes.push(handle);
++    }
++
+     /// Poll the lower device to send and receive packets, and attempt to complete any
+     /// blocked socket commands.
+     ///
+@@ -639,3 +668,132 @@ fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N
+ 
+     true
+ }
++
++#[cfg(test)]
++mod test {
++    use core::net::{Ipv4Addr, SocketAddr};
++
++    use smoltcp::{phy::Medium, socket::tcp, time::Duration};
++
++    use super::*;
++    use crate::netcore::command::tcp::{listen, stream};
++
++    fn stack(ip: Ipv4Addr) -> Netstack {
++        let mut stack = Netstack::new(Config::default(), smoltcp::time::Instant::ZERO);
++        assert!(stack.direct_set_ips([ip.into()]));
++        stack
++    }
++
++    fn dev(pipe: Pipe) -> PipeDev {
++        PipeDev {
++            pipe,
++            medium: Medium::Ip,
++            mtu: 1500,
++        }
++    }
++
++    /// Process `command` on `stack` and return the receiver of its response.
++    fn request(
++        stack: &mut Netstack,
++        command: impl Into<Command>,
++    ) -> flume::Receiver<Response> {
++        let (resp, rx) = flume::bounded(1);
++        stack.process_one_cmd(Request {
++            handle: None,
++            command: command.into(),
++            resp,
++            complete_if_channel_dropped: false,
++        });
++        rx
++    }
++
++    /// Let both stacks send and receive at `now`; packets in either direction are lost while
++    /// the path is down.
++    fn exchange(
++        (a, a_dev): (&mut Netstack, &mut PipeDev),
++        (b, b_dev): (&mut Netstack, &mut PipeDev),
++        now: smoltcp::time::Instant,
++        path_up: bool,
++    ) {
++        for _ in 0..3 {
++            a.poll_device_io(now, a_dev);
++            if !path_up {
++                b_dev.pipe.rx.drain();
++            }
++            b.poll_device_io(now, b_dev);
++            if !path_up {
++                a_dev.pipe.rx.drain();
++            }
++        }
++    }
++
++    /// A connect whose caller gave up (e.g. a timeout around it) while the peer was
++    /// unreachable: its socket is aborted and removed, so it neither keeps retransmitting its
++    /// SYN nor completes a handshake nobody uses once the path comes back.
++    #[test]
++    fn abandoned_connect_is_aborted() {
++        let client_ip = Ipv4Addr::new(100, 64, 0, 2);
++        let server_ip = Ipv4Addr::new(100, 64, 0, 1);
++        let server_ep = SocketAddr::new(server_ip.into(), 80);
++        let (client_pipe, server_pipe) = Pipe::unbounded();
++        let (mut client_dev, mut server_dev) = (dev(client_pipe), dev(server_pipe));
++        let (mut client, mut server) = (stack(client_ip), stack(server_ip));
++
++        let listening = request(
++            &mut server,
++            listen::Command::Listen {
++                local_endpoint: server_ep,
++            },
++        );
++        let Ok(Response::TcpListen(listen::Response::Listening { handle: listener })) =
++            listening.try_recv()
++        else {
++            panic!("listen failed");
++        };
++
++        let mut now = smoltcp::time::Instant::ZERO;
++        let connecting = request(
++            &mut client,
++            stream::Command::Connect {
++                local_endpoint: SocketAddr::new(client_ip.into(), 49152),
++                remote_endpoint: server_ep,
++            },
++        );
++        exchange(
++            (&mut client, &mut client_dev),
++            (&mut server, &mut server_dev),
++            now,
++            false,
++        );
++        assert!(connecting.is_empty(), "connected while the path was down");
++
++        // The caller gives up; the path comes back a little later.
++        drop(connecting);
++        for step in 1..=120 {
++            now += Duration::from_millis(250);
++            exchange(
++                (&mut client, &mut client_dev),
++                (&mut server, &mut server_dev),
++                now,
++                step > 8,
++            );
++        }
++
++        let accepting = request(&mut server, listen::Command::Accept { handle: listener });
++        assert!(
++            accepting.is_empty(),
++            "the server accepted the abandoned connection: {:?}",
++            accepting.try_recv()
++        );
++        for (_, socket) in server.socket_set.iter() {
++            if let smoltcp::socket::Socket::Tcp(socket) = socket {
++                assert_eq!(socket.state(), tcp::State::Listen);
++            }
++        }
++        assert_eq!(
++            client.socket_set.iter().count(),
++            0,
++            "the abandoned connect's socket is still there"
++        );
++    }
++}
