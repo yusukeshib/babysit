@@ -91,7 +91,12 @@ const RESTART_DELAY: Duration = Duration::from_secs(3);
 const MIN_UPTIME_BEFORE_REBUILD: Duration = Duration::from_secs(30);
 /// Connection timeouts rebuild the node at most once per this window.
 const CONNECT_TIMEOUT_REBUILD_WINDOW: Duration = Duration::from_secs(120);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a dial may take to connect to the peer. Longer than the
+/// tailnet runtime's new-handshake timeout (15 s, patch 0004) plus a round
+/// trip: after a peer restarts, the first packets go to its old session and
+/// are dropped until that timeout starts a new handshake, so a 15-second
+/// bound failed nearly every first dial to a restarted peer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long an accepted connection may wait for the peer lookup that
 /// authorizes it.
 const PEER_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -685,8 +690,8 @@ const HOSTS_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 /// at hand.
 const STATUS_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client waits for serve's answer to `exec`: a dial answers
-/// within 18 seconds (see [`PEER_LOOKUP_TIMEOUT`]).
-const EXEC_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+/// within 28 seconds (see [`PEER_LOOKUP_TIMEOUT`]).
+const EXEC_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Send `request` to the local serve and read its one-line answer, within
 /// `limit` (a wedged serve, the case self-healing is for, never answers).
@@ -1258,8 +1263,8 @@ where
 }
 
 /// How long a dial may take to find the peer. With [`CONNECT_TIMEOUT`], a
-/// dial answers the client within 18 seconds, before `remote::verify` and
-/// `remote::capture` give up on the transport (20 seconds), so their
+/// dial answers the client within 28 seconds, before `remote::verify` and
+/// `remote::capture` give up on the transport (30 seconds), so their
 /// callers see why the dial failed.
 const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 

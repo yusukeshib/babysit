@@ -151,8 +151,8 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
 pub const TRANSPORT_FAILURE: i32 = 255;
 
 /// How long [`capture`] waits for a remote call. The local serve answers a
-/// dial within 18 seconds, so a call that cannot connect reports why first.
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
+/// dial within 28 seconds, so a call that cannot connect reports why first.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The tailnet name of a remote `host` (`ts://<name>` -> `<name>`), the only
 /// remote form `--host` takes.
@@ -296,7 +296,7 @@ pub async fn output_end(bs: &Babysit, host: &str, id: &str) -> Result<u64> {
 }
 
 /// Run `babysit <args>` on `host` without stdin and collect its output,
-/// giving up after 20 seconds (which ends the remote command too). Giving up
+/// giving up after 30 seconds (which ends the remote command too). Giving up
 /// is a transport failure ([`TRANSPORT_FAILURE`], explained on `stderr`):
 /// the remote command may have done its work, so a caller that changes
 /// state treats it as an unknown outcome.
@@ -1065,7 +1065,10 @@ async fn attach_with(
             // Cancel-safe: stdin and timers win the selects below mid-frame.
             let mut reader = attach::FrameReader::new(BufReader::new(child_out));
 
-            let handshake = tokio::time::timeout(Duration::from_secs(20), async {
+            // Longer than a dial through the local serve (28 seconds, see
+            // `tailnet::serve`), so a slow first dial to a restarted peer is
+            // not cut off and retried.
+            let handshake = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     tokio::select! {
                         frame = reader.next() => match frame {
