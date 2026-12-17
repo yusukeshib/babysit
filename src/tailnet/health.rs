@@ -280,7 +280,19 @@ impl ConnectTimeouts {
 /// The bound is for a control connection that never recovers by itself.
 pub(super) const CONTROL_GRACE: Duration = Duration::from_secs(5 * 60);
 
-/// What a health check should do about the answer to the self-node lookup.
+/// How long control may send nothing on the node's map stream before the
+/// health check counts it as not answering. Control sends a keepalive about
+/// once a minute, and the runtime itself reconnects after the same 120 s.
+pub(super) const CONTROL_SILENCE: Duration = Duration::from_secs(120);
+
+/// Whether control still talks to this node: its last map response
+/// (`None`: none since the runtime's control connection last started) is at
+/// most [`CONTROL_SILENCE`] old at `now`.
+pub(super) fn control_heard(last_map_response: Option<Instant>, now: Instant) -> bool {
+    last_map_response.is_some_and(|at| now.saturating_duration_since(at) <= CONTROL_SILENCE)
+}
+
+/// What a health check should do about whether control answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ControlVerdict {
     /// Nothing to do or log.
@@ -336,6 +348,16 @@ mod tests {
     use super::*;
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    /// A cached self node no longer counts: only a recent map response does.
+    #[test]
+    fn control_is_heard_only_through_recent_map_responses() {
+        let t0 = Instant::now();
+        assert!(!control_heard(None, t0));
+        assert!(control_heard(Some(t0), t0 + 60 * SECOND));
+        assert!(control_heard(Some(t0), t0 + CONTROL_SILENCE));
+        assert!(!control_heard(Some(t0), t0 + CONTROL_SILENCE + SECOND));
+    }
 
     /// A control outage is logged once, tolerated for the grace period, and
     /// its end is logged; only a longer one rebuilds the node.

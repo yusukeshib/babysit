@@ -297,6 +297,18 @@ impl Device {
             .ok_or(Error::Internal(InternalErrorKind::Actor))
     }
 
+    /// When control last sent this node a map response (keepalives included), `None` while
+    /// the control connection is being (re)established. Control sends one about once a minute,
+    /// so an old answer means the node lost its connection to control, even though
+    /// [`Device::self_node`] still answers from its cache.
+    pub async fn last_map_response(&self) -> Result<Option<std::time::Instant>, Error> {
+        self.runtime
+            .ask(ts_runtime::control_runner::LastMapResponse)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Look up a peer by name.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
         self.runtime

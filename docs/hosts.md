@@ -135,9 +135,14 @@ dials the peer, so it must run on the client too.
   once now and then. The node reconnects by itself and its connections to
   known peers keep working meanwhile, so serve keeps it: it authorizes and
   dials peers with the node information it already has, logs
-  `control does not answer this node's lookup` and later
+  `control has sent this node nothing` and later
   `control answers again`, and restarts only if control stays silent for
-  5 minutes. (Before 0.39.4, serve restarted every node within seconds of
+  another 5 minutes. Control sends each node a keepalive about once a
+  minute; a control or DERP relay connection that has received nothing for
+  2 minutes (a path that died without a reset, as after a reboot or a
+  network change) counts as dead and is reconnected. (Before, such a
+  connection looked open forever: the node stayed unreachable until serve
+  was restarted by hand.) (Before 0.39.4, serve restarted every node within seconds of
   such a drop, and a restarted node could not get back on the tailnet until
   control answered again.)
 - **UDP sockets that refuse sends (macOS):** a network content filter

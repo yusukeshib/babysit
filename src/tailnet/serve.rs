@@ -582,24 +582,28 @@ async fn runtime_answers(device: &Device) -> Result<()> {
 }
 
 /// The periodic health check of a listening node: the runtime must answer
-/// ([`runtime_answers`]), and control must answer this node's own lookup.
+/// ([`runtime_answers`]), and control must have sent this node a map
+/// response recently ([`control_heard`]).
 ///
-/// The self node comes from control's connection: when control drops it
-/// (it does so for every node at once now and then), the runtime's control
-/// actor starts again and the lookup waits (or fails while that actor is
-/// being replaced) until it has reconnected, while the runtime and its
-/// connections to peers keep working. That is no reason to rebuild the node,
-/// which could not get back on the tailnet before control answers anyway;
-/// only a lookup that keeps failing for [`CONTROL_GRACE`] is.
+/// The self node lookup does not tell: the runtime answers it from a cache
+/// that outlives a dead control connection. When control drops the
+/// connection (it does so for every node at once now and then), or its path
+/// dies silently, the runtime's control actor starts again and reconnects,
+/// while the runtime and its connections to peers keep working. That is no
+/// reason to rebuild the node, which could not get back on the tailnet
+/// before control answers anyway; only silence for [`CONTROL_GRACE`] is.
 async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
     runtime_answers(device).await?;
-    let answered = match tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await {
-        Ok(Ok(node)) => {
-            *shared.self_node.lock().unwrap() = Some(node);
-            true
-        }
-        Ok(Err(_)) | Err(_) => false,
+    let last = match tokio::time::timeout(LOOKUP_TIMEOUT, device.last_map_response()).await {
+        Ok(Ok(last)) => last,
+        Ok(Err(_)) | Err(_) => None,
     };
+    let answered = health::control_heard(last, Instant::now());
+    if answered
+        && let Ok(Ok(node)) = tokio::time::timeout(LOOKUP_TIMEOUT, device.self_node()).await
+    {
+        *shared.self_node.lock().unwrap() = Some(node);
+    }
     let verdict = shared
         .control
         .lock()
@@ -608,7 +612,8 @@ async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
     match verdict {
         ControlVerdict::Fine => {}
         ControlVerdict::Unanswered => log(format!(
-            "control does not answer this node's lookup; keeping the node (connections to known peers keep working) for up to {}s",
+            "control has sent this node nothing for over {}s; keeping the node (connections to known peers keep working) for up to {}s while it reconnects",
+            health::CONTROL_SILENCE.as_secs(),
             CONTROL_GRACE.as_secs()
         )),
         ControlVerdict::Recovered { for_ } => {
@@ -616,7 +621,7 @@ async fn health_check(shared: &Shared, device: &Device) -> Result<()> {
         }
         ControlVerdict::Rebuild { for_ } => {
             bail!(
-                "control did not answer this node's lookup for {}s",
+                "control has sent this node nothing for another {}s",
                 for_.as_secs()
             )
         }

@@ -36,6 +36,9 @@ pub struct ControlRunner {
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
+
+    /// When the map stream last delivered a response (keepalives included).
+    last_map_response: Option<std::time::Instant>,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -111,6 +114,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bound on a registration request that does not long-poll for an interactive login.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bound on sending a map request and getting its response headers. On a connection that died
+/// silently the request never completes, and the actor waiting for it stopped handling
+/// messages altogether.
+const MAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Delay before the first retry of a failed connection to control.
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -252,6 +260,7 @@ impl kameo::Actor for ControlRunner {
             endpoints: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
+            last_map_response: None,
         })
     }
 }
@@ -313,6 +322,14 @@ impl ControlRunner {
         }
 
         deleg
+    }
+
+    /// When control last sent a map response (keepalives included), `None` before the first
+    /// one since this actor (re)started. The cached self node outlives a dead map stream; this
+    /// tells whether control still talks to this node.
+    #[message]
+    pub fn last_map_response(&self) -> Option<std::time::Instant> {
+        self.last_map_response
     }
 
     /// Wait for a report of whether interactive auth is needed, and if so, what the URL is.
@@ -392,22 +409,31 @@ impl ControlRunner {
         f(request).await
     }
 
-    async fn update_map_request(&self) {
+    /// Send control this node's current endpoints and DERP latencies. A failure (it used to
+    /// panic) stops the actor, so its supervisor reconnects to control.
+    async fn update_map_request(&self, ctx: &mut Context<Self, ()>) {
         let RegState::Registered(conn) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
         };
 
-        self.with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
-            )
-            .await
-        })
-        .await
-        .unwrap();
+        let sent = self
+            .with_map_request(false, async |req| {
+                tokio::time::timeout(
+                    MAP_REQUEST_TIMEOUT,
+                    send_map_request(
+                        req,
+                        &self.params.config.server_url.join("machine/map").unwrap(),
+                        conn,
+                    ),
+                )
+                .await
+            })
+            .await;
+        if !matches!(sent, Ok(Ok(_))) {
+            tracing::error!("updating the map request failed; reconnecting to control");
+            ctx.stop();
+        }
     }
 }
 
@@ -466,10 +492,16 @@ impl Message<RegisterResult> for ControlRunner {
             .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
-                send_map_request(req, &map_url, &conn).await
+                tokio::time::timeout(MAP_REQUEST_TIMEOUT, send_map_request(req, &map_url, &conn))
+                    .await
             })
-            .await
-            .unwrap();
+            .await;
+        let Ok(Ok(reader)) = reader else {
+            // It used to panic. Stopping lets the supervisor reconnect to control.
+            tracing::error!("starting the map stream failed; reconnecting to control");
+            ctx.stop();
+            return;
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -497,7 +529,10 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 return;
             }
 
-            StreamMessage::Next(msg) => msg,
+            StreamMessage::Next(msg) => {
+                self.last_map_response = Some(std::time::Instant::now());
+                msg
+            }
 
             StreamMessage::Finished(_) => {
                 tracing::error!("state update stream terminated");
@@ -556,26 +591,26 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
 impl Message<direct::NewEndpoints> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: direct::NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: direct::NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
         if self.endpoints == msg.0.as_ref() {
             return;
         }
 
         self.endpoints = msg.0.to_vec();
-        self.update_map_request().await;
+        self.update_map_request(ctx).await;
     }
 }
 
 impl Message<DerpLatencyMeasurement> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: DerpLatencyMeasurement, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: DerpLatencyMeasurement, ctx: &mut Context<Self, Self::Reply>) {
         if self.derp_latency_measurement.as_ref() == Some(&msg) {
             return;
         }
 
         self.derp_latency_measurement = Some(msg);
-        self.update_map_request().await;
+        self.update_map_request(ctx).await;
     }
 }
 
