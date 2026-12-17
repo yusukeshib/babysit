@@ -101,6 +101,7 @@ impl kameo::Actor for Uniderp {
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            connect_timeout: CONNECT_TIMEOUT,
         };
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
@@ -224,6 +225,8 @@ struct Runner {
     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     keys: NodeKeyPair,
+    /// [`CONNECT_TIMEOUT`], shorter in tests.
+    connect_timeout: Duration,
 }
 
 /// What [`Runner::wait_for_activity`] waited for.
@@ -249,6 +252,10 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Reconnect delays double up to this.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Bound on dialing a region's server and the DERP handshake. A server that accepts the TCP
+/// connection but never answers (or a path that dies meanwhile) held the runner forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Capped exponential backoff between failed DERP connections.
 #[derive(Default)]
@@ -370,7 +377,17 @@ impl Runner {
     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
-        let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
+        let transport = tokio::time::timeout(
+            self.connect_timeout,
+            ts_derp::DefaultClient::connect(&self.region.servers, &self.keys),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connecting to the derp server timed out",
+            )
+        })??;
 
         if let Some((info, pending)) = pending {
             tracing::trace!("sending queued packet");
@@ -467,10 +484,9 @@ mod test {
         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
     }
 
-    /// A home region whose server drops every connection: the runner keeps reconnecting (it used
-    /// to stop for good after the first error) and ends once the dataplane closes its queue.
-    #[tokio::test]
-    async fn runner_reconnects_after_errors_until_the_queue_closes() {
+    /// A local TCP server for one DERP region that counts its connections. It drops each one
+    /// at once, or with `hold` keeps it open without ever answering.
+    async fn server(hold: bool) -> (u16, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -479,18 +495,29 @@ mod test {
         tokio::spawn({
             let accepts = accepts.clone();
             async move {
+                let mut held = Vec::new();
                 loop {
                     let (conn, _) = listener.accept().await.unwrap();
                     accepts.fetch_add(1, Ordering::SeqCst);
-                    drop(conn);
+                    if hold {
+                        held.push(conn);
+                    }
                 }
             }
         });
+        (port, accepts)
+    }
 
-        let (_home_tx, home_derp_rx) = watch::channel(true);
+    /// A runner for the home region served on `port`, the sender of its queue, and the sender
+    /// of its home-region flag (a dropped one would make the runner spin).
+    fn home_runner(
+        port: u16,
+        connect_timeout: Duration,
+    ) -> (Runner, Tx<ToUnderlay>, watch::Sender<bool>) {
+        let (home_tx, home_derp_rx) = watch::channel(true);
         let (to_dataplane, _from_runner) = tokio::sync::mpsc::unbounded_channel();
         let (to_runner, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
-        let mut runner = Runner {
+        let runner = Runner {
             region_id: RegionId(NonZeroU32::new(1).unwrap()),
             region: DerpRegion {
                 info: RegionInfo {
@@ -517,17 +544,36 @@ mod test {
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
             peer_db: Arc::new(RwLock::new(None)),
             keys: NodeKeyPair::random(),
+            connect_timeout,
         };
-        let run = tokio::spawn(async move { runner.run().await });
+        (runner, to_runner, home_tx)
+    }
 
-        // The first attempt is immediate, the second after FIRST_RETRY_DELAY.
+    async fn wait_for_accepts(accepts: &AtomicUsize, n: usize, what: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while accepts.load(Ordering::SeqCst) < 2 {
+            while accepts.load(Ordering::SeqCst) < n {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the runner did not reconnect after a failed connection");
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// A home region whose server drops every connection: the runner keeps reconnecting (it used
+    /// to stop for good after the first error) and ends once the dataplane closes its queue.
+    #[tokio::test]
+    async fn runner_reconnects_after_errors_until_the_queue_closes() {
+        let (port, accepts) = server(false).await;
+        let (mut runner, to_runner, _home_tx) = home_runner(port, CONNECT_TIMEOUT);
+        let run = tokio::spawn(async move { runner.run().await });
+
+        // The first attempt is immediate, the second after FIRST_RETRY_DELAY.
+        wait_for_accepts(
+            &accepts,
+            2,
+            "the runner did not reconnect after a failed connection",
+        )
+        .await;
         assert!(!run.is_finished());
 
         drop(to_runner);
@@ -535,5 +581,23 @@ mod test {
             .await
             .expect("the runner did not stop after its queue closed")
             .unwrap();
+    }
+
+    /// A server that accepts the connection and then says nothing: the runner gives up on it
+    /// after the connect timeout and connects again (it used to wait forever).
+    #[tokio::test]
+    async fn runner_reconnects_when_the_server_goes_silent() {
+        let (port, accepts) = server(true).await;
+        let (mut runner, _to_runner, _home_tx) = home_runner(port, Duration::from_millis(200));
+        let run = tokio::spawn(async move { runner.run().await });
+
+        wait_for_accepts(
+            &accepts,
+            2,
+            "the runner did not reconnect after a server went silent",
+        )
+        .await;
+        assert!(!run.is_finished());
+        run.abort();
     }
 }

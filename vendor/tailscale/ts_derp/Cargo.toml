@@ -81,6 +81,7 @@ version = "1"
 features = [
     "rt-multi-thread",
     "macros",
+    "time",
 ]
 default-features = false
 
