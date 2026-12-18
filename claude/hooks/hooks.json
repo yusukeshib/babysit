@@ -1,0 +1,43 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" SessionStart", "timeout": 30 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" UserPromptSubmit", "timeout": 30 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" Stop", "timeout": 30 }] }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" PreToolUse", "timeout": 30 }]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [{ "type": "command", "command": "[ \"$BABYSIT_SUBAGENT\" = 1 ] || exit 0; exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" AgentPreToolUse", "timeout": 30 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [{ "type": "command", "command": "[ \"$BABYSIT_SUBAGENT\" = 1 ] || exit 0; exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" AgentPostToolUse", "timeout": 30 }]
+      },
+      {
+        "matcher": "mcp__.*babysit__babysit_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" PostToolUse",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "exec node \"${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs\" SessionEnd", "timeout": 30 }] }
+    ]
+  }
+}

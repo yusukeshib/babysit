@@ -1,0 +1,12 @@
+{
+  "name": "babysit",
+  "owner": { "name": "Yusuke Shibata", "email": "yusukeshib@gmail.com" },
+  "metadata": { "description": "The babysit plugin, installed locally by `babysit plugin install claude`." },
+  "plugins": [
+    {
+      "name": "babysit",
+      "source": "./",
+      "description": "Supervised shell commands and independent agent sessions under babysit."
+    }
+  ]
+}
