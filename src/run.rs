@@ -278,6 +278,11 @@ impl Babysit {
                 env.extend(passed);
             }
             session::claim_worker_id(self, &worker_id).await?;
+            // Before the command starts, so it and all it starts share the
+            // session's memory limit.
+            if let Some(problem) = crate::memlimit::confine_worker(&worker_id) {
+                let _ = session::write_note(self, &worker_id, &format!("babysit: {problem}")).await;
+            }
             self.serve_worker(
                 cmd,
                 worker_id,

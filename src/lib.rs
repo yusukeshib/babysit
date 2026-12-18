@@ -21,6 +21,7 @@ mod events;
 pub mod exe;
 pub mod host;
 mod logfile;
+mod memlimit;
 mod other_hosts;
 pub mod pane;
 pub mod paths;
