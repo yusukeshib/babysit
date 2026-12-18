@@ -173,11 +173,23 @@ within it still record it as their parent. With `--host`, it forwards no parent,
 with a remote babysit of any version.
 
 `babysit parent -s CHILD NEW_PARENT` changes one link in the registry without
-restarting the session or its children. The new parent must be running on
-the same host. All its ancestors must be available on that host so babysit
-can rule out a cycle. `babysit parent -s CHILD --clear` removes the link
-instead: the session becomes top-level, as if started with `run --no-parent`.
-Neither transfers Pi's pending replies or usage records.
+restarting the session or its children. The new parent must be running, on
+CHILD's host or on another babysit host. babysit follows its ancestors to
+rule out a cycle: those on CHILD's host are checked and the link is changed
+under the registry lock, so changes on one host cannot form a cycle. A
+parent or ancestor that is not there is looked up in every other babysit
+host's `list --json` (through the local `serve`). The change is refused when
+an id is on no host, on more than one, or not on any reachable host while
+some host cannot be read (offline, unreachable, or a babysit older than
+0.25.0, which does not report parents): the message names those hosts.
+Nothing locks the other hosts, so the cross-host part of the check is a
+snapshot: two changes on different hosts at the same moment can, rarely,
+form a cycle. Readers tolerate one, a later change above it reports it, and
+`babysit parent --clear` on one of its sessions breaks it. CHILD's host
+needs babysit 0.55.0 or later for a parent or ancestor on another host; the
+other hosts only answer `list`. `babysit parent -s CHILD --clear` removes the
+link instead: the session becomes top-level, as if started with
+`run --no-parent`. Neither transfers Pi's pending replies or usage records.
 
 ## Namespaces
 

@@ -711,7 +711,8 @@ pub enum Command {
     Parent {
         #[command(flatten)]
         sel: SessionSel,
-        /// Running parent session on this host, with all ancestors available here
+        /// Running parent session, on this host or another babysit host. Its
+        /// ancestors, wherever they are, must not lead back to the session
         #[arg(
             value_name = "ID",
             required_unless_present = "clear",

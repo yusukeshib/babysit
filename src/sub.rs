@@ -599,13 +599,16 @@ impl Babysit {
         json: bool,
     ) -> Result<()> {
         let id = session::resolve(self, session).await?;
-        session::write_parent(self, &id, parent.as_deref()).await?;
+        let parent_host = session::write_parent(self, &id, parent.as_deref()).await?;
         emit_result(
             json,
             serde_json::json!({ "id": id, "parent": parent }),
-            || match &parent {
-                Some(parent) => format!("set parent of session {id} to {parent}"),
-                None => format!("cleared parent of session {id}"),
+            || match (&parent, &parent_host) {
+                (Some(parent), Some(host)) => {
+                    format!("set parent of session {id} to {parent} (on {host})")
+                }
+                (Some(parent), None) => format!("set parent of session {id} to {parent}"),
+                (None, _) => format!("cleared parent of session {id}"),
             },
         )
     }
