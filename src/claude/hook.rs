@@ -254,7 +254,7 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
                 // babysit_kill { id: "self" }: end this Claude once its reply is out.
                 set_activity(&dir, Activity::Idle, ctx);
                 sleep_ms(500).await;
-                end_claude(claude_pid, ctx.session_id()).await;
+                end_claude(claude_pid, ctx.session_id(), agent, false).await;
                 return 0;
             }
             let mut stopped = false;
@@ -346,8 +346,51 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
     }
 }
 
-/// End this Claude process: SIGTERM.
-async fn end_claude(claude_pid: i32, _own_session: Option<String>) {
+/// How long an agent gets to exit after its stdin is closed before it is
+/// sent SIGTERM.
+const EOF_GRACE_MS: i64 = 5_000;
+
+/// End this Claude process. An agent (`claude -p --input-format
+/// stream-json`, run by babysit with its stdin a pipe) gets its input ended
+/// with `babysit send --eof`, so it finishes and exits 0 as pi does; SIGTERM
+/// follows only when it is still alive [`EOF_GRACE_MS`] later, or when the
+/// EOF could not be sent. Any other Claude (an interactive one, which reads
+/// a terminal) gets SIGTERM.
+/// With `wait` false (from a hook, which Claude waits for before it reads
+/// its input again) the grace runs in a detached process instead.
+async fn end_claude(claude_pid: i32, own_session: Option<String>, agent: bool, wait: bool) {
+    if agent && let Some(id) = own_session {
+        let sent = bs(
+            &["send", "-s", id.as_str(), "--eof"],
+            BsOpts::default().timeout(10_000),
+        )
+        .await;
+        if sent.code == 0 && !wait {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!(
+                    "sleep {}; kill -0 {claude_pid} 2>/dev/null && kill -TERM {claude_pid}",
+                    EOF_GRACE_MS / 1000
+                ))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            if command.spawn().is_ok() {
+                return;
+            }
+        }
+        if sent.code == 0 {
+            let deadline = now_ms() + EOF_GRACE_MS;
+            while now_ms() < deadline {
+                if !is_alive(claude_pid) {
+                    return;
+                }
+                sleep_ms(100).await;
+            }
+        }
+    }
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(claude_pid),
         nix::sys::signal::Signal::SIGTERM,
@@ -394,7 +437,8 @@ pub async fn reap(dir: PathBuf, claude_pid: i32, ms: i64, token: String) {
         .ok()
         .filter(|s| !s.is_empty());
     quit_cleanup(&dir, own.clone()).await;
-    end_claude(claude_pid, own).await;
+    let agent = std::env::var("BABYSIT_SUBAGENT").as_deref() == Ok("1");
+    end_claude(claude_pid, own, agent, true).await;
 }
 
 /// The notification waiter. The newest waiter wins (each start writes its

@@ -136,7 +136,16 @@ In an agent (`BABYSIT_SUBAGENT=1`) the hooks also enforce its limits
 - Idle reap (`reapAfter`, default 120 s): `Stop` arms a detached timer
   process when no work the agent started is pending; `UserPromptSubmit`
   cancels it. When it fires, the agent runs the quit cleanup (bounded at
-  20 s) and its Claude process is terminated.
+  20 s) and then its input is ended with `babysit send --eof` on its own
+  session: Claude reads end-of-file on its stream-json stdin and exits 0,
+  as a reaped pi agent does. SIGTERM is only a fallback, sent when the
+  process is still alive 5 s after the end of input (or when the end of
+  input could not be sent).
+- Ending itself (`babysit_kill { id: "self" }`): an agent ends the same way
+  once its reply is out (the Stop hook ends its input; a detached fallback
+  sends SIGTERM 5 s later if it is still alive), and the SessionEnd hook
+  runs the quit cleanup. An interactive Claude reads a terminal, not a
+  pipe, so it is sent SIGTERM.
 
 **State** (`~/.babysit/claude-state/state/<claude pid>-<start time>/`;
 `BABYSIT_CLAUDE_STATE_DIR` overrides it): the sessions this Claude started or
