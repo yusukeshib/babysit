@@ -2,19 +2,22 @@
 
 The [pi](https://github.com/earendil-works/pi) extension pi-babysit (in
 [`pi/`](pi/README.md)) ships inside the binary and always has the binary's
-version.
+version. babysit installs it as a plugin ("plugin" is babysit's umbrella
+term for its agent integrations; pi calls its kind an extension; see
+[claude.md](claude.md) for the Claude Code plugin). `babysit pi
+install|uninstall|path` still works as a hidden alias of the commands below.
 
 ```sh
-babysit pi install
+babysit plugin install pi
 ```
 
 writes it to `~/.babysit/pi/` (each file atomically; files no longer shipped
 are removed) and registers that directory with pi (`pi install ~/.babysit/pi`)
 unless pi already lists it. Without `pi` on `PATH` it writes the files and
-prints the `pi install` command to run. `babysit pi path` prints the
-directory, and `babysit pi uninstall` unregisters and deletes it.
+prints the `pi install` command to run. `babysit plugin path pi` prints the
+directory, and `babysit plugin uninstall pi` unregisters and deletes it.
 
-Updating: `babysit upgrade` runs `babysit pi install --files-only` (rewrite
+Updating: `babysit upgrade` runs `babysit plugin install pi --files-only` (rewrite
 the files without touching pi's settings) right after replacing the binary
 when `~/.babysit/pi` exists; pi sessions started afterwards load the new
 files. A failed refresh is reported as a warning and does not fail the
@@ -84,6 +87,6 @@ addressed by host and id are never terminated except by an explicit
 [pi/README.md](pi/README.md#process-ownership-interruption-shutdown-and-reload).
 
 Migrating from npm: pi-babysit is no longer published to npm. Run
-`babysit pi install`; it removes the `npm:@yusukeshib/pi-babysit` entry from
+`babysit plugin install pi`; it removes the `npm:@yusukeshib/pi-babysit` entry from
 pi's settings before registering the local directory, so the two copies never
 load together.

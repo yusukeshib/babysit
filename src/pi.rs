@@ -3,33 +3,38 @@
 //!
 //! The extension's runtime files live in `pi/` of this repository and are
 //! embedded at build time, so the extension is always the same version as the
-//! binary. `babysit pi install` writes them to `<root>/pi/` and registers that
+//! binary. `babysit plugin install pi` (alias `babysit pi install`) writes them to `<root>/pi/` and registers that
 //! directory with pi (`pi install <dir>`), replacing the old npm package
-//! entry. `babysit upgrade` runs `babysit pi install --files-only` after
-//! replacing the binary.
+//! entry. `babysit upgrade` rewrites the files after replacing the binary
+//! (see `crate::plugin`).
 
 use crate::Babysit;
+use crate::plugin::{File, RemoveReport, emit, executable, remove_files, shell_quote, write_files};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The extension's runtime files: package.json `files` plus package.json
 /// itself, as (path relative to the install dir, contents).
-pub const FILES: &[(&str, &str)] = &[
-    ("index.ts", include_str!("../pi/index.ts")),
+pub const FILES: &[File] = &[
+    ("index.ts", include_str!("../pi/index.ts"), false),
     (
         "registry-channel.ts",
         include_str!("../pi/registry-channel.ts"),
+        false,
     ),
-    ("self-limits.ts", include_str!("../pi/self-limits.ts")),
-    ("self-reap.ts", include_str!("../pi/self-reap.ts")),
-    ("gc.mjs", include_str!("../pi/gc.mjs")),
-    ("gc.d.mts", include_str!("../pi/gc.d.mts")),
-    ("README.md", include_str!("../pi/README.md")),
-    ("LICENSE", include_str!("../pi/LICENSE")),
-    ("package.json", include_str!("../pi/package.json")),
+    (
+        "self-limits.ts",
+        include_str!("../pi/self-limits.ts"),
+        false,
+    ),
+    ("self-reap.ts", include_str!("../pi/self-reap.ts"), false),
+    ("gc.mjs", include_str!("../pi/gc.mjs"), false),
+    ("gc.d.mts", include_str!("../pi/gc.d.mts"), false),
+    ("README.md", include_str!("../pi/README.md"), false),
+    ("LICENSE", include_str!("../pi/LICENSE"), false),
+    ("package.json", include_str!("../pi/package.json"), false),
 ];
 
 /// The npm package the extension used to be distributed as. `pi install`
@@ -39,92 +44,9 @@ pub const NPM_SOURCE: &str = "npm:@yusukeshib/pi-babysit";
 /// Environment variable overriding the `pi` executable (used by tests).
 pub const PI_ENV: &str = "BABYSIT_PI";
 
-/// Prefix of the temporary files written before the atomic rename.
-const TMP_PREFIX: &str = ".babysit-tmp-";
-
-/// Result of writing the embedded files.
-#[derive(Debug, Default, serde::Serialize)]
-pub struct WriteReport {
-    pub written: Vec<String>,
-    pub removed: Vec<String>,
-}
-
-/// Write every embedded file into `dir` atomically (temp file + rename) and
-/// remove other regular files at the top level of `dir`. Subdirectories and
-/// symlinks are left alone; nothing outside `dir` is touched.
-pub fn write_files(dir: &Path) -> Result<WriteReport> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let mut report = WriteReport::default();
-    for (name, contents) in FILES {
-        let target = dir.join(name);
-        let tmp = dir.join(format!("{TMP_PREFIX}{}-{name}", std::process::id()));
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &target)?;
-            Ok(())
-        })();
-        if let Err(err) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.context(format!("writing {}", target.display())));
-        }
-        report.written.push((*name).to_string());
-    }
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if FILES.iter().any(|(known, _)| *known == name) {
-            continue;
-        }
-        // Another install may be writing right now; only clean up temp files
-        // left by a crash.
-        if name.starts_with(TMP_PREFIX) && !is_stale(&entry) {
-            continue;
-        }
-        std::fs::remove_file(entry.path())
-            .with_context(|| format!("removing {}", entry.path().display()))?;
-        report.removed.push(name);
-    }
-    report.removed.sort();
-    Ok(report)
-}
-
-fn is_stale(entry: &std::fs::DirEntry) -> bool {
-    entry
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > std::time::Duration::from_secs(600))
-}
-
 /// The `pi` executable: `$BABYSIT_PI` when set, else `pi` from `$PATH`.
 pub fn pi_executable() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os(PI_ENV).filter(|v| !v.is_empty()) {
-        let explicit = PathBuf::from(explicit);
-        return if explicit.components().count() > 1 {
-            explicit.is_file().then_some(explicit)
-        } else {
-            find_in_path(explicit.as_os_str())
-        };
-    }
-    find_in_path("pi".as_ref())
-}
-
-fn find_in_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| {
-            candidate
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+    executable(PI_ENV, "pi")
 }
 
 /// What `pi list` reports about the extension (user scope only; that is the
@@ -235,33 +157,10 @@ fn pi_list(pi: &Path, dir: &Path) -> Result<Listed> {
     Ok(parse_list(&String::from_utf8_lossy(&output.stdout), dir))
 }
 
-fn shell_quote(text: &str) -> String {
-    if !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-~+=:@".contains(&b))
-    {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-}
-
-fn emit(json: bool, data: serde_json::Value, human: &[String]) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string(&data)?);
-    } else {
-        for line in human {
-            println!("{line}");
-        }
-    }
-    Ok(())
-}
-
 /// `babysit pi install [--files-only]`.
 pub fn install(bs: &Babysit, files_only: bool, json: bool) -> Result<()> {
     let dir = bs.pi_dir();
-    let report = write_files(&dir)?;
+    let report = write_files(&dir, FILES)?;
     let dir_text = dir.to_string_lossy().into_owned();
     let mut human = vec![format!(
         "pi-babysit {} written to {}",
@@ -357,35 +256,23 @@ pub fn uninstall(bs: &Babysit, json: bool) -> Result<()> {
             shell_quote(&dir_text)
         )),
     }
-    let mut removed = Vec::new();
-    let mut kept = Vec::new();
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type()?.is_file() {
-                std::fs::remove_file(entry.path())
-                    .with_context(|| format!("removing {}", entry.path().display()))?;
-                removed.push(name);
-            } else {
-                kept.push(name);
-            }
-        }
-        if kept.is_empty() {
-            std::fs::remove_dir(&dir).with_context(|| format!("removing {}", dir.display()))?;
-            human.push(format!("removed {}", dir.display()));
-        } else {
-            kept.sort();
-            human.push(format!(
-                "removed the extension files; left {} in place: {}",
-                dir.display(),
-                kept.join(", ")
-            ));
-        }
-    } else {
+    let existed = dir.is_dir();
+    let RemoveReport {
+        removed,
+        kept,
+        removed_dir,
+    } = remove_files(&dir, FILES)?;
+    if !existed {
         human.push(format!("{} does not exist", dir.display()));
+    } else if removed_dir {
+        human.push(format!("removed {}", dir.display()));
+    } else {
+        human.push(format!(
+            "removed the extension files; left {} in place: {}",
+            dir.display(),
+            kept.join(", ")
+        ));
     }
-    removed.sort();
     emit(
         json,
         serde_json::json!({
@@ -397,37 +284,6 @@ pub fn uninstall(bs: &Babysit, json: bool) -> Result<()> {
         }),
         &human,
     )
-}
-
-/// Outcome of refreshing the extension after `babysit upgrade`.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Refresh {
-    /// `<root>/pi` does not exist: the extension was never installed.
-    NotInstalled,
-    Updated,
-    Failed(String),
-}
-
-/// After `babysit upgrade` replaced the binary at `exe`, rewrite the
-/// extension files with the NEW binary (`<exe> pi install --files-only`),
-/// but only when the extension was installed.
-pub fn refresh_after_upgrade(bs: &Babysit, exe: &Path) -> Refresh {
-    if !bs.pi_dir().is_dir() {
-        return Refresh::NotInstalled;
-    }
-    match Command::new(exe)
-        .args(["pi", "install", "--files-only"])
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => Refresh::Updated,
-        Ok(output) => Refresh::Failed(format!(
-            "{}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(err) => Refresh::Failed(err.to_string()),
-    }
 }
 
 #[cfg(test)]
@@ -457,7 +313,7 @@ mod tests {
             .collect();
         expected.push("package.json".into());
         expected.sort();
-        let mut embedded: Vec<String> = FILES.iter().map(|(n, _)| n.to_string()).collect();
+        let mut embedded: Vec<String> = FILES.iter().map(|(n, _, _)| n.to_string()).collect();
         embedded.sort();
         assert_eq!(embedded, expected);
     }
@@ -498,60 +354,5 @@ mod tests {
             normalize_lexically(Path::new("/a/b/./../../c/d")),
             Path::new("/c/d")
         );
-    }
-
-    #[test]
-    fn write_files_replaces_and_prunes_only_top_level_regular_files() {
-        let dir = std::env::temp_dir().join(format!("babysit-pi-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("old.ts"), "x").unwrap();
-        std::fs::write(dir.join("index.ts"), "stale").unwrap();
-        std::fs::write(dir.join("sub/keep"), "x").unwrap();
-        let report = write_files(&dir).unwrap();
-        assert_eq!(report.removed, vec!["old.ts".to_string()]);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("index.ts")).unwrap(),
-            FILES[0].1
-        );
-        assert!(dir.join("sub/keep").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn refresh_after_upgrade_only_runs_when_installed() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("babysit-pi-refresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let bs = Babysit::new(&root);
-        let marker = root.join("ran");
-        let exe = root.join("fake-babysit");
-        std::fs::write(
-            &exe,
-            format!("#!/bin/sh\necho \"$@\" > '{}'\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert_eq!(refresh_after_upgrade(&bs, &exe), Refresh::NotInstalled);
-        assert!(
-            !marker.exists(),
-            "nothing runs without an installed extension"
-        );
-
-        std::fs::create_dir_all(bs.pi_dir()).unwrap();
-        assert_eq!(refresh_after_upgrade(&bs, &exe), Refresh::Updated);
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap().trim(),
-            "pi install --files-only"
-        );
-
-        std::fs::write(&exe, "#!/bin/sh\necho boom >&2\nexit 3\n").unwrap();
-        assert!(matches!(
-            refresh_after_upgrade(&bs, &exe),
-            Refresh::Failed(msg) if msg.contains("boom")
-        ));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

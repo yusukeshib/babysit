@@ -70,6 +70,10 @@ pub enum Request {
         newline: bool,
         key: String,
     },
+    /// End the command's input after any input already queued (see
+    /// [`crate::pane::Pane::end_input`]): a `--no-tty` session's stdin is
+    /// closed; a PTY session gets the terminal's end-of-file character.
+    EndInput,
     /// Resize the PTY (and the virtual terminal) to the given dimensions.
     Resize { cols: u16, rows: u16 },
     /// Restart the wrapped command (kill + respawn with the same argv).
@@ -419,7 +423,7 @@ impl Request {
     pub fn reply_timeout(&self) -> std::time::Duration {
         match self {
             Request::Kill | Request::Restart => LIFECYCLE_REPLY_BOUND + FINISH_WAIT + REPLY_MARGIN,
-            Request::Send { .. } => SEND_TIMEOUT + REPLY_MARGIN,
+            Request::Send { .. } | Request::EndInput => SEND_TIMEOUT + REPLY_MARGIN,
             // At most `KEYED_WAIT` behind other sends of the same key, then
             // its own send.
             Request::SendKeyed { .. } => KEYED_WAIT + SEND_TIMEOUT + REPLY_MARGIN,
@@ -567,6 +571,11 @@ async fn dispatch(
             Ok(serde_json::json!({ "sent": sent, "offset": offset }))
         }
         Request::SendKeyed { .. } => unreachable!("keyed sends are handled before dispatch"),
+        Request::EndInput => {
+            let pane = handle.cmd_pane.lock().await.clone();
+            pane.end_input().await;
+            Ok(serde_json::json!({ "eof": true }))
+        }
         Request::Resize { cols, rows } => {
             resize_pane(handle, cols, rows).await;
             Ok(serde_json::json!({ "cols": cols, "rows": rows }))

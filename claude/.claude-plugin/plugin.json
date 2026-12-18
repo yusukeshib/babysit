@@ -1,0 +1,12 @@
+{
+  "name": "babysit",
+  "version": "0.55.0",
+  "description": "Supervised shell commands and independent Claude Code agent sessions under babysit, with exit notifications that wake Claude.",
+  "author": {
+    "name": "Yusuke Shibata",
+    "email": "yusukeshib@gmail.com"
+  },
+  "homepage": "https://github.com/yusukeshib/babysit/blob/main/docs/claude.md",
+  "repository": "https://github.com/yusukeshib/babysit",
+  "license": "MIT"
+}

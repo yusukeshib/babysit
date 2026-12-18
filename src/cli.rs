@@ -567,13 +567,23 @@ pub enum Command {
     /// line feed (the PTY translates it), and full-screen TUIs and Windows
     /// programs (run from WSL) read it as Enter. A `--no-tty` session gets a
     /// line feed (`\n`).
+    ///
+    /// `--eof` sends no text and ends the command's input instead, after any
+    /// input already queued: a `--no-tty` session's stdin is closed (the
+    /// command reads end-of-file, and later sends fail); a PTY session gets
+    /// the terminal's end-of-file character (normally Ctrl-D, after a newline
+    /// when the last line has none) and stays open.
     #[command(alias = "type")]
     Send {
         #[command(flatten)]
         sel: SessionSel,
         /// Text to send (may start with `-`)
-        #[arg(allow_hyphen_values = true)]
-        text: String,
+        #[arg(allow_hyphen_values = true, required_unless_present = "eof")]
+        text: Option<String>,
+        /// End the command's input (close a `--no-tty` session's stdin)
+        /// instead of sending text
+        #[arg(long, conflicts_with_all = ["text", "no_newline", "key"])]
+        eof: bool,
         /// Don't append the trailing Enter
         #[arg(short = 'n', long = "no-newline")]
         no_newline: bool,
@@ -839,7 +849,20 @@ pub enum Command {
         #[command(subcommand)]
         action: TailnetAction,
     },
-    /// Install the pi extension (pi-babysit) shipped with this binary
+    /// Install the agent integrations shipped with this binary (the pi
+    /// extension and the Claude Code plugin)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+    /// Internal: the Claude Code plugin's runtime (its MCP server and hooks)
+    #[command(name = "claude", hide = true)]
+    Claude {
+        #[command(subcommand)]
+        action: ClaudeAction,
+    },
+    /// Alias of `babysit plugin ... pi`
+    #[command(hide = true)]
     Pi {
         #[command(subcommand)]
         action: PiAction,
@@ -872,6 +895,61 @@ impl ServeAction {
             Self::Status => "status",
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginAction {
+    /// Write the plugin to ~/.babysit/<pi|claude> and register it with the
+    /// agent (`pi install <dir>`; `claude plugin marketplace add <dir>` and
+    /// `claude plugin install babysit@babysit`)
+    Install {
+        #[arg(value_enum)]
+        integration: crate::plugin::Integration,
+        /// Only rewrite the files; leave the agent's settings alone
+        #[arg(long = "files-only")]
+        files_only: bool,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unregister the plugin from the agent and delete its directory
+    Uninstall {
+        #[arg(value_enum)]
+        integration: crate::plugin::Integration,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the plugin directory
+    Path {
+        #[arg(value_enum)]
+        integration: crate::plugin::Integration,
+    },
+    /// List the integrations: installed or not, version, directory
+    List {
+        /// Emit JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClaudeAction {
+    /// The plugin's stdio MCP server (the babysit tools)
+    Mcp {
+        /// The plugin's directory (`${CLAUDE_PLUGIN_ROOT}`)
+        #[arg(long = "plugin-root", value_name = "DIR")]
+        plugin_root: Option<std::path::PathBuf>,
+    },
+    /// One hook event, with the hook input on stdin
+    Hook { event: String },
+    /// An agent's idle-reap timer
+    Reap {
+        dir: std::path::PathBuf,
+        pid: i32,
+        ms: i64,
+        token: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1010,7 +1088,8 @@ mod tests {
                 json,
                 sel,
                 key: None,
-            } => (text, no_newline, json, sel.session),
+                eof: false,
+            } => (text.unwrap(), no_newline, json, sel.session),
             other => panic!("{other:?}"),
         };
         assert_eq!(
@@ -1040,9 +1119,30 @@ mod tests {
     }
 
     #[test]
+    fn send_eof_takes_no_text() {
+        match parse(&["send", "-s", "x", "--eof", "--json"]).unwrap() {
+            Command::Send {
+                eof: true,
+                text: None,
+                json: true,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        for args in [
+            &["send", "-s", "x", "--eof", "hi"][..],
+            &["send", "-s", "x", "--eof", "-n"],
+            &["send", "-s", "x", "--eof", "--key", "k"],
+            &["send", "-s", "x"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
+    }
+
+    #[test]
     fn send_takes_a_bounded_non_empty_key() {
         let key = |args: &[&str]| match parse(args).unwrap() {
-            Command::Send { text, key, .. } => (text, key),
+            Command::Send { text, key, .. } => (text.unwrap(), key),
             other => panic!("{other:?}"),
         };
         assert_eq!(

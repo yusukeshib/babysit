@@ -76,6 +76,25 @@ fn main() -> Result<()> {
 }
 
 async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
+    // The Claude Code plugin's runtime: local only, and independent of the
+    // babysit state root (it calls the babysit CLI like any client).
+    if let cli::Command::Claude { action } = cli.command {
+        if cli.host != "local" {
+            bail!("this command cannot be routed with --host");
+        }
+        use babysit::claude::{hook, mcp};
+        let code = match action {
+            cli::ClaudeAction::Mcp { plugin_root } => mcp::main(plugin_root).await?,
+            cli::ClaudeAction::Hook { event } => hook::main(&event).await,
+            cli::ClaudeAction::Reap {
+                dir,
+                pid,
+                ms,
+                token,
+            } => hook::reap_main(dir, pid, ms, token).await,
+        };
+        std::process::exit(code);
+    }
     if matches!(cli.command, cli::Command::RemoteInfo) {
         return remote::print_info();
     }
@@ -249,6 +268,8 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
             }
             cli::Command::Config { .. }
             | cli::Command::Pi { .. }
+            | cli::Command::Plugin { .. }
+            | cli::Command::Claude { .. }
             | cli::Command::RemoteInfo
             | cli::Command::HostInfo
             | cli::Command::RemoteBridge { .. }
@@ -480,20 +501,37 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
         cli::Command::Kill { sel, ns, json } => bs.kill(sel.session, &ns.filter()?, json).await,
         cli::Command::Send {
             sel,
+            eof: true,
+            json,
+            ..
+        } => bs.send_eof(sel.session, json).await,
+        cli::Command::Send {
+            sel,
             text,
             no_newline,
             json,
             key: None,
-        } => bs.send(sel.session, text, !no_newline, json).await,
+            ..
+        } => {
+            bs.send(sel.session, text.unwrap_or_default(), !no_newline, json)
+                .await
+        }
         cli::Command::Send {
             sel,
             text,
             no_newline,
             json,
             key: Some(key),
+            ..
         } => {
-            bs.send_keyed(sel.session, text, !no_newline, key, json)
-                .await
+            bs.send_keyed(
+                sel.session,
+                text.unwrap_or_default(),
+                !no_newline,
+                key,
+                json,
+            )
+            .await
         }
         cli::Command::Key { sel, keys, json } => bs.key(sel.session, keys, json).await,
         cli::Command::Expect {
@@ -590,6 +628,20 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
+        cli::Command::Claude { .. } => unreachable!("handled at the start of run"),
+        cli::Command::Plugin { action } => match action {
+            cli::PluginAction::Install {
+                integration,
+                files_only,
+                json,
+            } => integration.install(&bs, files_only, json),
+            cli::PluginAction::Uninstall { integration, json } => integration.uninstall(&bs, json),
+            cli::PluginAction::Path { integration } => {
+                println!("{}", integration.dir(&bs).display());
+                Ok(())
+            }
+            cli::PluginAction::List { json } => babysit::plugin::list(&bs, json),
+        },
         cli::Command::Pi { action } => match action {
             cli::PiAction::Install { files_only, json } => {
                 babysit::pi::install(&bs, files_only, json)

@@ -51,6 +51,22 @@ self-updates cargo/binary installs; Nix installs are managed by Nix.
 
 Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 
+### Agent plugins
+
+The binary ships the agent integrations, always at its own version. "Plugin"
+is babysit's umbrella term; pi calls its kind an extension.
+
+```sh
+babysit plugin install pi      # pi-babysit, the pi extension (docs/pi.md)
+babysit plugin install claude  # the Claude Code plugin (docs/claude.md)
+babysit plugin list            # installed or not, version, directory
+```
+
+Both give the agent the same tools (`babysit_run`, `babysit_check`,
+`babysit_send`, `babysit_wait`, `babysit_kill`); each starts agents of its own
+kind (pi agents from pi, Claude Code agents from Claude Code), on this machine
+or any babysit host. `babysit upgrade` refreshes every installed plugin.
+
 ## Subcommands
 
 | Command | Description |
@@ -62,7 +78,7 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
 | `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory; a path naming no file is retried as pi's `read` retries it (e.g. a macOS screenshot name typed with a plain space before `PM`) |
 | `put` | Write stdin to a new file for a session: `put -s ID NAME` writes `~/.babysit/uploads/ID/NAME` ("NAME 2.ext" if taken) and prints its path |
-| `send` | Send text and Enter to stdin (`-n` no Enter; `--json`; `--key` sends at most once per key) |
+| `send` | Send text and Enter to stdin (`-n` no Enter; `--json`; `--key` sends at most once per key; `--eof` ends the input, closing a `--no-tty` session's stdin) |
 | `key` | Send named keys (`Enter`, `Up`, `Esc`, `C-c`, `F1`, …) |
 | `expect` | Block until a regex appears (`--screen` matches the rendered TUI) |
 | `wait-idle` | Block until output is quiet for `--settle` |
@@ -76,8 +92,8 @@ Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 | `kill` | Terminate the command's process group (graceful signal, then forced escalation) and return only after exit is confirmed |
 | `attach` / `detach` | Attach your terminal (detach: `Ctrl-\ Ctrl-\`; `--from-now`/`--since` skip the replay) / detach others |
 | `prune` | Delete finished or dead sessions and their uploads |
-| `upgrade` | Self-update (also refreshes an installed pi extension) |
-| `pi` | Install the pi extension: `pi install [--files-only]\|uninstall\|path` |
+| `upgrade` | Self-update (also refreshes installed plugins) |
+| `plugin` | Agent integrations: `plugin install [--files-only]\|uninstall\|path <pi\|claude>`, `plugin list` |
 | `hosts` | Babysit hosts on the tailnet and whether they answer (`--json`) |
 | `serve` | Tailnet gateway for `--host ts://…`; `serve install\|uninstall\|status` |
 | `tailnet` | `tailnet status` / `tailnet login` for the local serve |
@@ -97,4 +113,5 @@ cargo build --release   # target/release/babysit
 - [Concepts](docs/concepts.md): how it works, namespaces, titles, automation across hosts
 - [Remote hosts](docs/hosts.md): tailnet hosts (`--host ts://<name>`)
 - [pi extension](docs/pi.md)
+- [Claude Code plugin](docs/claude.md)
 - [Library use](docs/library.md)

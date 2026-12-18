@@ -135,7 +135,7 @@ _babysit() {
                 'upgrade:Self-update to the latest version'
                 'serve:Tailnet gateway for --host ts://NAME (install/uninstall/status)'
                 'tailnet:Tailnet node status/login of the local serve'
-                'pi:Install the pi extension (install/uninstall/path)'
+                'plugin:Install the pi extension or the Claude Code plugin (install/uninstall/path/list)'
                 'config:Output shell integration (eval "$(babysit config zsh)")'
                 'help:Show help for a subcommand'
             )
@@ -258,6 +258,7 @@ _babysit() {
                         '(-n --no-newline)'{-n,--no-newline}'[Do not append a trailing newline]' \
                         '--json[Emit JSON {sent, offset}]' \
                         '--key=[Idempotency key: a repeat writes nothing]:key: ' \
+                        '--eof[End the input (close a --no-tty session stdin) instead of sending text]' \
                         ':text: '
                     ;;
                 key)
@@ -351,21 +352,28 @@ _babysit() {
                         '1:action:((status\:"Show node state" login\:"Log the node in"))' \
                         '--json[Output as JSON (status)]'
                     ;;
-                pi)
+                plugin)
                     if (( CURRENT == 2 )); then
                         local -a actions
                         # shellcheck disable=SC2034  # used by _describe below
-                        actions=('install:Install and register the extension' 'uninstall:Unregister and delete the extension' 'path:Print the extension directory')
+                        actions=('install:Install and register a plugin' 'uninstall:Unregister and delete a plugin' 'path:Print a plugin directory' 'list:List the plugins')
                         _describe 'action' actions
                     else
                         case ${words[2]} in
                             install)
                                 _arguments \
+                                    '1:integration:(pi claude)' \
                                     '--files-only[Only rewrite the files]' \
                                     '--json[Emit a JSON result]'
                                 ;;
                             uninstall)
-                                _arguments '--json[Emit a JSON result]'
+                                _arguments '1:integration:(pi claude)' '--json[Emit a JSON result]'
+                                ;;
+                            path)
+                                _arguments '1:integration:(pi claude)'
+                                ;;
+                            list)
+                                _arguments '--json[Emit JSON]'
                                 ;;
                         esac
                     fi
@@ -388,7 +396,7 @@ _babysit() {
                             screenshot cat put
                             wait restart kill send key expect wait-idle resize
                             flag unflag parent title activity attach detach prune upgrade serve
-                            tailnet pi config
+                            tailnet plugin config
                         )
                         _describe 'subcommand' helpcmds
                     fi

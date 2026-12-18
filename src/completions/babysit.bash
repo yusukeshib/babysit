@@ -17,7 +17,7 @@ _babysit() {
 	local cur prev words cword
 	_init_completion || return
 
-	local subcommands="run list hosts host-label host-description events status log screenshot cat put wait restart kill send key expect wait-idle resize flag unflag parent title activity attach detach prune upgrade serve tailnet pi config help"
+	local subcommands="run list hosts host-label host-description events status log screenshot cat put wait restart kill send key expect wait-idle resize flag unflag parent title activity attach detach prune upgrade serve tailnet plugin config help"
 	local keys="Enter Tab Esc Space Backspace Up Down Left Right Home End Insert Delete PageUp PageDown F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 C-c C-d C-z C-l"
 
 	# The subcommand follows an optional `--host H` (or `--host=H`, which
@@ -67,7 +67,7 @@ _babysit() {
 		;;
 	esac
 
-	# The action of a subcommand that has actions (serve, tailnet, pi, config).
+	# The action of a subcommand that has actions (serve, tailnet, plugin, config).
 	local action="${words[subcmd_index + 1]}"
 	local first_arg=$((cword == subcmd_index + 1))
 
@@ -113,7 +113,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --timeout" -- "$cur"))
 		;;
 	send | type)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session -n --no-newline --json --key" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session -n --no-newline --json --key --eof" -- "$cur"))
 		;;
 	key)
 		if [[ "$cur" == -* ]]; then
@@ -170,14 +170,16 @@ _babysit() {
 			COMPREPLY=($(compgen -W "--json" -- "$cur"))
 		fi
 		;;
-	pi)
+	plugin)
 		if ((first_arg)); then
-			COMPREPLY=($(compgen -W "install uninstall path" -- "$cur"))
+			COMPREPLY=($(compgen -W "install uninstall path list" -- "$cur"))
 		elif [[ "$cur" == -* ]]; then
 			case "$action" in
 			install) COMPREPLY=($(compgen -W "--files-only --json" -- "$cur")) ;;
-			uninstall) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+			uninstall | list) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
 			esac
+		elif [[ "$action" == install || "$action" == uninstall || "$action" == path ]]; then
+			COMPREPLY=($(compgen -W "pi claude" -- "$cur"))
 		fi
 		;;
 	config)

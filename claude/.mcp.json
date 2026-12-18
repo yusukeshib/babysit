@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "babysit": {
+      "command": "babysit",
+      "args": ["claude", "mcp", "--plugin-root", "${CLAUDE_PLUGIN_ROOT}"]
+    }
+  }
+}
