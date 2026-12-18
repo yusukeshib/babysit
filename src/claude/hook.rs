@@ -253,6 +253,7 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
             if dir.join("shutdown-request").exists() {
                 // babysit_kill { id: "self" }: end this Claude once its reply is out.
                 set_activity(&dir, Activity::Idle, ctx);
+                let _ = write_atomic(&dir.join("exiting"), "self");
                 sleep_ms(500).await;
                 end_claude(claude_pid, ctx.session_id(), agent, false).await;
                 return 0;
@@ -472,7 +473,12 @@ async fn wait_for_notification(dir: &Path, claude_pid: i32, ctx: &mut HookContex
     let _ = write_atomic(&waiter, &me);
     let deadline = now_ms() + WAITER_LIFETIME_MS;
     while now_ms() < deadline {
-        if read_text(&waiter).as_deref() != Some(me.as_str()) || !is_alive(claude_pid) {
+        // An ending agent waits for no notification: `claude -p` waits for
+        // this async hook before it exits at the end of its input.
+        if read_text(&waiter).as_deref() != Some(me.as_str())
+            || !is_alive(claude_pid)
+            || dir.join("exiting").exists()
+        {
             return 0;
         }
         if !pending_notifications(dir).is_empty() {
