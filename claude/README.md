@@ -23,13 +23,14 @@ for how it works and where it differs from pi-babysit.
 
 ## Contents
 
-- `.mcp.json`, `dist/mcp-server.mjs`: the MCP server: the tools and the
+The plugin holds no code. Its MCP server and hooks are hidden subcommands of
+the babysit binary, run as `babysit` from the `PATH` Claude Code runs with,
+so a host needs only `claude` and babysit.
+
+- `.mcp.json` (`babysit claude mcp`): the MCP server: the tools and the
   poller that queues notifications.
-- `hooks/hooks.json`, `dist/hook.mjs`: notification delivery (PostToolUse
+- `hooks/hooks.json` (`babysit claude hook <Event>`): notification delivery (PostToolUse
   wake-up, Stop, UserPromptSubmit), activity, the Bash guard against TUI
   agents, the quit cleanup (SessionEnd), and inside an agent its budget, time
   warning and idle reap.
 - `skills/babysit/SKILL.md`: when and how to use the tools.
-
-The bundles in `dist/` are built from `src/` with `bun build.ts` and
-committed; `bun build.ts --check` verifies they match.

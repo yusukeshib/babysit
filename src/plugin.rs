@@ -292,11 +292,15 @@ pub fn emit(json: bool, data: serde_json::Value, human: &[String]) -> Result<()>
 }
 
 /// The version of the installed files: `version` of the installed
-/// `package.json`, when present.
+/// `package.json` (pi) or `.claude-plugin/plugin.json` (Claude Code).
 fn installed_version(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value["version"].as_str().map(String::from)
+    ["package.json", ".claude-plugin/plugin.json"]
+        .iter()
+        .find_map(|manifest| {
+            let text = std::fs::read_to_string(dir.join(manifest)).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            value["version"].as_str().map(String::from)
+        })
 }
 
 /// `babysit plugin list`: each integration, whether its files are installed,

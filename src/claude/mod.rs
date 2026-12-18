@@ -1,15 +1,27 @@
 //! `babysit plugin install claude`: install the babysit plugin for Claude
 //! Code that ships inside this binary.
 //!
-//! The plugin's files live in `claude/` of this repository (the bundles in
-//! `claude/dist/` are built by `claude/build.ts` and committed, so building
-//! babysit needs no bun or node) and are embedded at build time. Install
+//! The plugin's files live in `claude/` of this repository and are embedded
+//! at build time. They hold no code: its MCP server and hooks are hidden
+//! subcommands of this binary (`babysit claude mcp`, `babysit claude hook
+//! <Event>`, `babysit claude reap`), found as `babysit` on the PATH Claude
+//! Code runs them with, so a host needs only `claude` and babysit. Install
 //! writes them to `<root>/claude/`, which is also a one-plugin marketplace,
 //! and registers it with Claude Code: `claude plugin marketplace add <dir>`
 //! (or `marketplace update babysit` when already added), then
 //! `claude plugin install babysit@babysit` (or `plugin update`). Claude Code
 //! copies an installed plugin into its own cache, so `babysit upgrade` runs
 //! the whole install again, not only the file rewrite.
+
+pub mod bs;
+pub mod guard;
+pub mod hook;
+pub mod limits;
+pub mod mcp;
+pub mod state;
+pub mod stream;
+pub mod tools;
+pub mod util;
 
 use crate::Babysit;
 use crate::plugin::{File, RemoveReport, emit, executable, remove_files, shell_quote, write_files};
@@ -19,22 +31,19 @@ use std::process::{Command, Stdio};
 
 macro_rules! file {
     ($name:literal) => {
-        ($name, include_str!(concat!("../claude/", $name)), false)
+        ($name, include_str!(concat!("../../claude/", $name)), false)
     };
 }
 
-/// The plugin's runtime files: package.json `files` plus package.json itself.
+/// The plugin's files.
 pub const FILES: &[File] = &[
     file!(".claude-plugin/plugin.json"),
     file!(".claude-plugin/marketplace.json"),
     file!(".mcp.json"),
     file!("hooks/hooks.json"),
     file!("skills/babysit/SKILL.md"),
-    file!("dist/mcp-server.mjs"),
-    file!("dist/hook.mjs"),
     file!("README.md"),
     file!("LICENSE"),
-    file!("package.json"),
 ];
 
 /// Environment variable overriding the `claude` executable (used by tests).
@@ -282,38 +291,71 @@ mod tests {
 
     #[test]
     fn versions_match_the_crate() {
-        for manifest in [
-            include_str!("../claude/package.json"),
-            include_str!("../claude/.claude-plugin/plugin.json"),
-        ] {
-            assert_eq!(
-                json(manifest)["version"].as_str(),
-                Some(env!("CARGO_PKG_VERSION")),
-                "claude/package.json and claude/.claude-plugin/plugin.json versions must equal Cargo.toml's; bump all"
-            );
-        }
+        assert_eq!(
+            json(include_str!("../../claude/.claude-plugin/plugin.json"))["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "claude/.claude-plugin/plugin.json's version must equal Cargo.toml's; bump both"
+        );
     }
 
     #[test]
-    fn embedded_files_match_package_files() {
-        let package = json(include_str!("../claude/package.json"));
-        let mut expected: Vec<String> = package["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f.as_str().unwrap().to_string())
-            .collect();
-        expected.push("package.json".into());
-        expected.sort();
+    fn every_file_in_claude_dir_is_embedded() {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, base, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("claude");
+        let mut found = Vec::new();
+        walk(&base, &base, &mut found);
+        found.sort();
         let mut embedded: Vec<String> = FILES.iter().map(|(n, _, _)| n.to_string()).collect();
         embedded.sort();
-        assert_eq!(embedded, expected);
+        assert_eq!(embedded, found);
+    }
+
+    /// The plugin runs nothing but `babysit claude ...` subcommands that exist.
+    #[test]
+    fn hooks_and_mcp_server_run_babysit_subcommands() {
+        let mcp = json(include_str!("../../claude/.mcp.json"));
+        assert_eq!(mcp["mcpServers"]["babysit"]["command"], "babysit");
+        assert_eq!(mcp["mcpServers"]["babysit"]["args"][0], "claude");
+        assert_eq!(mcp["mcpServers"]["babysit"]["args"][1], "mcp");
+        let hooks = include_str!("../../claude/hooks/hooks.json");
+        let hooks = json(hooks);
+        let mut events = Vec::new();
+        for groups in hooks["hooks"].as_object().unwrap().values() {
+            for group in groups.as_array().unwrap() {
+                for hook in group["hooks"].as_array().unwrap() {
+                    let command = hook["command"].as_str().unwrap();
+                    let (_, event) = command
+                        .split_once("exec babysit claude hook ")
+                        .unwrap_or_else(|| panic!("{command}"));
+                    assert!(hook::EVENTS.contains(&event), "{event}");
+                    events.push(event.to_string());
+                }
+            }
+        }
+        events.sort();
+        let mut all: Vec<String> = hook::EVENTS.iter().map(|e| e.to_string()).collect();
+        all.sort();
+        assert_eq!(events, all);
     }
 
     #[test]
     fn marketplace_and_plugin_names_match_the_manifests() {
-        let market = json(include_str!("../claude/.claude-plugin/marketplace.json"));
-        let plugin = json(include_str!("../claude/.claude-plugin/plugin.json"));
+        let market = json(include_str!("../../claude/.claude-plugin/marketplace.json"));
+        let plugin = json(include_str!("../../claude/.claude-plugin/plugin.json"));
         assert_eq!(market["name"], MARKETPLACE);
         assert_eq!(
             format!("{}@{}", plugin["name"].as_str().unwrap(), MARKETPLACE),

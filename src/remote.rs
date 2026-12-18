@@ -144,6 +144,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         | C::Tailnet { .. }
         | C::Pi { .. }
         | C::Plugin { .. }
+        | C::Claude { .. }
         | C::Config { .. } => Closed,
     }
 }

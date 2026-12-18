@@ -76,6 +76,25 @@ fn main() -> Result<()> {
 }
 
 async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
+    // The Claude Code plugin's runtime: local only, and independent of the
+    // babysit state root (it calls the babysit CLI like any client).
+    if let cli::Command::Claude { action } = cli.command {
+        if cli.host != "local" {
+            bail!("this command cannot be routed with --host");
+        }
+        use babysit::claude::{hook, mcp};
+        let code = match action {
+            cli::ClaudeAction::Mcp { plugin_root } => mcp::main(plugin_root).await?,
+            cli::ClaudeAction::Hook { event } => hook::main(&event).await,
+            cli::ClaudeAction::Reap {
+                dir,
+                pid,
+                ms,
+                token,
+            } => hook::reap_main(dir, pid, ms, token).await,
+        };
+        std::process::exit(code);
+    }
     if matches!(cli.command, cli::Command::RemoteInfo) {
         return remote::print_info();
     }
@@ -250,6 +269,7 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
             cli::Command::Config { .. }
             | cli::Command::Pi { .. }
             | cli::Command::Plugin { .. }
+            | cli::Command::Claude { .. }
             | cli::Command::RemoteInfo
             | cli::Command::HostInfo
             | cli::Command::RemoteBridge { .. }
@@ -591,6 +611,7 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
+        cli::Command::Claude { .. } => unreachable!("handled at the start of run"),
         cli::Command::Plugin { action } => match action {
             cli::PluginAction::Install {
                 integration,

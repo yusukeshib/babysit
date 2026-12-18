@@ -12,6 +12,15 @@ notifications that wake the session, a usage ledger and quit cleanup.
 
 ## Install
 
+A host needs only `claude` (logged in) and babysit. The plugin holds no
+code: its MCP server and hooks are hidden subcommands of the babysit binary
+(`babysit claude mcp`, `babysit claude hook <Event>`, `babysit claude reap`),
+so no Node.js or other runtime is needed. Claude Code runs them as
+`babysit`, looked up on the `PATH` Claude Code itself runs with (the same
+way pi-babysit finds `babysit`): install babysit into a directory on that
+`PATH`. When `babysit` is missing there, the plugin's MCP server fails to
+start and its hooks report `babysit: command not found`.
+
 ```sh
 babysit plugin install claude
 ```
@@ -39,7 +48,9 @@ named `babysit`, install stops and says so.
 kind an extension (see [pi.md](pi.md)).
 
 For development, `claude --plugin-dir <checkout>/claude` loads the plugin
-from a checkout without installing it.
+from a checkout without installing it; put the babysit you built first on
+`PATH` (for example `PATH=$PWD/target/debug:$PATH claude --plugin-dir
+$PWD/claude`), since that binary runs the MCP server and hooks.
 
 To run agents on another host, that host needs `claude` installed and logged
 in, and the plugin installed there (`babysit plugin install claude`).
@@ -82,13 +93,14 @@ the install instruction; so does an agent whose session ends first (for
 example `claude` missing on a remote host). A local agent of a plugin loaded
 with `--plugin-dir` gets the same `--plugin-dir`.
 
-**MCP server** (`dist/mcp-server.mjs`, one per Claude Code process). It holds
+**MCP server** (`babysit claude mcp`, one per Claude Code process; a
+newline-delimited JSON-RPC server on stdio). It holds
 the tools and a poller (every 1.5 s) that queues a notification when a
 process this session started ends (grouped by `notificationGroup`), or when
 an agent's owed task settles or the agent ends. Every report is claimed once,
 so a result a wait collected is not notified again.
 
-**Hooks** (`dist/hook.mjs`, `hooks/hooks.json`), in every Claude that loads the
+**Hooks** (`babysit claude hook <Event>`, wired in `hooks/hooks.json`), in every Claude that loads the
 plugin:
 
 - `PostToolUse` on the babysit tools, `asyncRewake`: the one notification
@@ -169,9 +181,13 @@ are gone.
 
 ## Development
 
+The runtime is Rust, in `src/claude/` (`mcp.rs`, `hook.rs`, `tools.rs`,
+`stream.rs`, `limits.rs`, `guard.rs`, `state.rs`, `bs.rs`); the tool schemas
+are `src/claude/tools.json`. `claude/` holds only the plugin's manifests,
+hook wiring, skill, README and license, embedded into the binary.
+
 ```sh
-cd claude
-bun build.ts         # rebuild dist/ (committed; cargo embeds it)
-bun build.ts --check # fail when dist/ is stale (CI)
-bun test             # unit tests: stream parsing on recorded output, hooks, limits, guard
+cargo test --lib claude::   # stream parsing on recorded output (tests/fixtures/claude), hooks, limits, guard
+cargo test --test claude    # the MCP server over stdio and the hooks, with real babysit sessions
+cargo test --test plugin    # babysit plugin install|uninstall|path|list with a fake claude
 ```

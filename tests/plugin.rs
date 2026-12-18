@@ -82,9 +82,10 @@ fn claude_install_writes_the_plugin_and_registers_a_marketplace() {
     assert_eq!(out["claude"]["marketplace"], "added");
     assert_eq!(out["claude"]["plugin"], "installed");
     assert!(dir.join(".claude-plugin/plugin.json").is_file());
-    assert!(dir.join("dist/mcp-server.mjs").is_file());
-    assert!(dir.join("dist/hook.mjs").is_file());
-    assert!(!dir.join("libexec").exists(), "no relay launcher is shipped");
+    assert!(dir.join(".mcp.json").is_file());
+    assert!(dir.join("hooks/hooks.json").is_file());
+    // No code is shipped: the MCP server and hooks are `babysit claude ...`.
+    assert!(!dir.join("dist").exists() && !dir.join("package.json").exists());
     assert_eq!(
         calls(&root),
         vec![
@@ -110,13 +111,13 @@ fn claude_install_writes_the_plugin_and_registers_a_marketplace() {
         r#"[{"id":"babysit@babysit","scope":"user"}]"#,
     )
     .unwrap();
-    std::fs::write(dir.join("dist/stale.mjs"), "x").unwrap();
+    std::fs::write(dir.join("hooks/stale.json"), "x").unwrap();
     let out = json(&babysit(
         &root,
         Some(&claude),
         &["plugin", "install", "claude", "--json"],
     ));
-    assert_eq!(out["removed"], serde_json::json!(["dist/stale.mjs"]));
+    assert_eq!(out["removed"], serde_json::json!(["hooks/stale.json"]));
     assert_eq!(
         calls(&root),
         vec![
@@ -205,6 +206,13 @@ fn path_and_list_cover_every_integration() {
     assert_eq!(rows[1]["name"], "claude");
     assert_eq!(rows[1]["installed"], false);
     assert_eq!(rows[1]["version"], Value::Null);
+    json(&babysit(
+        &root,
+        None,
+        &["plugin", "install", "claude", "--files-only", "--json"],
+    ));
+    let rows = json(&babysit(&root, None, &["plugin", "list", "--json"]));
+    assert_eq!(rows[1]["version"], env!("CARGO_PKG_VERSION"));
     // The old form stays as a hidden alias.
     let out = babysit(&root, None, &["pi", "path"]);
     assert_eq!(
@@ -214,5 +222,6 @@ fn path_and_list_cover_every_integration() {
     let help = String::from_utf8_lossy(&babysit(&root, None, &["--help"]).stdout).into_owned();
     assert!(help.contains("plugin"));
     assert!(!help.lines().any(|l| l.trim_start().starts_with("pi ")));
+    assert!(!help.lines().any(|l| l.trim_start().starts_with("claude ")));
     std::fs::remove_dir_all(&root).unwrap();
 }

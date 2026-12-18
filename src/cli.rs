@@ -845,6 +845,12 @@ pub enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// Internal: the Claude Code plugin's runtime (its MCP server and hooks)
+    #[command(name = "claude", hide = true)]
+    Claude {
+        #[command(subcommand)]
+        action: ClaudeAction,
+    },
     /// Alias of `babysit plugin ... pi`
     #[command(hide = true)]
     Pi {
@@ -914,6 +920,25 @@ pub enum PluginAction {
         /// Emit JSON instead of a table
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClaudeAction {
+    /// The plugin's stdio MCP server (the babysit tools)
+    Mcp {
+        /// The plugin's directory (`${CLAUDE_PLUGIN_ROOT}`)
+        #[arg(long = "plugin-root", value_name = "DIR")]
+        plugin_root: Option<std::path::PathBuf>,
+    },
+    /// One hook event, with the hook input on stdin
+    Hook { event: String },
+    /// An agent's idle-reap timer
+    Reap {
+        dir: std::path::PathBuf,
+        pid: i32,
+        ms: i64,
+        token: String,
     },
 }
 
