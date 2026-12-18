@@ -1047,7 +1047,12 @@ pub async fn read_status(bs: &Babysit, id: &str) -> Result<Status> {
 
 /// Change only the parent link (`None` removes it: the session becomes
 /// top-level). The worker keeps its own session id and control socket.
-pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: Option<&str>) -> Result<()> {
+/// Returns the new parent's host (`ts://<name>`) when it is not this one.
+pub(crate) async fn write_parent(
+    bs: &Babysit,
+    id: &str,
+    parent: Option<&str>,
+) -> Result<Option<String>> {
     use tokio::io::AsyncWriteExt as _;
 
     // Two concurrent changes must not each pass the cycle check against the old tree.
@@ -1067,15 +1072,17 @@ pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: Option<&str>) -
     if stored.get("id").is_none_or(|value| value != id) {
         return Err(anyhow!("no session matching `{id}`"));
     }
-    match parent {
+    let parent_host = match parent {
         Some(parent) => {
-            check_new_parent(bs, id, parent).await?;
+            let host = check_new_parent(bs, id, parent).await?;
             stored.insert("parent".into(), parent.into());
+            host
         }
         None => {
             stored.remove("parent");
+            None
         }
-    }
+    };
     let bytes = serde_json::to_vec_pretty(&stored)?;
     let tmp = unique_temp_path(&bs.session_dir(id), "meta.json");
     let mut file = tokio::fs::OpenOptions::new()
@@ -1094,32 +1101,65 @@ pub(crate) async fn write_parent(bs: &Babysit, id: &str, parent: Option<&str>) -
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(error).with_context(|| format!("writing parent for {id}"));
     }
-    mark_registry_changed(bs).await
+    mark_registry_changed(bs).await?;
+    Ok(parent_host)
 }
 
-/// A new parent of `id` must be running here, and it and its ancestors
-/// must be known here and must not lead back to `id`. Called with the
-/// session tree locked.
-async fn check_new_parent(bs: &Babysit, id: &str, parent: &str) -> Result<()> {
+/// A new parent of `id` must be running, and it and its ancestors must not
+/// lead back to `id`. Called with the session tree locked, so the links on
+/// this host are checked and changed atomically. A parent or ancestor that
+/// is not here is looked up on the other babysit hosts ([`OtherHosts`]):
+/// a snapshot, as nothing locks their registries, and an error when a host
+/// that may have it cannot be read. Returns the parent's host when it is
+/// another one.
+async fn check_new_parent(bs: &Babysit, id: &str, parent: &str) -> Result<Option<String>> {
+    use crate::other_hosts::OtherHosts;
+
+    validate_id(parent)?;
     let mut seen = std::collections::HashSet::from([id.to_owned()]);
-    let mut current = resolve_one(bs, parent).await?;
+    let mut others = OtherHosts::default();
+    let mut parent_host = None;
+    let mut current = parent.to_owned();
     loop {
-        if !seen.insert(current.clone()) {
+        if current == id {
             return Err(anyhow!("parent {parent} would create a cycle"));
         }
-        let meta = read_meta(bs, &current).await?;
-        if meta.id != current {
-            return Err(anyhow!("no session matching `{current}`"));
+        // Concurrent changes on different hosts can leave a cycle above the
+        // new parent; `--clear` on one of its links breaks it.
+        if !seen.insert(current.clone()) {
+            return Err(anyhow!(
+                "the ancestors of {parent} already form a cycle at {current}; break it with `babysit parent -s {current} --clear` on its host"
+            ));
         }
-        if current == parent && !is_owner_alive(&meta, &read_status(bs, parent).await?) {
-            return Err(anyhow!("parent {parent} is not running"));
-        }
-        let Some(ancestor) = meta.parent else { break };
-        current = resolve_one(bs, &ancestor)
-            .await
-            .with_context(|| format!("cannot verify ancestor {ancestor} of {parent} locally"))?;
+        let ancestor = if resolve_one(bs, &current).await.is_ok() {
+            let meta = read_meta(bs, &current).await?;
+            if meta.id != current {
+                return Err(anyhow!("no session matching `{current}`"));
+            }
+            if current == parent && !is_owner_alive(&meta, &read_status(bs, parent).await?) {
+                return Err(anyhow!("parent {parent} is not running"));
+            }
+            meta.parent
+        } else {
+            let remote = others.find(bs, &current).await.map_err(|why| {
+                if current == parent {
+                    anyhow!("cannot find parent {parent}: {why}")
+                } else {
+                    anyhow!("cannot verify ancestor {current} of {parent}: {why}")
+                }
+            })?;
+            if current == parent {
+                if !remote.running {
+                    return Err(anyhow!("parent {parent} on {} is not running", remote.host));
+                }
+                parent_host = Some(remote.host);
+            }
+            remote.parent
+        };
+        let Some(ancestor) = ancestor else { break };
+        current = ancestor;
     }
-    Ok(())
+    Ok(parent_host)
 }
 
 /// Write an attention note for a session (`babysit flag`). Creates the
@@ -1510,7 +1550,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = std::env::temp_dir().join(format!("babysit-parent-{}", new_id()));
-        let bs = Babysit::new(&root);
+        // No serve here: a parent that is not on this host cannot be looked
+        // up elsewhere.
+        let bs = Babysit::new(&root).with_sockets_dir(root.join("sockets"));
         for id in ["a", "b", "c"] {
             let mut meta = test_meta(id);
             meta.babysit_pid = std::process::id();

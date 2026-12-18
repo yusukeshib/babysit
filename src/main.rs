@@ -261,6 +261,26 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
             } => {
                 bail!("this command cannot be routed with --host");
             }
+            cli::Command::Parent {
+                parent: Some(_), ..
+            } => {
+                let args = remote::strip_host_args(&raw[1..])?;
+                let code = remote::proxy(&bs, &host, &args).await?;
+                // An older babysit there looks for the parent and its
+                // ancestors on its own host only, and says no more than
+                // that it found none.
+                if code != 0
+                    && code != remote::TRANSPORT_FAILURE
+                    && let Ok(info) = remote::verify(&bs, &host).await
+                    && version_before(&info.version, CROSS_HOST_PARENTS)
+                {
+                    eprintln!(
+                        "babysit: {host} runs babysit {}; a parent or ancestor on another host needs babysit {CROSS_HOST_PARENTS} or later there",
+                        info.version
+                    );
+                }
+                std::process::exit(code);
+            }
             _ => {
                 let args = remote::strip_host_args(&raw[1..])?;
                 let code = remote::proxy(&bs, &host, &args).await?;
@@ -677,6 +697,22 @@ fn expand_shorthand(raw: Vec<String>) -> Result<Vec<String>, &'static str> {
     Ok(args)
 }
 
+/// The first babysit whose `parent` command accepts a parent, or ancestors,
+/// on another host.
+const CROSS_HOST_PARENTS: &str = "0.55.0";
+
+/// Whether `version` (`MAJOR.MINOR.PATCH`, maybe with a suffix) is older
+/// than `min`. An unparsable version is not known to be older.
+fn version_before(version: &str, min: &str) -> bool {
+    fn parse(version: &str) -> Option<(u64, u64, u64)> {
+        let core = version.split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+        let version = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+    matches!((parse(version), parse(min)), (Some(v), Some(m)) if v < m)
+}
+
 /// Whether a remote `run` failed because that babysit predates `--parent`
 /// (clap's error for an unknown flag).
 fn rejects_parent_flag(stderr: &[u8]) -> bool {
@@ -733,10 +769,22 @@ fn env_namespace() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_shorthand, resolve_parent, utf8_args};
+    use super::{expand_shorthand, resolve_parent, utf8_args, version_before};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(version_before("0.54.0", "0.55.0"));
+        assert!(version_before("0.9.9", "0.55.0"));
+        assert!(!version_before("0.55.0", "0.55.0"));
+        assert!(!version_before("0.100.0", "0.55.0"));
+        assert!(!version_before("1.0.0-rc.1", "0.55.0"));
+        assert!(version_before("0.54.1+dirty", "0.55.0"));
+        assert!(!version_before("garbage", "0.55.0"));
+        assert!(!version_before("0.54", "0.55.0"));
     }
 
     #[test]

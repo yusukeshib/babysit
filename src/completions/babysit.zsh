@@ -281,7 +281,7 @@ _babysit() {
                         '(-s --session)'{-s,--session}'[Session id]:session:__babysit_sessions' \
                         '--json[Emit a JSON result]' \
                         '(1)--clear[Remove the parent (make the session top-level)]' \
-                        '(--clear)1:parent:__babysit_sessions'
+                        '(--clear)1:parent session (on any babysit host):__babysit_sessions'
                     ;;
                 title)
                     _arguments \

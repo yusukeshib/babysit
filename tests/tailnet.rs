@@ -27,6 +27,12 @@ fn short_home(label: &str) -> PathBuf {
 /// A fake local serve: answers `exec` for `babysit-box` by running the real
 /// exec server (with HOME = `home`) on the same connection. Records peers.
 fn fake_serve(home: &Path) -> Arc<Mutex<Vec<String>>> {
+    fake_serve_to(home, home)
+}
+
+/// [`fake_serve`] in `home`, whose ts://box runs babysit with HOME =
+/// `remote`: a second host with its own registry when the two differ.
+fn fake_serve_to(home: &Path, remote: &Path) -> Arc<Mutex<Vec<String>>> {
     let socket = home.join(".babysit-sockets/serve.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -99,7 +105,7 @@ fn fake_serve(home: &Path) -> Arc<Mutex<Vec<String>>> {
         &wrapper,
         format!(
             "#!/bin/sh\nHOME='{}' exec '{}' \"$@\"\n",
-            home.display(),
+            remote.display(),
             bin().display()
         ),
     )
@@ -954,5 +960,238 @@ async fn ts_run_without_parent_support_on_the_remote_still_starts() {
         .expect("the session started");
     assert_eq!(child["parent"], Value::Null);
     cli(&home, &["--host", "ts://box", "kill", "-s", "tsold"]).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Two hosts for `babysit parent`: this one (`home`) and ts://box, a babysit
+/// with its own registry (`remote`). The fake hosts list also has ts://gone,
+/// which is offline.
+struct TwoHosts {
+    home: PathBuf,
+    remote: PathBuf,
+}
+
+impl TwoHosts {
+    fn new(label: &str) -> Self {
+        let home = short_home(label);
+        let remote = short_home(&format!("{label}r"));
+        fake_serve_to(&home, &remote);
+        Self { home, remote }
+    }
+
+    /// Start `sh -c script` as `id` on `host` (`local` or `ts://box`), from
+    /// inside `parent` (`$BABYSIT_SESSION_ID`), detached.
+    async fn start(&self, host: &str, id: &str, parent: Option<&str>, script: &str) {
+        let mut command = Command::new(bin());
+        command
+            .env("HOME", &self.home)
+            .env_remove("BABYSIT_NAMESPACE")
+            .env_remove("BABYSIT_SESSION_ID");
+        if let Some(parent) = parent {
+            command.env("BABYSIT_SESSION_ID", parent);
+        }
+        let run = command
+            .args([
+                "--host", host, "run", "--id", id, "--detach", "--", "sh", "-c", script,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    /// `babysit parent -s child parent` here.
+    async fn reparent(&self, child: &str, parent: &str) -> Output {
+        cli(&self.home, &["parent", "-s", child, parent]).await
+    }
+
+    /// The `parent` of `id` on `host`, as `list --json` reports it.
+    async fn parent_of(&self, host: &str, id: &str) -> Value {
+        let list = cli(&self.home, &["--host", host, "list", "--json"]).await;
+        let rows: Value = serde_json::from_slice(&list.stdout).unwrap();
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} is listed on {host}"))["parent"]
+            .clone()
+    }
+
+    async fn finish(self, local: &[&str], remote: &[&str]) {
+        for id in local {
+            let _ = cli(&self.home, &["kill", "-s", id]).await;
+        }
+        for id in remote {
+            let _ = cli(&self.home, &["--host", "ts://box", "kill", "-s", id]).await;
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = std::fs::remove_dir_all(&self.remote);
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A parent on another host is accepted after its ancestors, here back on
+/// this host, are followed; the parent's host is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn parent_on_another_host_is_accepted() {
+    let hosts = TwoHosts::new("xpok");
+    hosts.start("local", "xchild", None, "sleep 30").await;
+    hosts.start("local", "xroot", None, "sleep 30").await;
+    hosts
+        .start("ts://box", "xparent", Some("xroot"), "sleep 30")
+        .await;
+    let set = hosts.reparent("xchild", "xparent").await;
+    assert!(set.status.success(), "{}", stderr(&set));
+    let said = String::from_utf8_lossy(&set.stdout);
+    assert!(
+        said.contains("set parent of session xchild to xparent (on ts://box)"),
+        "{said}"
+    );
+    assert_eq!(hosts.parent_of("local", "xchild").await, "xparent");
+    hosts.finish(&["xchild", "xroot"], &["xparent"]).await;
+}
+
+/// A cycle through another host is refused, and so is a parent whose
+/// ancestors already form one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_across_hosts_is_refused() {
+    let hosts = TwoHosts::new("xpcyc");
+    hosts.start("local", "cchild", None, "sleep 30").await;
+    // cparent (here) -> cremote (ts://box) -> cchild (here).
+    hosts
+        .start("ts://box", "cremote", Some("cchild"), "sleep 30")
+        .await;
+    hosts
+        .start("local", "cparent", Some("cremote"), "sleep 30")
+        .await;
+    let set = hosts.reparent("cchild", "cparent").await;
+    assert!(!set.status.success());
+    assert!(
+        stderr(&set).contains("parent cparent would create a cycle"),
+        "{}",
+        stderr(&set)
+    );
+    assert_eq!(hosts.parent_of("local", "cchild").await, Value::Null);
+
+    // cloop (here) and cloopr (ts://box) are each other's parent.
+    hosts
+        .start("local", "cloop", Some("cloopr"), "sleep 30")
+        .await;
+    hosts
+        .start("ts://box", "cloopr", Some("cloop"), "sleep 30")
+        .await;
+    let set = hosts.reparent("cchild", "cloop").await;
+    assert!(!set.status.success());
+    assert!(
+        stderr(&set).contains("the ancestors of cloop already form a cycle"),
+        "{}",
+        stderr(&set)
+    );
+    assert_eq!(hosts.parent_of("local", "cchild").await, Value::Null);
+    hosts
+        .finish(&["cchild", "cparent", "cloop"], &["cremote", "cloopr"])
+        .await;
+}
+
+/// A parent on another host must be running there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_parent_on_another_host_is_refused() {
+    let hosts = TwoHosts::new("xpdone");
+    hosts.start("local", "dchild", None, "sleep 30").await;
+    hosts.start("ts://box", "ddone", None, "exit 0").await;
+    let wait = cli(&hosts.home, &["--host", "ts://box", "wait", "-s", "ddone"]).await;
+    assert!(wait.status.success(), "{}", stderr(&wait));
+    let set = hosts.reparent("dchild", "ddone").await;
+    assert!(!set.status.success());
+    assert!(
+        stderr(&set).contains("parent ddone on ts://box is not running"),
+        "{}",
+        stderr(&set)
+    );
+    assert_eq!(hosts.parent_of("local", "dchild").await, Value::Null);
+    hosts.finish(&["dchild"], &["ddone"]).await;
+}
+
+/// An id that is on no reachable host is refused, naming the host that
+/// could not be read (ts://gone is offline), for the parent itself and for
+/// an ancestor.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_host_on_the_path_is_refused() {
+    let hosts = TwoHosts::new("xpgone");
+    hosts.start("local", "uchild", None, "sleep 30").await;
+    let set = hosts.reparent("uchild", "unowhere").await;
+    assert!(!set.status.success());
+    let error = stderr(&set);
+    assert!(error.contains("cannot find parent unowhere"), "{error}");
+    assert!(error.contains("ts://gone (offline)"), "{error}");
+
+    hosts
+        .start("ts://box", "uparent", Some("ulost"), "sleep 30")
+        .await;
+    let set = hosts.reparent("uchild", "uparent").await;
+    assert!(!set.status.success());
+    let error = stderr(&set);
+    assert!(
+        error.contains("cannot verify ancestor ulost of uparent"),
+        "{error}"
+    );
+    assert!(error.contains("ts://gone (offline)"), "{error}");
+    assert_eq!(hosts.parent_of("local", "uchild").await, Value::Null);
+    hosts.finish(&["uchild"], &["uparent"]).await;
+}
+
+/// A host whose babysit does not report parents cannot be followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_too_old_to_report_parents_is_refused() {
+    let hosts = TwoHosts::new("xpold");
+    hosts.start("local", "ochild", None, "sleep 30").await;
+    hosts.start("ts://box", "oparent", None, "sleep 30").await;
+    // From now on ts://box lists its sessions without `parent`.
+    std::fs::write(
+        hosts.home.join("remote-babysit"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = list ]; then HOME='{0}' '{1}' \"$@\" | grep -v '\"parent\":'; exit 0; fi\nHOME='{0}' exec '{1}' \"$@\"\n",
+            hosts.remote.display(),
+            bin().display()
+        ),
+    )
+    .unwrap();
+    let set = hosts.reparent("ochild", "oparent").await;
+    assert!(!set.status.success());
+    let error = stderr(&set);
+    assert!(error.contains("cannot find parent oparent"), "{error}");
+    assert!(
+        error.contains("ts://box (babysit there is older than 0.25.0"),
+        "{error}"
+    );
+    hosts.finish(&["ochild"], &["oparent"]).await;
+}
+
+/// A babysit on the child's host too old for parents on other hosts fails
+/// there; the caller adds why.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_babysit_on_the_childs_host_is_explained() {
+    let home = short_home("xpoldchild");
+    fake_serve(&home);
+    std::fs::write(
+        home.join("remote-babysit"),
+        "#!/bin/sh\ncase \"$1\" in\n__remote-info) echo '{\"protocol\":1,\"version\":\"0.54.0\"}';;\n*) echo 'babysit: no session matching `p`' >&2; exit 1;;\nesac\n",
+    )
+    .unwrap();
+    let set = cli(&home, &["--host", "ts://box", "parent", "-s", "c", "p"]).await;
+    assert_eq!(set.status.code(), Some(1));
+    let error = stderr(&set);
+    assert!(error.contains("no session matching `p`"), "{error}");
+    assert!(
+        error.contains("ts://box runs babysit 0.54.0; a parent or ancestor on another host needs babysit 0.55.0"),
+        "{error}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
