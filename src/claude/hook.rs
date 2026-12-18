@@ -308,6 +308,7 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
                     "Budget limit reached ({}); the grace period is over, so this task is stopped.",
                     counters.hard_reason.as_deref().unwrap_or_default()
                 )}));
+                hard_stopped(&dir, claude_pid, limits.as_ref(), ctx);
             }
             0
         }
@@ -328,7 +329,10 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
             write_counters(&dir, &counters);
             match action {
                 LimitAction::Context(text) => ctx.output(json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}})),
-                LimitAction::Stop(reason) => ctx.output(json!({"continue": false, "stopReason": reason})),
+                LimitAction::Stop(reason) => {
+                    ctx.output(json!({"continue": false, "stopReason": reason}));
+                    hard_stopped(&dir, claude_pid, Some(&limits), ctx);
+                }
                 LimitAction::None => {}
             }
             0
@@ -343,6 +347,23 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
             0
         }
         _ => 0,
+    }
+}
+
+/// A hook stopped the agent's turn with `continue: false`. Claude Code then
+/// ends the turn without running the Stop hook, so the agent is marked idle
+/// and its idle reaper armed here, as the Stop hook would.
+fn hard_stopped(
+    dir: &Path,
+    claude_pid: i32,
+    limits: Option<&super::limits::AgentLimits>,
+    ctx: &HookContext,
+) {
+    set_activity(dir, Activity::Idle, ctx);
+    if let Some(ms) = limits.and_then(|l| l.reap_after_ms)
+        && !has_pending_work(dir)
+    {
+        arm_reaper(dir, claude_pid, ms, ctx);
     }
 }
 
@@ -637,14 +658,16 @@ mod tests {
         )
         .await;
         assert!(out.contains("Stop calling tools"));
+        // Steering (a prompt while busy) keeps the task's counters.
+        run("UserPromptSubmit", json!({"prompt": "steer"}), env.clone()).await;
+        assert_eq!(read_counters(&dir).unwrap().tool_calls, 5);
         let (_, out, _) = run("AgentPreToolUse", json!({"tool_name": "Bash"}), env.clone()).await;
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["continue"],
             false
         );
-        // Steering (a prompt while busy) keeps the task's counters.
-        run("UserPromptSubmit", json!({"prompt": "steer"}), env.clone()).await;
-        assert_eq!(read_counters(&dir).unwrap().tool_calls, 5);
+        // Claude ends the turn without a Stop hook: the stop marks it idle.
+        assert_eq!(read_activity(&dir), Some(Activity::Idle));
         run("Stop", json!({}), env.clone()).await;
         run(
             "UserPromptSubmit",
