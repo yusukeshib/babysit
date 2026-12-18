@@ -567,13 +567,23 @@ pub enum Command {
     /// line feed (the PTY translates it), and full-screen TUIs and Windows
     /// programs (run from WSL) read it as Enter. A `--no-tty` session gets a
     /// line feed (`\n`).
+    ///
+    /// `--eof` sends no text and ends the command's input instead, after any
+    /// input already queued: a `--no-tty` session's stdin is closed (the
+    /// command reads end-of-file, and later sends fail); a PTY session gets
+    /// the terminal's end-of-file character (normally Ctrl-D, after a newline
+    /// when the last line has none) and stays open.
     #[command(alias = "type")]
     Send {
         #[command(flatten)]
         sel: SessionSel,
         /// Text to send (may start with `-`)
-        #[arg(allow_hyphen_values = true)]
-        text: String,
+        #[arg(allow_hyphen_values = true, required_unless_present = "eof")]
+        text: Option<String>,
+        /// End the command's input (close a `--no-tty` session's stdin)
+        /// instead of sending text
+        #[arg(long, conflicts_with_all = ["text", "no_newline", "key"])]
+        eof: bool,
         /// Don't append the trailing Enter
         #[arg(short = 'n', long = "no-newline")]
         no_newline: bool,
@@ -1078,7 +1088,8 @@ mod tests {
                 json,
                 sel,
                 key: None,
-            } => (text, no_newline, json, sel.session),
+                eof: false,
+            } => (text.unwrap(), no_newline, json, sel.session),
             other => panic!("{other:?}"),
         };
         assert_eq!(
@@ -1108,9 +1119,30 @@ mod tests {
     }
 
     #[test]
+    fn send_eof_takes_no_text() {
+        match parse(&["send", "-s", "x", "--eof", "--json"]).unwrap() {
+            Command::Send {
+                eof: true,
+                text: None,
+                json: true,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        for args in [
+            &["send", "-s", "x", "--eof", "hi"][..],
+            &["send", "-s", "x", "--eof", "-n"],
+            &["send", "-s", "x", "--eof", "--key", "k"],
+            &["send", "-s", "x"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
+    }
+
+    #[test]
     fn send_takes_a_bounded_non_empty_key() {
         let key = |args: &[&str]| match parse(args).unwrap() {
-            Command::Send { text, key, .. } => (text, key),
+            Command::Send { text, key, .. } => (text.unwrap(), key),
             other => panic!("{other:?}"),
         };
         assert_eq!(

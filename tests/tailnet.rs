@@ -305,6 +305,61 @@ async fn ts_send_with_a_repeated_key_writes_once() {
     assert_eq!(String::from_utf8_lossy(&log), "hi\n");
 }
 
+/// `send --eof` closes a `--no-tty` session's stdin, locally and through a
+/// remote host: `cat` reads end-of-file and exits 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_eof_ends_a_pipe_session_locally_and_remotely() {
+    let home = short_home("tseof");
+    fake_serve(&home);
+    for (id, host) in [("localeof", "local"), ("remoteeof", "ts://box")] {
+        let run = cli(
+            &home,
+            &[
+                "--host", host, "run", "--id", id, "--detach", "--no-tty", "--", "cat",
+            ],
+        )
+        .await;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let sent = cli(&home, &["--host", host, "send", "-s", id, "hi"]).await;
+        assert!(sent.status.success());
+        let eof = cli(
+            &home,
+            &["--host", host, "send", "-s", id, "--eof", "--json"],
+        )
+        .await;
+        assert!(
+            eof.status.success(),
+            "{}",
+            String::from_utf8_lossy(&eof.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&eof.stdout).unwrap(),
+            serde_json::json!({"eof": true})
+        );
+        let wait = cli(
+            &home,
+            &["--host", host, "wait", "-s", id, "--timeout", "10s"],
+        )
+        .await;
+        assert_eq!(
+            wait.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&wait.stderr)
+        );
+        let status = cli(&home, &["--host", host, "status", "-s", id, "--json"]).await;
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(status["status"]["exit_code"], 0, "{status}");
+        let log = std::fs::read(home.join(format!(".babysit/sessions/{id}/output.log"))).unwrap();
+        assert_eq!(String::from_utf8_lossy(&log), "hi\n");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn foreground_ts_run_attaches_and_returns_the_exit_code() {
     let home = short_home("tsfg");

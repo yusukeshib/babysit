@@ -78,7 +78,7 @@ or any babysit host. `babysit upgrade` refreshes every installed plugin.
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
 | `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory; a path naming no file is retried as pi's `read` retries it (e.g. a macOS screenshot name typed with a plain space before `PM`) |
 | `put` | Write stdin to a new file for a session: `put -s ID NAME` writes `~/.babysit/uploads/ID/NAME` ("NAME 2.ext" if taken) and prints its path |
-| `send` | Send text and Enter to stdin (`-n` no Enter; `--json`; `--key` sends at most once per key) |
+| `send` | Send text and Enter to stdin (`-n` no Enter; `--json`; `--key` sends at most once per key; `--eof` ends the input, closing a `--no-tty` session's stdin) |
 | `key` | Send named keys (`Enter`, `Up`, `Esc`, `C-c`, `F1`, …) |
 | `expect` | Block until a regex appears (`--screen` matches the rendered TUI) |
 | `wait-idle` | Block until output is quiet for `--settle` |

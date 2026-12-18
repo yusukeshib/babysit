@@ -258,6 +258,7 @@ _babysit() {
                         '(-n --no-newline)'{-n,--no-newline}'[Do not append a trailing newline]' \
                         '--json[Emit JSON {sent, offset}]' \
                         '--key=[Idempotency key: a repeat writes nothing]:key: ' \
+                        '--eof[End the input (close a --no-tty session stdin) instead of sending text]' \
                         ':text: '
                     ;;
                 key)

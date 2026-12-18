@@ -26,6 +26,15 @@ terminal sends for it, a carriage return, in a PTY session (the PTY gives
 programs that read lines a line feed), and a line feed in a `--no-tty`
 session.
 
+`send --eof` ends the command's input instead, after any input already
+queued, as the end of a file redirected to its stdin would: a `--no-tty`
+session's stdin is closed, so the command reads end-of-file and later sends
+fail; a PTY session gets the terminal's end-of-file character (normally
+Ctrl-D, after a newline when the last line has none) and its terminal stays
+open. It works for local and remote (`--host`) sessions. A program that
+exits at the end of its input (a REPL, `cat`, `claude -p --input-format
+stream-json`) thus ends cleanly instead of being killed.
+
 The worker is the terminal of a PTY session, as tmux is for its panes: it
 answers the command's status queries (`ESC [ 5 n`, and `ESC [ 6 n` with the
 cursor position on its virtual screen) whether or not a client is attached.

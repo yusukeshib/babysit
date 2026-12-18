@@ -501,20 +501,37 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
         cli::Command::Kill { sel, ns, json } => bs.kill(sel.session, &ns.filter()?, json).await,
         cli::Command::Send {
             sel,
+            eof: true,
+            json,
+            ..
+        } => bs.send_eof(sel.session, json).await,
+        cli::Command::Send {
+            sel,
             text,
             no_newline,
             json,
             key: None,
-        } => bs.send(sel.session, text, !no_newline, json).await,
+            ..
+        } => {
+            bs.send(sel.session, text.unwrap_or_default(), !no_newline, json)
+                .await
+        }
         cli::Command::Send {
             sel,
             text,
             no_newline,
             json,
             key: Some(key),
+            ..
         } => {
-            bs.send_keyed(sel.session, text, !no_newline, key, json)
-                .await
+            bs.send_keyed(
+                sel.session,
+                text.unwrap_or_default(),
+                !no_newline,
+                key,
+                json,
+            )
+            .await
         }
         cli::Command::Key { sel, keys, json } => bs.key(sel.session, keys, json).await,
         cli::Command::Expect {

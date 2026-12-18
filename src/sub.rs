@@ -444,6 +444,17 @@ impl Babysit {
         Ok(())
     }
 
+    /// `send --eof`: end the session's input (close a `--no-tty` session's
+    /// stdin). JSON prints `{"eof": true}`.
+    pub async fn send_eof(&self, session: Option<String>, json: bool) -> Result<()> {
+        let id = session::resolve(self, session).await?;
+        let data = operate(self, &id, &Request::EndInput, "send --eof").await?;
+        if json {
+            println!("{}", serde_json::to_string(&data)?);
+        }
+        Ok(())
+    }
+
     /// `send --key`: send at most once per idempotency key. A repeat of the
     /// key writes nothing and reports the first send's outcome as a
     /// duplicate (`"duplicate": true` in the JSON, a note on stderr

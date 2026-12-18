@@ -113,7 +113,7 @@ _babysit() {
 		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session --timeout" -- "$cur"))
 		;;
 	send | type)
-		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session -n --no-newline --json --key" -- "$cur"))
+		[[ "$cur" == -* ]] && COMPREPLY=($(compgen -W "-s --session -n --no-newline --json --key --eof" -- "$cur"))
 		;;
 	key)
 		if [[ "$cur" == -* ]]; then
