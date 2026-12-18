@@ -6,7 +6,7 @@
 //! running one. Installs managed by a package manager are left to it.
 
 use crate::Babysit;
-use crate::pi::{Refresh, refresh_after_upgrade};
+use crate::plugin::{Refresh, refresh_after_upgrade, refresh_command};
 use anyhow::{Context, Result, anyhow, bail};
 use semver::Version;
 use std::fs::{self, File};
@@ -83,15 +83,24 @@ pub fn run(bs: &Babysit) -> Result<i32> {
 
     println!("Upgraded from {current} to {}.", latest.version);
     // The extension must match the new binary; let the new binary write it.
-    match refresh_after_upgrade(bs, &exe) {
-        Refresh::NotInstalled => {}
-        Refresh::Updated => println!(
-            "Updated the pi extension to {}; run /reload in running pi sessions.",
-            latest.version
-        ),
-        Refresh::Failed(err) => eprintln!(
-            "warning: could not update the pi extension ({err}); run `babysit pi install --files-only`"
-        ),
+    for (integration, refresh) in refresh_after_upgrade(bs, &exe) {
+        match refresh {
+            Refresh::NotInstalled => {}
+            Refresh::Updated => println!(
+                "Updated {} to {}; {}.",
+                integration.label(),
+                latest.version,
+                match integration {
+                    crate::plugin::Integration::Pi => "run /reload in running pi sessions",
+                    crate::plugin::Integration::Claude => "restart running Claude Code sessions",
+                }
+            ),
+            Refresh::Failed(err) => eprintln!(
+                "warning: could not update {} ({err}); run `{}`",
+                integration.label(),
+                refresh_command(integration)
+            ),
+        }
     }
     Ok(0)
 }

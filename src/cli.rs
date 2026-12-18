@@ -839,7 +839,14 @@ pub enum Command {
         #[command(subcommand)]
         action: TailnetAction,
     },
-    /// Install the pi extension (pi-babysit) shipped with this binary
+    /// Install the agent integrations shipped with this binary (the pi
+    /// extension and the Claude Code plugin)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+    /// Alias of `babysit plugin ... pi`
+    #[command(hide = true)]
     Pi {
         #[command(subcommand)]
         action: PiAction,
@@ -872,6 +879,42 @@ impl ServeAction {
             Self::Status => "status",
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginAction {
+    /// Write the plugin to ~/.babysit/<pi|claude> and register it with the
+    /// agent (`pi install <dir>`; `claude plugin marketplace add <dir>` and
+    /// `claude plugin install babysit@babysit`)
+    Install {
+        #[arg(value_enum)]
+        integration: crate::plugin::Integration,
+        /// Only rewrite the files; leave the agent's settings alone
+        #[arg(long = "files-only")]
+        files_only: bool,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unregister the plugin from the agent and delete its directory
+    Uninstall {
+        #[arg(value_enum)]
+        integration: crate::plugin::Integration,
+        /// Emit a JSON result instead of a human message
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the plugin directory
+    Path {
+        #[arg(value_enum)]
+        integration: crate::plugin::Integration,
+    },
+    /// List the integrations: installed or not, version, directory
+    List {
+        /// Emit JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

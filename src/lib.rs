@@ -14,6 +14,7 @@
 pub mod attach;
 mod cache;
 pub mod cat;
+pub mod claude;
 pub mod cli;
 pub mod control;
 mod events;
@@ -24,6 +25,7 @@ mod other_hosts;
 pub mod pane;
 pub mod paths;
 pub mod pi;
+pub mod plugin;
 pub mod put;
 pub mod rawlog;
 pub mod remote;

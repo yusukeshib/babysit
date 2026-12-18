@@ -249,6 +249,7 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
             }
             cli::Command::Config { .. }
             | cli::Command::Pi { .. }
+            | cli::Command::Plugin { .. }
             | cli::Command::RemoteInfo
             | cli::Command::HostInfo
             | cli::Command::RemoteBridge { .. }
@@ -590,6 +591,19 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
+        cli::Command::Plugin { action } => match action {
+            cli::PluginAction::Install {
+                integration,
+                files_only,
+                json,
+            } => integration.install(&bs, files_only, json),
+            cli::PluginAction::Uninstall { integration, json } => integration.uninstall(&bs, json),
+            cli::PluginAction::Path { integration } => {
+                println!("{}", integration.dir(&bs).display());
+                Ok(())
+            }
+            cli::PluginAction::List { json } => babysit::plugin::list(&bs, json),
+        },
         cli::Command::Pi { action } => match action {
             cli::PiAction::Install { files_only, json } => {
                 babysit::pi::install(&bs, files_only, json)

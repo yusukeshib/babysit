@@ -118,6 +118,11 @@ impl Babysit {
         self.root.join("pi")
     }
 
+    /// Where `babysit plugin install claude` writes the Claude Code plugin.
+    pub fn claude_dir(&self) -> PathBuf {
+        self.root.join("claude")
+    }
+
     /// `<root>/sessions`.
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
