@@ -129,6 +129,9 @@ pub fn systemd_unit(exe: &Path, path: &str, hostname: Option<&str>) -> String {
          # Sessions started through serve belong to their own workers: a\n\
          # restart or stop ends serve only, never them.\n\
          KillMode=process\n\
+         # A command of a session that the kernel kills for memory must\n\
+         # not stop serve (and with it every command started through it).\n\
+         OOMPolicy=continue\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -188,20 +191,40 @@ fn launchd_domain() -> String {
 
 /// Why the installed systemd unit would take sessions down with serve, if it
 /// would: a unit written before `KillMode=process` kills the whole cgroup on
-/// restart, including sessions started through serve.
+/// restart, including sessions started through serve, and one written before
+/// `OOMPolicy=continue` stops serve (and that cgroup) when the kernel
+/// OOM-kills any process in it.
 pub fn outdated_unit_warning() -> Option<String> {
     if cfg!(target_os = "macos") {
         return None;
     }
     let unit = systemd_path().ok()?;
     let text = std::fs::read_to_string(&unit).ok()?;
-    (!text.lines().any(|l| l.trim() == "KillMode=process")).then(|| {
+    let problems = unit_problems(&text);
+    (!problems.is_empty()).then(|| {
         format!(
-            "{} has no KillMode=process: restarting serve also kills sessions started \
-             through it; run `babysit serve install` to update it",
-            unit.display()
+            "{} is outdated ({}); run `babysit serve install` to update it",
+            unit.display(),
+            problems.join("; ")
         )
     })
+}
+
+/// What an installed systemd unit lacks that [`systemd_unit`] writes today.
+fn unit_problems(text: &str) -> Vec<&'static str> {
+    let has = |line: &str| text.lines().any(|l| l.trim() == line);
+    let mut problems = Vec::new();
+    if !has("KillMode=process") {
+        problems
+            .push("no KillMode=process: restarting serve also kills sessions started through it");
+    }
+    if !has("OOMPolicy=continue") {
+        problems.push(
+            "no OOMPolicy=continue: a command the kernel kills for memory also stops serve \
+             and the sessions started through it",
+        );
+    }
+    problems
 }
 
 /// The `--hostname` an installed service file passes to `babysit serve`.
@@ -431,6 +454,10 @@ mod tests {
         assert!(unit.contains("Environment=\"PATH=/a:/b\""));
         assert!(unit.contains("Restart=always"));
         assert!(unit.lines().any(|l| l == "KillMode=process"));
+        assert!(unit.lines().any(|l| l == "OOMPolicy=continue"));
+        assert!(unit_problems(&unit).is_empty());
+        assert_eq!(unit_problems("[Service]\nKillMode=process\n").len(), 1);
+        assert_eq!(unit_problems("[Service]\n").len(), 2);
         let plist = launchd_plist(
             Path::new("/opt/homebrew/bin/babysit"),
             "/x&y",

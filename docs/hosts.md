@@ -117,7 +117,18 @@ dials the peer, so it must run on the client too.
   unit, systemd kills sessions started through serve along with it. Run
   `babysit serve install` once to update the unit (it reloads systemd before
   restarting, so that restart already spares running sessions); serve logs a
-  warning while the unit is outdated.
+  warning while the unit is outdated. The current unit also has
+  `OOMPolicy=continue`, so a command that the kernel kills for memory does
+  not stop serve either.
+- **Memory limit per session (Linux):** each session's worker moves into a
+  systemd scope of its own (`babysit-<id>-<pid>.scope`) with `MemoryMax`, so
+  a command that outgrows it is killed alone at once instead of stalling the
+  host, serve's tailnet node included. `BABYSIT_MEMORY_MAX` sets the limit:
+  unset means 50% of physical memory, a size (`8G`, `512M`) or a percentage
+  (`75%`) sets it, `off` disables it. It is read from the environment of the
+  process that starts the worker (for sessions started from another host,
+  serve's). Without `busctl` or a user systemd manager sessions run without
+  a limit.
 - **Self-healing:** when the tailnet node stops answering, serve starts
   itself again as a fresh process (same pid), so nothing from the dead node
   is left running. The same restart follows a panic inside serve (in
