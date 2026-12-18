@@ -1,6 +1,6 @@
 {
   "name": "babysit",
-  "version": "0.56.1",
+  "version": "0.57.0",
   "description": "Supervised shell commands and independent Claude Code agent sessions under babysit, with exit notifications that wake Claude.",
   "author": {
     "name": "Yusuke Shibata",
