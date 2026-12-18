@@ -73,7 +73,7 @@
 				},
 				"timeout": {
 					"type": "string",
-					"description": "Absolute auto-kill after a positive duration (e.g. 60s, 10m). Default: 60s for processes, 15m for agents. Explicit 'none' disables it: for a process only in background runs; for an agent always."
+					"description": "Absolute auto-kill after a positive duration (e.g. 60s, 10m). Default: 60s for processes, 15m for agents. Explicit 'none' disables it: for a process only in background runs (not in a one-shot `claude -p` session, where every run waits inline); for an agent always."
 				},
 				"reapAfter": {
 					"type": "string",

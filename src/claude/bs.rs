@@ -463,16 +463,39 @@ pub fn is_claude_agent_command(cmd: Option<&[String]>) -> bool {
     if base_name(&cmd[0]) != "claude" {
         return false;
     }
-    let value = |flag: &str| -> Option<&str> {
-        if let Some(i) = cmd.iter().position(|a| a == flag) {
-            return cmd.get(i + 1).map(String::as_str);
-        }
-        let prefix = format!("{flag}=");
-        cmd.iter().find_map(|a| a.strip_prefix(prefix.as_str()))
-    };
-    cmd.iter().any(|a| a == "-p" || a == "--print")
-        && value("--input-format") == Some("stream-json")
-        && value("--output-format") == Some("stream-json")
+    is_print(cmd)
+        && flag_value(cmd, "--input-format") == Some("stream-json")
+        && flag_value(cmd, "--output-format") == Some("stream-json")
+}
+
+/// The value of `flag` (`--flag value` or `--flag=value`) in `args`.
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        return args.get(i + 1).map(String::as_str);
+    }
+    let prefix = format!("{flag}=");
+    args.iter().find_map(|a| a.strip_prefix(prefix.as_str()))
+}
+
+fn is_print(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-p" || a == "--print")
+}
+
+/// Whether `args`, the exact arguments of a running Claude Code process,
+/// make it a one-shot print session: `claude -p` that takes a single prompt
+/// (from its arguments or stdin, any input format but stream-json) and exits
+/// when that turn ends. Nothing can wake such a session after its turn, and
+/// Claude Code (2.1.352) runs `asyncRewake` hooks inline there: the tool
+/// result waits until the hook exits. An interactive Claude and a stream-json
+/// session (an agent, an SDK client) run them in the background.
+pub fn is_one_shot_claude(args: &[String]) -> bool {
+    is_print(args) && flag_value(args, "--input-format") != Some("stream-json")
+}
+
+/// Whether the Claude Code process `pid` is a one-shot print session
+/// ([`is_one_shot_claude`]); false when its arguments cannot be read.
+pub fn is_one_shot_claude_process(pid: i32) -> bool {
+    super::state::process_args(pid).is_some_and(|args| is_one_shot_claude(&args))
 }
 
 /// Whether `cmd` is a pi agent session (`pi --mode rpc`).
@@ -505,6 +528,29 @@ mod tests {
             "claude --input-format stream-json --output-format stream-json"
         ))));
         assert!(is_pi_agent_command(Some(&words("pi --mode rpc"))));
+
+        // one-shot print sessions: -p with a text prompt, in any input format but stream-json
+        assert!(is_one_shot_claude(&words("claude -p --model haiku hi")));
+        assert!(is_one_shot_claude(&words(
+            "/x/2.1.352 --print --output-format stream-json --verbose hi"
+        )));
+        assert!(is_one_shot_claude(&words("claude -p --input-format text")));
+        assert!(is_one_shot_claude(&[
+            "node".into(),
+            "cli.js".into(),
+            "-p".into(),
+            "use --input-format stream-json".into(),
+        ]));
+        assert!(!is_one_shot_claude(&words(
+            "claude -p --input-format stream-json --output-format stream-json --verbose"
+        )));
+        assert!(!is_one_shot_claude(&words(
+            "claude -p --input-format=stream-json --output-format=stream-json"
+        )));
+        assert!(!is_one_shot_claude(&words("claude")));
+        assert!(!is_one_shot_claude(&words(
+            "claude --model haiku --resume x"
+        )));
         assert!(!is_pi_agent_command(Some(&words("pi --mode json"))));
     }
 

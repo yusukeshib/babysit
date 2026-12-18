@@ -9,7 +9,10 @@
 //!   honor babysit_kill { id: "self" }.
 //! - PreToolUse (Bash): refuse interactive claude/pi launches.
 //! - PostToolUse (babysit tools, asyncRewake): the one notification waiter;
-//!   exits 2 with the notification text to wake Claude.
+//!   exits 2 with the notification text to wake Claude. A one-shot print
+//!   session (`claude -p` with a text prompt) has none: Claude Code runs the
+//!   hook inline there, and nothing can wake it after its turn.
+//!   (The Stop hook still delivers what is pending at the end of the turn.)
 //! - SessionEnd: the quit cleanup (bounded).
 //!
 //! A Claude under babysit also reports busy/idle with `babysit activity`.
@@ -21,7 +24,7 @@
 //! UserPromptSubmit, which runs the quit cleanup (bounded) and then ends the
 //! agent.
 
-use super::bs::{BsOpts, bs, bs_detached};
+use super::bs::{BsOpts, bs, bs_detached, is_one_shot_claude_process};
 use super::guard::tui_agent_violation;
 use super::limits::{
     Env, LimitAction, TIME_NOTE_PREFIX, grace_ms, is_agent, limit_action, new_task,
@@ -65,6 +68,8 @@ pub struct HookContext {
     pub claude_pid: i32,
     /// Start the detached reaper process (false in tests).
     pub spawn_reaper: bool,
+    /// Claude is a one-shot print session (`bs::is_one_shot_claude`).
+    pub one_shot: bool,
     pub stdout: String,
     pub stderr: String,
 }
@@ -80,6 +85,7 @@ impl HookContext {
             env,
             claude_pid,
             spawn_reaper: true,
+            one_shot: is_one_shot_claude_process(claude_pid),
             stdout: String::new(),
             stderr: String::new(),
         }
@@ -111,6 +117,7 @@ pub async fn quit_cleanup(dir: &Path, own_session: Option<String>) {
         own_session_id: own_session,
         cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
         plugin_root: None,
+        one_shot: false,
     });
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(QUIT_BOUND_MS),
@@ -338,6 +345,10 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
             }
             0
         }
+        // Claude Code (2.1.352) runs an asyncRewake hook inline in a one-shot
+        // print session: the tool result would wait for the waiter, which
+        // has nothing to wake there.
+        "PostToolUse" if ctx.one_shot => 0,
         "PostToolUse" => wait_for_notification(&dir, claude_pid, ctx).await,
         "SessionEnd" => {
             // `/clear` switches sessions inside the same Claude: no quit.
@@ -539,6 +550,7 @@ mod tests {
             env: Env::new(),
             claude_pid: pid,
             spawn_reaper: false,
+            one_shot: false,
             stdout: String::new(),
             stderr: String::new(),
         };
@@ -619,6 +631,17 @@ mod tests {
             stderr.contains("woken") && stderr.starts_with("babysit notification (not an error")
         );
         assert!(claim_notifications(&dir).is_empty());
+
+        // a one-shot print session has no waiter: PostToolUse returns at once
+        // and leaves pending notifications to the Stop hook
+        queue_notification(&dir, &note("for the stop hook"));
+        let mut ctx = base();
+        ctx.one_shot = true;
+        let started = now_ms();
+        assert_eq!(handle_hook("PostToolUse", &json!({}), &mut ctx).await, 0);
+        assert!(now_ms() - started < 1_000 && ctx.stderr.is_empty());
+        let (_, out, _) = run("Stop", json!({}), none()).await;
+        assert!(out.contains("for the stop hook"), "{out}");
 
         // agent: counters reset per task, soft guidance, hard stop after the grace
         let agent_env = |extra: &[(&str, &str)]| -> Env {

@@ -73,6 +73,88 @@ pub fn parse_lstart(text: &str) -> Option<i64> {
         .map(|t| t.timestamp())
 }
 
+/// The exact arguments of `pid` (argv, the program first), or None when
+/// they cannot be read.
+pub fn process_args(pid: i32) -> Option<Vec<String>> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let raw = raw.strip_suffix(b"\0").unwrap_or(&raw);
+        if raw.is_empty() {
+            return None;
+        }
+        Some(
+            raw.split(|b| *b == 0)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use nix::libc;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        // SAFETY: a size query (no output buffer) on a valid three-word name.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: `buf` holds `size` bytes, which the kernel fills at most.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        parse_procargs2(&buf[..size.min(buf.len())])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// macOS `KERN_PROCARGS2`: argc (a native int), the executable path, NUL
+/// padding, then argc NUL-terminated arguments (the environment follows).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    let argc = usize::try_from(argc).ok()?;
+    let rest = &buf[4..];
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let mut rest = &rest[path_end..];
+    while let [0, tail @ ..] = rest {
+        rest = tail;
+    }
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let end = rest.iter().position(|b| *b == 0)?;
+        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    Some(args)
+}
+
 pub fn state_key(pid: i32) -> Option<String> {
     process_start_time(pid).map(|start| format!("{pid}-{start}"))
 }
@@ -463,6 +545,22 @@ mod tests {
         assert!(parse_lstart("garbage").is_none());
         let own = process_start_time(std::process::id() as i32).unwrap();
         assert!((chrono::Utc::now().timestamp() - own).abs() < 3600 * 24);
+    }
+
+    #[test]
+    fn process_arguments() {
+        let mut raw = 3i32.to_ne_bytes().to_vec();
+        raw.extend(
+            b"/usr/bin/claude\0\0\0claude\0-p\0a prompt with --input-format stream-json\0HOME=/x\0",
+        );
+        assert_eq!(
+            parse_procargs2(&raw).unwrap(),
+            ["claude", "-p", "a prompt with --input-format stream-json"]
+        );
+        assert!(parse_procargs2(&raw[..20]).is_none());
+        // This test process: its exact arguments.
+        let own = process_args(std::process::id() as i32).unwrap();
+        assert_eq!(own, std::env::args().collect::<Vec<_>>());
     }
 
     #[test]

@@ -176,7 +176,7 @@ pub fn resolve_run_timeout(
     if value == "none" {
         if waits_inline {
             return Err(
-                "timeout: \"none\" requires a background run; foreground runs need a finite timeout."
+                "timeout: \"none\" requires a background run; foreground runs, and every run in a one-shot `claude -p` session, need a finite timeout."
                     .into(),
             );
         }
@@ -279,6 +279,10 @@ pub struct ToolsOptions {
     pub cwd: PathBuf,
     /// The plugin's directory (`$CLAUDE_PLUGIN_ROOT`), when known.
     pub plugin_root: Option<PathBuf>,
+    /// This Claude is a one-shot print session (`bs::is_one_shot_claude`):
+    /// it ends with its turn, so no notification can reach it later and
+    /// every babysit_run waits inline, as pi does without a UI.
+    pub one_shot: bool,
 }
 
 pub struct BabysitTools {
@@ -286,6 +290,7 @@ pub struct BabysitTools {
     pub own_session_id: Option<String>,
     cwd: PathBuf,
     plugin_root: Option<PathBuf>,
+    one_shot: bool,
     logs: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<AgentLog>>>>,
     sender: tokio::sync::Mutex<Option<Sender>>,
 }
@@ -307,6 +312,7 @@ impl BabysitTools {
             own_session_id: opts.own_session_id,
             cwd: opts.cwd,
             plugin_root: opts.plugin_root,
+            one_shot: opts.one_shot,
             logs: tokio::sync::Mutex::new(HashMap::new()),
             sender: tokio::sync::Mutex::new(None),
         }
@@ -632,7 +638,10 @@ impl BabysitTools {
         if p.truthy("foreground") && p.truthy("continueAfterStart") {
             return err("`foreground` and `continueAfterStart` are mutually exclusive.");
         }
-        let waits_inline = p.is_true("foreground");
+        // A one-shot print session waits for every run inline: it ends with
+        // its turn, so a background start could never be reported to it.
+        let waits_inline = p.is_true("foreground") || self.one_shot;
+        let foreground = p.truthy("foreground") || self.one_shot;
         let timeout =
             match resolve_run_timeout(p.str("timeout"), is_subagent, waits_inline && !is_subagent)
                 .and_then(|t| validate_host(p.str("host")).map(|_| t))
@@ -659,7 +668,14 @@ impl BabysitTools {
                 return err(violation);
             }
             return self
-                .run_process(p, &description, &timeout, host.as_deref(), cancel)
+                .run_process(
+                    p,
+                    &description,
+                    &timeout,
+                    host.as_deref(),
+                    foreground,
+                    cancel,
+                )
                 .await;
         }
         self.run_agent(
@@ -721,6 +737,7 @@ impl BabysitTools {
         description: &str,
         timeout: &str,
         host: Option<&str>,
+        foreground: bool,
         cancel: Option<&Cancel>,
     ) -> ToolResult {
         let id = self.unique_id(p.str("name"));
@@ -773,7 +790,7 @@ impl BabysitTools {
                 .map(String::from),
             started_at: now_ms(),
             timeout_ms: parse_duration_ms(Some(timeout)),
-            waiting_inline: p.is_true("foreground"),
+            waiting_inline: foreground,
             ..Meta::default()
         };
         write_meta(self.dir(), &meta);
@@ -787,7 +804,7 @@ impl BabysitTools {
             lines: p.f64("returnLines"),
             max_bytes: p.f64("maxBytes").map(|v| v as usize),
         };
-        if p.truthy("foreground") {
+        if foreground {
             let outcome = self
                 .wait_process(&meta, None, cancel, None, Some(&selection))
                 .await;
@@ -884,6 +901,7 @@ impl BabysitTools {
         has_budget: bool,
         cancel: Option<&Cancel>,
     ) -> ToolResult {
+        let foreground = p.truthy("foreground") || self.one_shot;
         let requested_reap = p
             .str("reapAfter")
             .map(|r| r.trim().to_string())
@@ -1017,7 +1035,7 @@ impl BabysitTools {
             });
         }
         let current = read_meta(self.dir(), &id).unwrap_or(started);
-        if p.truthy("foreground") {
+        if foreground {
             let outcome = self.wait_task(&current, None, cancel).await;
             if outcome.kind == WaitKind::Interrupted {
                 return ok(format!(
@@ -2747,6 +2765,7 @@ mod tests {
             own_session_id: None,
             cwd: std::env::temp_dir(),
             plugin_root: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("claude")),
+            one_shot: false,
         });
         let args = tools.agent_args(Some("haiku"), None, None);
         let text = args.join(" ");
