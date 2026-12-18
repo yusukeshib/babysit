@@ -309,7 +309,7 @@ async fn ts_send_with_a_repeated_key_writes_once() {
 /// remote host: `cat` reads end-of-file and exits 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn send_eof_ends_a_pipe_session_locally_and_remotely() {
-    let home = short_home("tseof");
+    let home = short_home("tssendeof");
     fake_serve(&home);
     for (id, host) in [("localeof", "local"), ("remoteeof", "ts://box")] {
         let run = cli(
