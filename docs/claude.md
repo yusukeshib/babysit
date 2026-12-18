@@ -107,6 +107,13 @@ plugin:
   waiter. It exits 2 with the notification on stderr, which wakes an idle
   Claude (interactive or headless); Claude shows it as `Stop hook blocking
   error from command "PostToolUse:..."`, so the text says it is not an error.
+  A one-shot print session (`claude -p` with a prompt in any input format
+  but stream-json) has no waiter: Claude Code runs `asyncRewake` hooks
+  inline there (the tool result waits until the hook exits), and the
+  session ends with its turn, so nothing could wake it. There the hook
+  returns at once and every `babysit_run` waits inline, as pi does without
+  a UI; `timeout: "none"` is refused for processes. The session is
+  recognized by the Claude process's arguments.
 - `Stop`: delivers pending notifications by continuing the turn
   (`decision: "block"`); else idle. It honors `babysit_kill { id: "self" }`.
 - `UserPromptSubmit`: busy; pending notifications join the prompt.
@@ -159,7 +166,8 @@ are gone.
 
 - **Ending a turn.** An MCP tool cannot end Claude's turn. After a background
   start the result tells the model to end its turn; the PostToolUse waiter or
-  the Stop hook delivers the notification.
+  the Stop hook delivers the notification. A one-shot `claude -p` session
+  waits for every run inline instead.
 - **Interrupting a foreground wait.** pi returns a foreground wait early when
   steering is queued. An MCP server cannot see queued messages; in an
   interactive Claude, Esc cancels the wait (the sessions keep running and are

@@ -4,6 +4,7 @@
 //! parent pid names the Claude process whose state directory it shares with
 //! the hooks (`state`).
 
+use super::bs::is_one_shot_claude_process;
 use super::state::{remove_stale_states, state_dir_for, write_atomic};
 use super::tools::{BabysitTools, ToolResult, ToolsOptions};
 use super::util::Cancel;
@@ -63,6 +64,7 @@ pub async fn main(plugin_root: Option<PathBuf>) -> anyhow::Result<i32> {
             .filter(|s| !s.is_empty()),
         cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()),
         plugin_root,
+        one_shot: is_one_shot_claude_process(parent),
     }));
     {
         let tools = tools.clone();

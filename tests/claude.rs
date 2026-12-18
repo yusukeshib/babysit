@@ -51,7 +51,40 @@ struct Mcp {
 
 impl Mcp {
     fn start(home: &Path) -> Self {
-        let mut child = command(home, &["claude", "mcp"])
+        Self::spawn(command(home, &["claude", "mcp"]))
+    }
+
+    /// The MCP server under a stand-in for a one-shot `claude -p "prompt"`:
+    /// a shell whose arguments read `... claude -p <prompt>` is its parent
+    /// (and the Claude pid of its hooks, [`Mcp::claude_pid`]).
+    fn start_one_shot(home: &Path) -> Self {
+        let command = command(home, &[]);
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args([
+                "-c",
+                "\"$BABYSIT_TEST_BIN\" claude mcp; exit $?",
+                "claude",
+                "-p",
+                "use babysit_run --input-format stream-json",
+            ])
+            .env("BABYSIT_TEST_BIN", bin())
+            .current_dir(home);
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => shell.env(key, value),
+                None => shell.env_remove(key),
+            };
+        }
+        Self::spawn(shell)
+    }
+
+    fn claude_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -106,7 +139,13 @@ impl Drop for Mcp {
 }
 
 fn hook(home: &Path, event: &str, input: Value) -> (i32, String, String) {
+    hook_for(home, event, input, std::process::id())
+}
+
+/// A hook of the Claude process `claude_pid`.
+fn hook_for(home: &Path, event: &str, input: Value, claude_pid: u32) -> (i32, String, String) {
     let mut child = command(home, &["claude", "hook", event])
+        .env("CLAUDE_PID", claude_pid.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -232,6 +271,40 @@ fn processes_run_notify_and_wake_through_the_waiter_hook() {
     );
     assert!(text.contains("hi  [process] exited exit=0"), "{text}");
     assert!(text.contains("bg  [process] exited exit=0"), "{text}");
+    drop(mcp);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn one_shot_print_sessions_wait_inline_and_have_no_waiter() {
+    // `claude -p "prompt"` ends with its turn and runs asyncRewake hooks
+    // inline: every run waits inline, and the waiter hook returns at once.
+    let home = home("oneshot");
+    let mut mcp = Mcp::start_one_shot(&home);
+    mcp.request("initialize", json!({}));
+    let (text, is_error) = mcp.call(
+        "babysit_run",
+        json!({"description": "background", "name": "bg", "command": "sleep 2; echo bg-inline", "timeout": "1m"}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(
+        text.starts_with("Process bg (background) completed successfully"),
+        "{text}"
+    );
+    assert!(text.contains("bg-inline"), "{text}");
+    let (text, is_error) = mcp.call(
+        "babysit_run",
+        json!({"description": "forever", "command": "sleep 100", "timeout": "none"}),
+    );
+    assert!(is_error && text.contains("one-shot"), "{text}");
+
+    let started = Instant::now();
+    let (code, out, stderr) = hook_for(&home, "PostToolUse", json!({}), mcp.claude_pid());
+    assert_eq!((code, out.as_str(), stderr.as_str()), (0, "", ""));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // Reported inline: nothing is left for the Stop hook.
+    let (_, out, _) = hook_for(&home, "Stop", json!({}), mcp.claude_pid());
+    assert_eq!(out, "");
     drop(mcp);
     std::fs::remove_dir_all(&home).unwrap();
 }
