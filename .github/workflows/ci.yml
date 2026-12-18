@@ -49,6 +49,19 @@ jobs:
       - run: npm ci
       - run: bun test
 
+  # The Claude Code plugin in claude/ (shipped inside the binary by
+  # `babysit plugin install claude`). Its bundles in claude/dist are committed
+  # so cargo needs no bun: check they match the sources.
+  claude-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun build.ts --check
+        working-directory: claude
+      - run: bun test
+        working-directory: claude
+
   # The release targets that are easiest to break (musl, cross aarch64), so a
   # dependency change fails here instead of during a release.
   build-linux:

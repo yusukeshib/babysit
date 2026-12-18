@@ -14,7 +14,7 @@ and always has the same version as the binary. Install babysit (see its
 README), then let it install the extension:
 
 ```sh
-babysit pi install
+babysit plugin install pi
 ```
 
 This writes the extension to `~/.babysit/pi/` and registers that directory
@@ -24,7 +24,7 @@ load together. Without `pi` on `PATH` it writes the files and prints the
 `pi install` command to run.
 
 `babysit upgrade` refreshes the files after replacing the binary. Remove it
-with `babysit pi uninstall`.
+with `babysit plugin uninstall pi`.
 
 If `babysit` is missing or older than 0.16.0, every tool fails with upgrade
 instructions.

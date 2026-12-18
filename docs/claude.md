@@ -1,0 +1,177 @@
+# Claude Code plugin
+
+The babysit plugin for [Claude Code](https://docs.claude.com/en/docs/claude-code)
+(in [`claude/`](../claude/README.md)) gives Claude Code the tools that
+pi-babysit gives pi: `babysit_run`, `babysit_check`, `babysit_send`,
+`babysit_wait` and `babysit_kill`, with pi-babysit's parameters and semantics.
+It is its own implementation for Claude Code; it does not use pi-babysit's
+code. Its agents (`profile: "subagent"`) are Claude Code itself, run directly
+by `babysit run`, with parent links, sender lines, latest answers, budgets, the
+time warning and idle reap enforced inside each agent, busy/idle activity, exit
+notifications that wake the session, a usage ledger and quit cleanup.
+
+## Install
+
+```sh
+babysit plugin install claude
+```
+
+writes the plugin to `~/.babysit/claude/` (each file atomically; files no
+longer shipped are removed). That directory is also a one-plugin marketplace
+named `babysit`; install registers it with
+`claude plugin marketplace add ~/.babysit/claude` and
+`claude plugin install babysit@babysit` (user scope), or updates both when
+they are already there. Without `claude` on `PATH` it writes the files and
+prints those commands. If Claude Code already has a different marketplace
+named `babysit`, install stops and says so.
+
+- `babysit plugin path claude` prints the directory.
+- `babysit plugin uninstall claude` uninstalls the plugin, removes the
+  marketplace and deletes the files.
+- `babysit plugin list` shows each plugin (pi and claude): installed or not,
+  version and directory.
+- `babysit upgrade` runs `babysit plugin install claude` with the new binary
+  when `~/.babysit/claude` exists. Claude Code copies an installed plugin into
+  its own cache, so rewriting the files alone (`--files-only`) is not enough;
+  running Claude Code sessions keep the old plugin until restarted.
+
+"Plugin" is babysit's umbrella term for its agent integrations; pi calls its
+kind an extension (see [pi.md](pi.md)).
+
+For development, `claude --plugin-dir <checkout>/claude` loads the plugin
+from a checkout without installing it.
+
+To run agents on another host, that host needs `claude` installed and logged
+in, and the plugin installed there (`babysit plugin install claude`).
+
+## How it works
+
+**Agents.** A Claude agent session is `claude` itself, started by babysit
+with no wrapper:
+
+```
+babysit run -d --no-tty [--host H] [--no-parent] --env BABYSIT_SUBAGENT=1 --env <limits> \
+  --timeout T -- claude -p --input-format stream-json --output-format stream-json \
+  --verbose --replay-user-messages --permission-mode bypassPermissions \
+  [--model M] [--tools T] --append-system-prompt <agent guidance>
+```
+
+babysit-app recognizes such a session from its command line and shows and
+controls it. babysit records the starter's session (`$BABYSIT_SESSION_ID`) as
+its parent, also across hosts. A task or steering message is one stream-json
+user line written with `babysit send`; it starts with the sender line. The
+agent's answer is the `result` line in its log, read with bounded
+`babysit log --raw --json --since` reads. `--replay-user-messages` makes
+Claude echo each message it accepts (`isReplay: true`): that marks a task's
+start, tells a busy agent from an idle one, and carries the sender line for
+`latest`. A message written while a turn runs joins it (steering). The
+interrupt (`babysit_send { keys: ["Esc"] }`) is the stream-json control request
+`{"type":"control_request","request":{"subtype":"interrupt"}}`; the run ends
+with a `result` of subtype `error_during_execution` and the task counts as
+interrupted. `BABYSIT_CLAUDE_PERMISSION_MODE` overrides the permission mode.
+
+A run that ends right after starting a background process (its `babysit_run`
+result says `Process started (id: X). [notify-on-exit]` and no later wait or
+kill collected X) is parked: the exit notification wakes the agent and the
+woken run continues the same task (pi-babysit's parked-turn rule).
+
+At start the agent must take its task and list the babysit plugin among its
+MCP servers (its `system/init` line). An agent whose Claude Code lacks the
+plugin could not enforce its limits, so it is killed and the start fails with
+the install instruction; so does an agent whose session ends first (for
+example `claude` missing on a remote host). A local agent of a plugin loaded
+with `--plugin-dir` gets the same `--plugin-dir`.
+
+**MCP server** (`dist/mcp-server.mjs`, one per Claude Code process). It holds
+the tools and a poller (every 1.5 s) that queues a notification when a
+process this session started ends (grouped by `notificationGroup`), or when
+an agent's owed task settles or the agent ends. Every report is claimed once,
+so a result a wait collected is not notified again.
+
+**Hooks** (`dist/hook.mjs`, `hooks/hooks.json`), in every Claude that loads the
+plugin:
+
+- `PostToolUse` on the babysit tools, `asyncRewake`: the one notification
+  waiter. It exits 2 with the notification on stderr, which wakes an idle
+  Claude (interactive or headless); Claude shows it as `Stop hook blocking
+  error from command "PostToolUse:..."`, so the text says it is not an error.
+- `Stop`: delivers pending notifications by continuing the turn
+  (`decision: "block"`); else idle. It honors `babysit_kill { id: "self" }`.
+- `UserPromptSubmit`: busy; pending notifications join the prompt.
+- `SessionStart`, `UserPromptSubmit` and `Stop` report busy / idle with
+  `babysit activity` when this Claude runs under babysit.
+- `PreToolUse` on Bash: refuses commands that would start an interactive
+  (TUI) `claude` or `pi`, or `babysit run ... claude|pi`; `babysit_run`
+  applies the same rule to its `command`.
+- `SessionEnd`: the quit cleanup (bounded at 20 s), unless the reason is
+  `clear`: processes this session started with `timeout: "none"`, and the
+  sessions their commands started, are terminated. Agents are not.
+
+In an agent (`BABYSIT_SUBAGENT=1`) the hooks also enforce its limits
+(`AgentPreToolUse` and `AgentPostToolUse` exit at once in other sessions):
+
+- Budget per task (`maxTurns`, `maxToolCalls`, `maxUsageTokens`, `maxCost`):
+  a task starts with a message the agent takes while idle; steering and
+  notification wakes belong to it. Tool calls are counted in PostToolUse;
+  turns (model calls), tokens and cost come from the transcript
+  (`transcript_path`), each assistant message once. At 80 % of a limit the
+  agent is told to wrap up (`additionalContext`); at the limit it is told to
+  stop calling tools and answer, and after the grace (90 s) its turn is
+  stopped with `continue: false`.
+- Time warning: at 80 % of the absolute timeout (measured from the Claude
+  process's start) a running task is told once to finish; a task that
+  starts later is told at its start unless its message carries the time note.
+- Idle reap (`reapAfter`, default 120 s): `Stop` arms a detached timer
+  process when no work the agent started is pending; `UserPromptSubmit`
+  cancels it. When it fires, the agent runs the quit cleanup (bounded at
+  20 s) and its Claude process is terminated.
+
+**State** (`~/.babysit/claude-state/state/<claude pid>-<start time>/`;
+`BABYSIT_CLAUDE_STATE_DIR` overrides it): the sessions this Claude started or
+addressed, pending notifications, one-time claims, the usage ledger, an
+agent's task counters and its reap timer. The MCP server is a child of Claude
+Code and the hooks run as its children, so both find the directory from the
+Claude pid. The next MCP server removes directories of Claude processes that
+are gone.
+
+## Where it differs from pi-babysit, and why
+
+- **Ending a turn.** An MCP tool cannot end Claude's turn. After a background
+  start the result tells the model to end its turn; the PostToolUse waiter or
+  the Stop hook delivers the notification.
+- **Interrupting a foreground wait.** pi returns a foreground wait early when
+  steering is queued. An MCP server cannot see queued messages; in an
+  interactive Claude, Esc cancels the wait (the sessions keep running and are
+  notified later). A message steering a Claude agent joins its turn after the
+  running tool call returns.
+- **Notification groups.** There is no automatic group (MCP calls carry no
+  assistant message id); an explicit `notificationGroup` works.
+- **Usage.** Claude has no API to add usage to its own totals, so the usage
+  of agents is kept in a per-session ledger (pi-babysit's delta rule: the
+  increase of the agent's cumulative totals at each settle) and reported in
+  tool results and by `babysit_check` without an id. An agent's own ledger
+  (its sub-agents) is not rolled up into its starter's.
+- **Agent cost limit.** Claude reports exact cost only at a run's end. Inside
+  a task, `maxCost` uses an estimate from the transcript's tokens at the
+  model's rate learned from the agent's earlier results, or list prices per
+  model family before its first result. The hard stop is applied at the next
+  tool call or turn end after the grace, not by a timer.
+- **Process lifecycle.** `lifecycle` and `retryOnWorkerDeath` are accepted
+  and ignored: a cancelled foreground wait leaves the process running.
+- **Agents.** Only Claude agents are started and messaged; pi agents appear in
+  `scope: "agents"` for information. `tools` maps to `claude --tools`.
+- **Abort.** `babysit_send { id, keys: ["Esc"] }` interrupts an agent's turn.
+- **Sessions after a restart.** The sessions a Claude started are tracked per
+  Claude process; a resumed conversation in a new process does not see them
+  as its own (it can still address them by babysit id and host).
+- **Quit cleanup.** It runs in the SessionEnd hook, because Claude Code stops
+  its MCP servers first. `/clear` terminates nothing.
+
+## Development
+
+```sh
+cd claude
+bun build.ts         # rebuild dist/ (committed; cargo embeds it)
+bun build.ts --check # fail when dist/ is stale (CI)
+bun test             # unit tests: stream parsing on recorded output, hooks, limits, guard
+```
