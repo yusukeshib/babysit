@@ -107,8 +107,9 @@ pub fn confine_worker(id: &str) -> Option<String> {
     };
     let max = bytes(&limit, physical_memory())?;
     let pid = std::process::id();
+    let scope = scope_name(id, pid);
     // Without busctl or a user manager the session runs without a limit.
-    let _ = std::process::Command::new("busctl")
+    let started = std::process::Command::new("busctl")
         .args([
             "--user",
             "--quiet",
@@ -120,7 +121,7 @@ pub fn confine_worker(id: &str) -> Option<String> {
             "StartTransientUnit",
             "ssa(sv)a(sa(sv))",
         ])
-        .arg(scope_name(id, pid))
+        .arg(&scope)
         .args(["fail", "6"])
         .args(["Description", "s"])
         .arg(format!("babysit session {id}"))
@@ -135,7 +136,24 @@ pub fn confine_worker(id: &str) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|status| status.success());
+    if started {
+        // The call only queues a job: the manager moves this process into
+        // the scope a moment later. A command started before that would
+        // stay outside the limit, so wait for the move (briefly: a manager
+        // that never makes it leaves the session without a limit).
+        let suffix = format!("/{scope}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let moved = std::fs::read_to_string("/proc/self/cgroup")
+                .is_ok_and(|cgroup| cgroup.lines().any(|line| line.ends_with(&suffix)));
+            if moved {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     None
 }
 
