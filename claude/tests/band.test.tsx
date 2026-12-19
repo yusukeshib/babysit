@@ -77,9 +77,11 @@ test('the band lists running sessions with links, on every surface', async ($, o
     // The terminal draws babysit:// as an OSC 8 link; the desktop app takes
     // only https: links and draws the id as plain text.
     if (surface === 'terminal') {
+      expect(await ui.find({ type: 'Text', text: '─'.repeat(100) })).toBeDefined()
       const link = await ui.find({ type: 'Link', text: 'review' })
       expect(link?.props.href).toBe('babysit://open?host=ts%3A%2F%2Fgpu&session=review-abc123')
     } else {
+      expect(await ui.find({ type: 'Text', text: /^─+$/ })).toBeUndefined()
       expect(await ui.find({ text: 'review' })).toBeDefined()
     }
     expect(await ui.find({ type: 'Text', text: '1h 05m' })).toBeDefined()

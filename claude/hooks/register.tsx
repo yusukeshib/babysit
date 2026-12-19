@@ -89,9 +89,12 @@ export const register: Register = on => {
     const { Box, Text, Link } = $.ui.resolve(e)
     // Only the terminal opens babysit:// links (OSC 8); the other surfaces
     // take https: alone and would draw the link as plain text anyway.
-    const links = e.surface === 'terminal'
+    const isTerminal = e.surface === 'terminal'
     return (
       <Box flexDirection="column">
+        {/* The terminal draws the band unframed: a rule sets it off from the
+            transcript. Other surfaces frame it themselves. */}
+        {isTerminal && <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(1, e.props.bodyColumns))}</Text>}
         <Text dimColor wrap="truncate-end">
           babysit · {summary(list)}
         </Text>
@@ -103,7 +106,7 @@ export const register: Register = on => {
               </Text>
             </Box>
             <Box flexShrink={0} gap={2}>
-              <Text color="suggestion">{links ? <Link href={row.link}>{row.id}</Link> : row.id}</Text>
+              <Text color="suggestion">{isTerminal ? <Link href={row.link}>{row.id}</Link> : row.id}</Text>
               {row.host && <Text dimColor>{row.host.replace(/^ts:\/\//, '')}</Text>}
               <Text dimColor>{elapsed(now - row.startedAt)}</Text>
             </Box>
