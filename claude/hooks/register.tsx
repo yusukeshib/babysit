@@ -1,8 +1,10 @@
 // The session band: the babysit sessions this Claude session started that are
 // still running, one row each above the prompt, as pi's session widget shows
 // them. `babysit claude widget` (run with the session's hook environment, so
-// it finds this Claude process's state) gives the rows; the session id is a
-// babysit:// link that opens the session in babysit-app.
+// it finds this Claude process's state) gives the rows; pressing a session's
+// id opens its babysit:// URL in babysit-app. The module opens it itself
+// (`open`, `xdg-open`) rather than drawing an OSC 8 link, which a terminal
+// may hold behind a modifier and a confirmation for a custom scheme.
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
@@ -54,10 +56,21 @@ export function parseRows(stdout: string): SessionRow[] {
   }
 }
 
+/** The command that opens a URL on this machine's system, if it has one. */
+export function opener(sysname: string): string | undefined {
+  if (sysname === 'Darwin') return 'open'
+  if (sysname === 'Linux') return 'xdg-open'
+  return undefined
+}
+
 const same = (a: readonly SessionRow[], b: readonly SessionRow[]) => JSON.stringify(a) === JSON.stringify(b)
 
 export const register: Register = on => {
+  // Set at session.start, which a reload runs again.
+  let openCommand: string | undefined
+
   on('session.start', async ($, e, next) => {
+    openCommand = opener((await $.session.machine()).sysname)
     const env = await $.process.hookEnv()
     let polling = false
     const poll = async () => {
@@ -86,14 +99,15 @@ export const register: Register = on => {
     // Read to redraw as the minute turns; the time itself is the clock's.
     await read($, minute)
     const now = await $.clock.now()
-    const { Box, Text, Link } = $.ui.resolve(e)
-    // Only the terminal opens babysit:// links (OSC 8); the other surfaces
-    // take https: alone and would draw the link as plain text anyway.
+    const { Box, Button, Text } = $.ui.resolve(e)
+    // The terminal draws the band unframed; other surfaces frame it.
     const isTerminal = e.surface === 'terminal'
+    // A press opens the URL on this machine: only for the surfaces on it.
+    const open = (e.surface === 'terminal' || e.surface === 'desktop') && openCommand
+    const id = (row: SessionRow) => <Text color="suggestion">{row.id}</Text>
     return (
       <Box flexDirection="column">
-        {/* The terminal draws the band unframed: a rule sets it off from the
-            transcript. Other surfaces frame it themselves. */}
+        {/* A rule sets the unframed band off from the transcript. */}
         {isTerminal && <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(1, e.props.bodyColumns))}</Text>}
         <Text dimColor wrap="truncate-end">
           babysit · {summary(list)}
@@ -106,7 +120,17 @@ export const register: Register = on => {
               </Text>
             </Box>
             <Box flexShrink={0} gap={2}>
-              <Text color="suggestion">{isTerminal ? <Link href={row.link}>{row.id}</Link> : row.id}</Text>
+              {open ? (
+                <Button
+                  key={`open:${row.id}`}
+                  plain
+                  onPress={() => void $.process.run([open, row.link]).catch(() => undefined)}
+                >
+                  {id(row)}
+                </Button>
+              ) : (
+                id(row)
+              )}
               {row.host && <Text dimColor>{row.host.replace(/^ts:\/\//, '')}</Text>}
               <Text dimColor>{elapsed(now - row.startedAt)}</Text>
             </Box>

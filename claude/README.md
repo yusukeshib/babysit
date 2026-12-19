@@ -35,7 +35,7 @@ session band's hooks module, runs inside Claude Code. A host needs only
   agents, the quit cleanup (SessionEnd), and inside an agent its budget, time
   warning and idle reap.
 - `hooks/register.tsx` (`babysit claude widget`): the session band above the
-  prompt, one row per running session this session started, its id a
-  `babysit://` link that babysit-app opens. `types/index.d.ts` declares its
-  state.
+  prompt, one row per running session this session started; pressing its id
+  opens the session's `babysit://` URL in babysit-app. `types/index.d.ts`
+  declares its state.
 - `skills/babysit/SKILL.md`: when and how to use the tools.
