@@ -115,6 +115,7 @@ _babysit() {
                 'log:Show recent output from the wrapped command'
                 'screenshot:Capture the current visible screen'
                 'cat:Print a file on the host'
+                'digest:Print the SHA-256 and size of a file on the host'
                 'put:Write stdin to a new file for a session'
                 'wait:Block until the command exits and return its code'
                 'restart:Restart the wrapped command'
@@ -237,6 +238,14 @@ _babysit() {
                     _arguments \
                         "$__bs_host_spec" \
                         '(-s --session)'{-s,--session}'[Resolve a relative path in this session directory]:session:__babysit_sessions' \
+                        '--offset=[Start at this byte]:bytes:' \
+                        ':file:_files'
+                    ;;
+                digest)
+                    _arguments \
+                        "$__bs_host_spec" \
+                        '(-s --session)'{-s,--session}'[Resolve a relative path in this session directory]:session:__babysit_sessions' \
+                        '--json[Output as JSON]' \
                         ':file:_files'
                     ;;
                 put)
@@ -393,7 +402,7 @@ _babysit() {
                         # shellcheck disable=SC2034  # used by _describe below
                         helpcmds=(
                             run list hosts host-label host-description events status log
-                            screenshot cat put
+                            screenshot cat digest put
                             wait restart kill send key expect wait-idle resize
                             flag unflag parent title activity attach detach prune upgrade serve
                             tailnet plugin config
