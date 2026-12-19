@@ -491,7 +491,16 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
         cli::Command::Screenshot { sel, format, trim } => {
             bs.screenshot(sel.session, format, trim).await
         }
-        cli::Command::Cat { session, path } => babysit::cat::cat(&bs, session, &path).await,
+        cli::Command::Cat {
+            session,
+            offset,
+            path,
+        } => babysit::cat::cat(&bs, session, offset, &path).await,
+        cli::Command::Digest {
+            session,
+            json,
+            path,
+        } => babysit::cat::digest(&bs, session, json, &path).await,
         cli::Command::Put { sel, name } => {
             // `-s`, else $BABYSIT_SESSION_ID, like every session command.
             let id = session::resolve(&bs, sel.session).await?;

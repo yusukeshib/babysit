@@ -501,11 +501,37 @@ pub enum Command {
     /// the working directory of the session given with `-s` (where its
     /// command was started), else at the current directory. Only a regular
     /// file is printed: a directory, FIFO, socket or device is an error.
+    ///
+    /// To resume an interrupted download, append from the bytes already
+    /// received and check the result against `digest`:
+    ///
+    ///   babysit --host ts://A cat --offset "$(wc -c < f)" PATH >> f
+    ///   babysit --host ts://A digest PATH   # compare with `babysit digest f`
     Cat {
         /// Resolve a relative PATH against this session's working directory
         #[arg(short = 's', long = "session", value_name = "ID")]
         session: Option<String>,
+        /// Start at this byte instead of the beginning. An offset equal to
+        /// the file's size prints nothing; one past its end is an error.
+        #[arg(long, value_name = "BYTES", default_value_t = 0)]
+        offset: u64,
         /// The file to print
+        path: String,
+    },
+    /// Print the SHA-256 and size of a file on this host (with `--host`, a
+    /// file on that host), to check a `cat` download
+    ///
+    /// Prints `<sha256 hex>  <size>  <path>`. PATH is found as `cat` finds
+    /// it. The file is read once, from start to end; a file that changes
+    /// meanwhile gives a digest of neither version.
+    Digest {
+        /// Resolve a relative PATH against this session's working directory
+        #[arg(short = 's', long = "session", value_name = "ID")]
+        session: Option<String>,
+        /// Print `{"path", "size", "sha256"}` as JSON instead
+        #[arg(long)]
+        json: bool,
+        /// The file to digest
         path: String,
     },
     /// Write stdin to a new file for a session on this host (with `--host`,

@@ -122,3 +122,54 @@ fn cat_prints_files_by_absolute_home_and_session_relative_paths() {
 
     let _ = cli_in(&root, &root, &["kill", "-s", "catter"]);
 }
+
+/// An interrupted download resumes with `cat --offset`, and `digest` checks
+/// the result.
+#[test]
+fn cat_offset_resumes_and_digest_checks_the_download() {
+    let root = temp_root("cat-offset");
+    let bytes: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let file = root.join("data.bin");
+    std::fs::write(&file, &bytes).unwrap();
+    let path = file.to_str().unwrap();
+
+    // The first 40 000 bytes arrived; the rest come from that offset.
+    let mut got = bytes[..40_000].to_vec();
+    got.extend_from_slice(ok(&cli_in(
+        &root,
+        &root,
+        &["cat", "--offset", "40000", path],
+    )));
+    assert_eq!(got, bytes);
+
+    // The file's size: nothing left. Past it: an error, not an empty file.
+    assert!(ok(&cli_in(&root, &root, &["cat", "--offset", "100000", path])).is_empty());
+    let past = cli_in(&root, &root, &["cat", "--offset", "100001", path]);
+    assert!(!past.status.success());
+    assert!(String::from_utf8_lossy(&past.stderr).contains("past the end"));
+
+    // `digest`: the SHA-256 and size, as text and as JSON, for the same file
+    // found by a `~` path.
+    let text = String::from_utf8(ok(&cli_in(&root, &root, &["digest", path])).to_vec()).unwrap();
+    let fields: Vec<&str> = text.trim_end().split("  ").collect();
+    assert_eq!(fields[1..], ["100000", path]);
+    assert_eq!(fields[0].len(), 64);
+    let json: Value = serde_json::from_slice(ok(&cli_in(
+        &root,
+        &root,
+        &["digest", "--json", "~/data.bin"],
+    )))
+    .unwrap();
+    assert_eq!(json["sha256"], fields[0]);
+    assert_eq!(json["size"], 100_000);
+    assert_eq!(json["path"], path);
+
+    // A different file gives a different digest.
+    std::fs::write(&file, &bytes[1..]).unwrap();
+    let other: Value =
+        serde_json::from_slice(ok(&cli_in(&root, &root, &["digest", "--json", path]))).unwrap();
+    assert_ne!(other["sha256"], fields[0]);
+    assert_eq!(other["size"], 99_999);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

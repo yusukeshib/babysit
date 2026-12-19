@@ -1,5 +1,7 @@
 //! `babysit cat`: a file's bytes on stdout, so a client can download a file
-//! from a host it reaches only through babysit (`--host`).
+//! from a host it reaches only through babysit (`--host`). `cat --offset`
+//! resumes an interrupted download, and `babysit digest` (SHA-256 and size)
+//! checks the result.
 //!
 //! Clients pass paths that agents wrote, such as a pi `read` call's path.
 //! pi's `read` finds a file whose name differs slightly from what the model
@@ -14,10 +16,81 @@ use tokio::io::AsyncWriteExt as _;
 use crate::paths::Babysit;
 use crate::session;
 
-/// Prints the file at `path` to stdout. A relative path starts at the
-/// working directory of `session` when given, else at the current directory.
-/// A given `session` must exist, whatever the path.
-pub async fn cat(bs: &Babysit, session: Option<String>, path: &str) -> Result<()> {
+/// Prints the file at `path` to stdout, from byte `offset` on. A relative
+/// path starts at the working directory of `session` when given, else at the
+/// current directory. A given `session` must exist, whatever the path.
+pub async fn cat(bs: &Babysit, session: Option<String>, offset: u64, path: &str) -> Result<()> {
+    use tokio::io::AsyncSeekExt as _;
+    let file = locate(bs, session, path).await?;
+    let mut f = open_regular(&file).await?;
+    if offset > 0 {
+        let size = f.metadata().await?.len();
+        if offset > size {
+            bail!(
+                "offset {offset} is past the end of {} ({size} bytes)",
+                file.display()
+            );
+        }
+        f.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .with_context(|| format!("seeking in {}", file.display()))?;
+    }
+    let mut out = tokio::io::stdout();
+    tokio::io::copy(&mut f, &mut out)
+        .await
+        .with_context(|| format!("reading {}", file.display()))?;
+    out.flush().await?;
+    Ok(())
+}
+
+/// Prints the SHA-256 and size of the file at `path`, found as [`cat`]
+/// finds it: `<hex>  <size>  <path>`, or a JSON object with `json`.
+pub async fn digest(bs: &Babysit, session: Option<String>, json: bool, path: &str) -> Result<()> {
+    let file = locate(bs, session, path).await?;
+    let f = open_regular(&file).await?.into_std().await;
+    let (sha256, size) = tokio::task::spawn_blocking(move || sha256_of(f))
+        .await?
+        .with_context(|| format!("reading {}", file.display()))?;
+    let shown = file.display().to_string();
+    let line = if json {
+        serde_json::json!({ "path": shown, "size": size, "sha256": sha256 }).to_string()
+    } else {
+        format!("{sha256}  {size}  {shown}")
+    };
+    let mut out = tokio::io::stdout();
+    out.write_all(format!("{line}\n").as_bytes()).await?;
+    out.flush().await?;
+    Ok(())
+}
+
+/// The lowercase hex SHA-256 of everything `reader` yields, and its length.
+fn sha256_of(mut reader: impl std::io::Read) -> std::io::Result<(String, u64)> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hex, size))
+}
+
+/// The file that `path` names: `~` expanded, a relative path joined to the
+/// working directory of `session` (else the current directory), and a path
+/// that names no file retried as pi's `read` retries it.
+async fn locate(bs: &Babysit, session: Option<String>, path: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let id = match session {
         Some(s) => Some(session::resolve(bs, Some(s)).await?),
@@ -51,13 +124,7 @@ pub async fn cat(bs: &Babysit, session: Option<String>, path: &str) -> Result<()
             .find(|f| f.exists())
             .unwrap_or(file)
     };
-    let mut f = open_regular(&file).await?;
-    let mut out = tokio::io::stdout();
-    tokio::io::copy(&mut f, &mut out)
-        .await
-        .with_context(|| format!("reading {}", file.display()))?;
-    out.flush().await?;
-    Ok(())
+    Ok(file)
 }
 
 /// Opens `file` for reading if it is a regular file; a FIFO, socket or
@@ -232,6 +299,25 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, b"bytes");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sha256_of_matches_known_digests() {
+        assert_eq!(
+            sha256_of(&b""[..]).unwrap(),
+            (
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+                0
+            )
+        );
+        // Longer than one read buffer, so the digest spans several updates.
+        let big = vec![b'a'; (1 << 20) + 3];
+        let (_, size) = sha256_of(&big[..]).unwrap();
+        assert_eq!(size, (1 << 20) + 3);
+        assert_eq!(
+            sha256_of(&b"abc"[..]).unwrap().0,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
