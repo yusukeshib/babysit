@@ -275,6 +275,43 @@ fn processes_run_notify_and_wake_through_the_waiter_hook() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// `babysit claude widget` lists the running sessions this Claude started,
+/// for the plugin's session band.
+#[test]
+fn widget_lists_running_sessions_started_here() {
+    let home = home("widget");
+    let widget = || -> Value {
+        let out = command(&home, &["claude", "widget"]).output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(widget(), json!({"items": []}));
+    let mut mcp = Mcp::start(&home);
+    mcp.request("initialize", json!({}));
+    let (text, is_error) = mcp.call(
+        "babysit_run",
+        json!({"description": "nap for the band", "name": "nap", "command": "sleep 30", "timeout": "1m", "continueAfterStart": true}),
+    );
+    assert!(!is_error, "{text}");
+    let out = widget();
+    let items = out["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{out}");
+    assert_eq!(items[0]["id"], "nap");
+    assert_eq!(items[0]["kind"], "process");
+    assert_eq!(items[0]["title"], "nap for the band");
+    assert!(items[0]["startedAt"].as_i64().unwrap() > 0);
+    assert!(items[0].get("host").is_none(), "{out}");
+    let link = items[0]["link"].as_str().unwrap();
+    assert!(link.starts_with("babysit://open?host="), "{link}");
+    assert!(link.contains("&session=nap-"), "{link}");
+
+    let (text, is_error) = mcp.call("babysit_kill", json!({"description": "k", "id": "nap"}));
+    assert!(!is_error, "{text}");
+    assert_eq!(widget(), json!({"items": []}));
+    drop(mcp);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn one_shot_print_sessions_wait_inline_and_have_no_waiter() {
     // `claude -p "prompt"` ends with its turn and runs asyncRewake hooks

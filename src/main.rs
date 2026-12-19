@@ -82,10 +82,11 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
         if cli.host != "local" {
             bail!("this command cannot be routed with --host");
         }
-        use babysit::claude::{hook, mcp};
+        use babysit::claude::{hook, mcp, widget};
         let code = match action {
             cli::ClaudeAction::Mcp { plugin_root } => mcp::main(plugin_root).await?,
             cli::ClaudeAction::Hook { event } => hook::main(&event).await,
+            cli::ClaudeAction::Widget => widget::main().await,
             cli::ClaudeAction::Reap {
                 dir,
                 pid,

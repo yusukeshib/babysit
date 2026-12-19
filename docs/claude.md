@@ -12,10 +12,11 @@ notifications that wake the session, a usage ledger and quit cleanup.
 
 ## Install
 
-A host needs only `claude` (logged in) and babysit. The plugin holds no
-code: its MCP server and hooks are hidden subcommands of the babysit binary
-(`babysit claude mcp`, `babysit claude hook <Event>`, `babysit claude reap`),
-so no Node.js or other runtime is needed. Claude Code runs them as
+A host needs only `claude` (logged in) and babysit. Its MCP server and
+hooks are hidden subcommands of the babysit binary (`babysit claude mcp`,
+`babysit claude hook <Event>`, `babysit claude reap`, `babysit claude
+widget`); its one code file, the session band's hooks module, runs inside
+Claude Code itself, so no Node.js or other runtime is needed. Claude Code runs them as
 `babysit`, looked up on the `PATH` Claude Code itself runs with (the same
 way pi-babysit finds `babysit`): install babysit into a directory on that
 `PATH`. When `babysit` is missing there, the plugin's MCP server fails to
@@ -162,6 +163,22 @@ Code and the hooks run as its children, so both find the directory from the
 Claude pid. The next MCP server removes directories of Claude processes that
 are gone.
 
+**Session band.** The hooks module `claude/hooks/register.tsx` (Claude Code's
+function hooks) draws pi's session widget above the prompt: a header counting
+the running sessions by kind, then one row per running session this Claude
+started, its kind mark (`$` process, `@` agent) and description on the left,
+its id, tailnet host and elapsed time on the right. In the terminal the id is
+an OSC 8 link to `babysit://open?host=…&session=…`, which babysit-app opens;
+the desktop app links only `https:` URLs, so there the id is plain text. A
+terminal opens such a link its own way: Ghostty, for one, wants ⌘-click and
+confirms a custom scheme first (since 1.4). The id is no `Button` running
+`open` because a click in the band does not reach a Button there. The
+terminal draws a rule above the band. The band is absent while nothing runs; Claude Code's own `[-]` collapses it. Every
+3 s the module runs `babysit claude widget` with the session's hook
+environment (`$CLAUDE_PID`), which reads the session's state directory, asks
+each host's registry which of those sessions still run (no babysit call when
+none was started), and prints the rows as JSON.
+
 ## Where it differs from pi-babysit, and why
 
 - **Ending a turn.** An MCP tool cannot end Claude's turn. After a background
@@ -199,12 +216,15 @@ are gone.
 ## Development
 
 The runtime is Rust, in `src/claude/` (`mcp.rs`, `hook.rs`, `tools.rs`,
-`stream.rs`, `limits.rs`, `guard.rs`, `state.rs`, `bs.rs`); the tool schemas
-are `src/claude/tools.json`. `claude/` holds only the plugin's manifests,
-hook wiring, skill, README and license, embedded into the binary.
+`stream.rs`, `limits.rs`, `guard.rs`, `state.rs`, `bs.rs`, `widget.rs`); the
+tool schemas are `src/claude/tools.json`. `claude/` holds the plugin's
+manifests, hook wiring, the session band's hooks module and its state types,
+skill, README and license, embedded into the binary; `claude/tests/` holds
+the module's tests, which are not installed.
 
 ```sh
 cargo test --lib claude::   # stream parsing on recorded output (tests/fixtures/claude), hooks, limits, guard
 cargo test --test claude    # the MCP server over stdio and the hooks, with real babysit sessions
 cargo test --test plugin    # babysit plugin install|uninstall|path|list with a fake claude
+claude plugin validate claude && claude plugin test claude   # the session band's hooks module
 ```

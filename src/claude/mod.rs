@@ -2,10 +2,11 @@
 //! Code that ships inside this binary.
 //!
 //! The plugin's files live in `claude/` of this repository and are embedded
-//! at build time. They hold no code: its MCP server and hooks are hidden
-//! subcommands of this binary (`babysit claude mcp`, `babysit claude hook
-//! <Event>`, `babysit claude reap`), found as `babysit` on the PATH Claude
-//! Code runs them with, so a host needs only `claude` and babysit. Install
+//! at build time. Its MCP server and hooks are hidden subcommands of this
+//! binary (`babysit claude mcp`, `babysit claude hook <Event>`, `babysit
+//! claude reap`, `babysit claude widget`), found as `babysit` on the PATH
+//! Claude Code runs them with; its one code file, the session band's hooks
+//! module, runs inside Claude Code. So a host needs only `claude` and babysit. Install
 //! writes them to `<root>/claude/`, which is also a one-plugin marketplace,
 //! and registers it with Claude Code: `claude plugin marketplace add <dir>`
 //! (or `marketplace update babysit` when already added), then
@@ -22,6 +23,7 @@ pub mod state;
 pub mod stream;
 pub mod tools;
 pub mod util;
+pub mod widget;
 
 use crate::Babysit;
 use crate::plugin::{File, RemoveReport, emit, executable, remove_files, shell_quote, write_files};
@@ -41,6 +43,8 @@ pub const FILES: &[File] = &[
     file!(".claude-plugin/marketplace.json"),
     file!(".mcp.json"),
     file!("hooks/hooks.json"),
+    file!("hooks/register.tsx"),
+    file!("types/index.d.ts"),
     file!("skills/babysit/SKILL.md"),
     file!("README.md"),
     file!("LICENSE"),
@@ -303,6 +307,11 @@ mod tests {
         fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                // The hooks module's tests (`claude plugin test claude`) are
+                // not installed.
+                if path == base.join("tests") {
+                    continue;
+                }
                 if path.is_dir() {
                     walk(&path, base, out);
                 } else {
@@ -347,6 +356,12 @@ mod tests {
             }
         }
         events.sort();
+        // The hooks module draws the session band from `babysit claude widget`.
+        assert_eq!(hooks["modules"], serde_json::json!(["./register.tsx"]));
+        assert!(
+            include_str!("../../claude/hooks/register.tsx")
+                .contains("['babysit', 'claude', 'widget']")
+        );
         let mut all: Vec<String> = hook::EVENTS.iter().map(|e| e.to_string()).collect();
         all.sort();
         assert_eq!(events, all);
