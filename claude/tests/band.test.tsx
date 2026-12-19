@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { elapsed, opener, parseRows, summary } from '../hooks/register'
+import { elapsed, parseRows, summary } from '../hooks/register'
 
 const BAND = {
   plugin: 'babysit',
@@ -50,21 +50,13 @@ test('helpers', async () => {
   expect(summary([{ kind: 'subagent' }, { kind: 'process' }, { kind: 'process' }])).toBe(
     '1 agent, 2 processes running',
   )
-  expect(opener('Darwin')).toBe('open')
-  expect(opener('Linux')).toBe('xdg-open')
-  expect(opener('Windows_NT')).toBeUndefined()
   expect(parseRows('not json')).toEqual([])
   expect(parseRows('{"items":[{"id":1}]}')).toEqual([])
   expect(parseRows(WIDGET).map(row => row.id)).toEqual(['build', 'review'])
 })
 
-const machine = (sysname: string) => ({
-  value: { sysname, release: '25.6.0', machine: 'arm64', packageManagers: [] as string[], runtimes: [] as string[] },
-})
-
-test('the band lists running sessions and opens one on a press', async ($, on) => {
+test('the band lists running sessions with links, on every surface', async ($, on) => {
   const runs: string[][] = []
-  on('session.machine', () => machine('Darwin'))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '1' } }))
   on('process.run', (_, e) => {
     runs.push([...e.argv])
@@ -82,34 +74,23 @@ test('the band lists running sessions and opens one on a press', async ($, on) =
     expect((await ui.find({ type: 'Text', text: /running/ }))?.text).toBe(
       'babysit · 1 agent, 1 process running',
     )
-    // Only the terminal draws a rule above the band.
-    const rule = await ui.find({ type: 'Text', text: /^─+$/ })
-    expect(rule === undefined).toBe(surface !== 'terminal')
-    runs.length = 0
-    await ui.press({ key: 'open:review' })
-    expect(runs.filter(argv => argv[0] !== 'babysit')).toEqual([['open', 'babysit://open?host=ts%3A%2F%2Fgpu&session=review-abc123']])
+    // The terminal draws babysit:// as an OSC 8 link; the desktop app takes
+    // only https: links and draws the id as plain text.
+    if (surface === 'terminal') {
+      expect(await ui.find({ type: 'Text', text: '─'.repeat(100) })).toBeDefined()
+      const link = await ui.find({ type: 'Link', text: 'review' })
+      expect(link?.props.href).toBe('babysit://open?host=ts%3A%2F%2Fgpu&session=review-abc123')
+    } else {
+      expect(await ui.find({ type: 'Text', text: /^─+$/ })).toBeUndefined()
+      expect(await ui.find({ text: 'review' })).toBeDefined()
+    }
     expect(await ui.find({ type: 'Text', text: '1h 05m' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'gpu' })).toBeDefined()
     await ui.unmount()
   }
 })
 
-test('without an opener the id is plain text', async ($, on) => {
-  on('session.machine', () => machine('Windows_NT'))
-  on('process.hookEnv', () => ({ value: {} }))
-  on('process.run', () => ran(WIDGET))
-  on('clock.now', () => ({ value: NOW }))
-  on('clock.every', () => ({ value: undefined }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await ui.find({ type: 'Button' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: 'review' })).toBeDefined()
-  await ui.unmount()
-})
-
 test('nothing running leaves the band to the engine', async ($, on) => {
-  on('session.machine', () => machine('Darwin'))
   on('process.hookEnv', () => ({ value: {} }))
   on('process.run', () => ran('{"items":[]}'))
   on('clock.every', () => ({ value: undefined }))

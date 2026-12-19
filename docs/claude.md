@@ -167,13 +167,13 @@ are gone.
 function hooks) draws pi's session widget above the prompt: a header counting
 the running sessions by kind, then one row per running session this Claude
 started, its kind mark (`$` process, `@` agent) and description on the left,
-its id, tailnet host and elapsed time on the right. In the terminal and the
-desktop app the id is a button: a press runs `open` (macOS) or `xdg-open`
-(Linux) on `babysit://open?host=…&session=…`, which babysit-app handles. It
-is not an OSC 8 link because a terminal may hold one behind a modifier and a
-confirmation for a custom scheme (Ghostty asks since 1.4), and the desktop
-app links only `https:` URLs. The terminal draws a rule above the band. The
-band is absent while nothing runs; Claude Code's own `[-]` collapses it. Every
+its id, tailnet host and elapsed time on the right. In the terminal the id is
+an OSC 8 link to `babysit://open?host=…&session=…`, which babysit-app opens;
+the desktop app links only `https:` URLs, so there the id is plain text. A
+terminal opens such a link its own way: Ghostty, for one, wants ⌘-click and
+confirms a custom scheme first (since 1.4). The id is no `Button` running
+`open` because a click in the band does not reach a Button there. The
+terminal draws a rule above the band. The band is absent while nothing runs; Claude Code's own `[-]` collapses it. Every
 3 s the module runs `babysit claude widget` with the session's hook
 environment (`$CLAUDE_PID`), which reads the session's state directory, asks
 each host's registry which of those sessions still run (no babysit call when
