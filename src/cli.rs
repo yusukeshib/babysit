@@ -969,6 +969,8 @@ pub enum ClaudeAction {
     },
     /// One hook event, with the hook input on stdin
     Hook { event: String },
+    /// The session band's rows, as JSON (the plugin's hooks module)
+    Widget,
     /// An agent's idle-reap timer
     Reap {
         dir: std::path::PathBuf,

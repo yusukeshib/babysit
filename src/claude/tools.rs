@@ -1753,7 +1753,7 @@ impl BabysitTools {
         ok(clip(&parts.join("\n"), max_bytes))
     }
 
-    async fn list_rows(
+    pub(crate) async fn list_rows(
         metas: &[Meta],
         cancel: Option<&Cancel>,
     ) -> (HashMap<(String, String), BsSession>, HashSet<String>) {

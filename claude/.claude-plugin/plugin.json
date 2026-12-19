@@ -8,5 +8,6 @@
   },
   "homepage": "https://github.com/yusukeshib/babysit/blob/main/docs/claude.md",
   "repository": "https://github.com/yusukeshib/babysit",
-  "license": "MIT"
+  "license": "MIT",
+  "types": "./types/index.d.ts"
 }

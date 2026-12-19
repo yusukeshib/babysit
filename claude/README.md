@@ -23,9 +23,10 @@ for how it works and where it differs from pi-babysit.
 
 ## Contents
 
-The plugin holds no code. Its MCP server and hooks are hidden subcommands of
-the babysit binary, run as `babysit` from the `PATH` Claude Code runs with,
-so a host needs only `claude` and babysit.
+Its MCP server and hooks are hidden subcommands of the babysit binary, run as
+`babysit` from the `PATH` Claude Code runs with; its one code file, the
+session band's hooks module, runs inside Claude Code. A host needs only
+`claude` and babysit.
 
 - `.mcp.json` (`babysit claude mcp`): the MCP server: the tools and the
   poller that queues notifications.
@@ -33,4 +34,8 @@ so a host needs only `claude` and babysit.
   wake-up, Stop, UserPromptSubmit), activity, the Bash guard against TUI
   agents, the quit cleanup (SessionEnd), and inside an agent its budget, time
   warning and idle reap.
+- `hooks/register.tsx` (`babysit claude widget`): the session band above the
+  prompt, one row per running session this session started, its id a
+  `babysit://` link that babysit-app opens. `types/index.d.ts` declares its
+  state.
 - `skills/babysit/SKILL.md`: when and how to use the tools.
