@@ -118,6 +118,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         | C::Log { .. }
         | C::Screenshot { .. }
         | C::Cat { .. }
+        | C::Digest { .. }
         | C::Wait { .. }
         | C::Restart { .. }
         | C::Kill { .. }

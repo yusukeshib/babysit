@@ -39,6 +39,9 @@ vt100 = "0.16"
 regex = "1"
 # `cat` finds files pi's `read` finds (pi tries the NFD form of a path).
 unicode-normalization = "0.1"
+# `digest` checks `cat` downloads. Pure Rust, so it builds without the
+# optional features that link ring.
+sha2 = "0.10"
 self_update = { version = "0.42", default-features = false, features = [
   "rustls",
 ], optional = true }
