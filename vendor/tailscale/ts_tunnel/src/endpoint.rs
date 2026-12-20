@@ -283,6 +283,35 @@ impl Peer {
         out.queue_to_peer(self.config.id, [packet]);
     }
 
+    /// Handle transport data the peer sent on a session we have retired: the peer still believes
+    /// the session is live and drops everything we send on our current state, so it would only
+    /// notice after its own `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT` (15 s). Initiate a new handshake
+    /// now instead, unless one is already in flight or the last initiation was less than
+    /// `REKEY_TIMEOUT` ago.
+    #[tracing::instrument(skip_all, fields(peer_id = ?self.config.id, ?session_id))]
+    fn recv_on_retired_session(
+        &mut self,
+        endpoint: &mut EndpointState,
+        session_id: SessionId,
+        now: Instant,
+        out: &mut RecvResult,
+    ) {
+        if self.handshake.is_active() {
+            tracing::trace!("data on a retired session, but a handshake is already in flight");
+            return;
+        }
+        if let Some(last) = self.handshake.last_initiation()
+            && now < last + HANDSHAKE_RETRY_TIMEOUT
+        {
+            tracing::trace!("data on a retired session, but a handshake was initiated recently");
+            return;
+        }
+
+        tracing::debug!("peer sent data on a retired session, initiating a new handshake");
+        let packet = self.handshake.initiate(endpoint, &self.config, now);
+        out.queue_to_peer(self.config.id, [packet]);
+    }
+
     #[tracing::instrument(skip_all, fields(now, peer_id = ?self.config.id))]
     fn handshake_timeout(
         &mut self,
@@ -461,6 +490,7 @@ impl Endpoint {
             Some(mut peer) => {
                 peer.shutdown();
                 self.state.ids.remove_peer(&peer.config.key);
+                self.state.ids.forget_retired(peer.config.id);
                 true
             }
         }
@@ -522,7 +552,13 @@ impl Endpoint {
             let session_id = session_id.into();
 
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                tracing::warn!(?session_id, "session not found");
+                if let Some(peer_id) = self.state.ids.get_retired(&session_id)
+                    && let Some(peer) = self.peers.get_mut(&peer_id)
+                {
+                    peer.recv_on_retired_session(&mut self.state, session_id, now, &mut ret);
+                } else {
+                    tracing::warn!(?session_id, "session not found");
+                }
                 continue;
             };
             let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -1221,6 +1257,82 @@ mod tests {
         p.assert_a_to_b([TransportData]);
         p.recv_at_b(t.at(41));
         p.assert_received_at_b([packet(4)]);
+    }
+
+    #[test]
+    fn data_on_retired_session_starts_handshake() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        let mut p = established_pair(&t);
+
+        // B retires the session while A still believes it is live (e.g. A's clock stopped while
+        // it slept).
+        p.b.peers.get_mut(&PeerId(1)).unwrap().session.deactivate();
+
+        // A sends data on it. B cannot decrypt it, but initiates a handshake at once instead of
+        // leaving A to notice after KEEPALIVE_TIMEOUT + REKEY_TIMEOUT.
+        p.send_from_a(t.at(10), [packet(2)]);
+        p.assert_a_to_b([TransportData]);
+        p.recv_at_b(t.at(10));
+        assert_no_packets(&p.received_at_b);
+        p.assert_b_to_a([HandshakeInitiation]);
+
+        // More data on the retired session while B's initiation is in flight starts nothing.
+        p.send_from_a(t.at(11), [packet(3)]);
+        p.recv_at_b(t.at(11));
+        p.assert_b_to_a([HandshakeInitiation]);
+
+        // The handshake completes and the new session carries data in both directions.
+        p.recv_at_a(t.at(12));
+        p.assert_a_to_b([HandshakeResponse]);
+        p.recv_at_b(t.at(12));
+        p.assert_b_to_a([TransportData]);
+        p.recv_at_a(t.at(13));
+        p.send_from_a(t.at(14), [packet(4)]);
+        p.assert_a_to_b([TransportData]);
+        p.recv_at_b(t.at(14));
+        p.assert_received_at_b([packet(4)]);
+        p.send_from_b(t.at(15), [packet(5)]);
+        p.recv_at_a(t.at(15));
+        p.assert_received_at_a([packet(5)]);
+    }
+
+    #[test]
+    fn data_on_retired_session_is_rate_limited() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        let mut p = established_pair(&t);
+        p.b.peers.get_mut(&PeerId(1)).unwrap().session.deactivate();
+
+        // B's initiation is lost and abandoned.
+        p.send_from_a(t.at(10), [packet(2)]);
+        p.recv_at_b(t.at(10));
+        p.assert_b_to_a([HandshakeInitiation]);
+        p.drop_b_to_a();
+        p.b.peers.get_mut(&PeerId(1)).unwrap().handshake.abandon();
+
+        // Within REKEY_TIMEOUT of that initiation, stale data starts nothing.
+        p.send_from_a(t.at(12), [packet(3)]);
+        p.recv_at_b(t.at(12));
+        assert_no_packets(&p.b_to_a);
+
+        // After it, B initiates again.
+        p.send_from_a(t.at(10 + HANDSHAKE_RETRY_TIMEOUT.as_secs() + 1), [packet(4)]);
+        p.recv_at_b(t.at(10 + HANDSHAKE_RETRY_TIMEOUT.as_secs() + 1));
+        p.assert_b_to_a([HandshakeInitiation]);
+    }
+
+    #[test]
+    fn removed_peer_forgets_retired_sessions() {
+        let t = TestClock::new();
+        let mut p = established_pair(&t);
+        let recv_id = p.b.peers[&PeerId(1)].session.recv_id_for_test();
+        p.b.peers.get_mut(&PeerId(1)).unwrap().session.deactivate();
+        assert_eq!(p.b.state.ids.get_retired(&recv_id), Some(PeerId(1)));
+        assert!(p.b.remove_peer(PeerId(1)));
+        assert_eq!(p.b.state.ids.get_retired(&recv_id), None);
     }
 
     #[test]

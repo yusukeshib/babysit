@@ -436,6 +436,12 @@ impl Session {
         *self = Self::default();
     }
 
+    /// Return the receiving ID of the current session.
+    #[cfg(test)]
+    pub fn recv_id_for_test(&self) -> SessionId {
+        self.0.as_ref().unwrap().cur.recv_id()
+    }
+
     /// Encrypt a keepalive packet for the peer.
     ///
     /// Returns None if the session is inactive (and thus no keepalive is necessary).
