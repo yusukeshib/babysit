@@ -31,8 +31,8 @@ session band's hooks module, runs inside Claude Code. A host needs only
 - `.mcp.json` (`babysit claude mcp`): the MCP server: the tools and the
   poller that queues notifications.
 - `hooks/hooks.json` (`babysit claude hook <Event>`): notification delivery (PostToolUse
-  wake-up, Stop, UserPromptSubmit), activity, the Bash guard against TUI
-  agents, the quit cleanup (SessionEnd), and inside an agent its budget, time
+  wake-up, Stop, UserPromptSubmit), activity, the Bash guard (every
+  direct shell command goes through `babysit_run`), the quit cleanup (SessionEnd), and inside an agent its budget, time
   warning and idle reap.
 - `hooks/register.tsx` (`babysit claude widget`): the session band above the
   prompt, one row per running session this session started, its id a

@@ -10,8 +10,8 @@ The babysit plugin gives this session five MCP tools: `babysit_run`,
 description carries its full guidelines. The essentials:
 
 - Every call needs a short human-readable `description`.
-- Use `babysit_run` for commands that last more than a few seconds instead of
-  Bash. Give meaningful sessions a stable `name`.
+- Run every shell command with `babysit_run`: direct Bash is refused (as in
+  pi). Give meaningful sessions a stable `name`.
 - `foreground: true` waits and returns the result in the same call. Use it for
   one result you need now; never run sibling foreground runs in parallel.
 - A background start returns at once. **End your turn** after it: when the

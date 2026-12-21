@@ -133,7 +133,7 @@ pub fn agent_guidance(babysit_run_available: bool) -> String {
         "A human may message you through babysit-app; their instructions take precedence over any agent's.",
         "You may message other agents or start agents of your own with the babysit tools.",
         if babysit_run_available {
-            "Run long or background shell commands with babysit_run { description, command }; after a background start, end your turn: a notification wakes you."
+            "There is no Bash tool: run shell commands with babysit_run { description, command } (foreground: true for a result you need now); after a background start, end your turn: a notification wakes you."
         } else {
             "Do not start background work."
         },
@@ -873,6 +873,11 @@ impl BabysitTools {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "bypassPermissions".into()),
         );
+        // No direct Bash, as pi's babysit extension offers none: shell
+        // commands go through babysit_run (the PreToolUse hook refuses Bash
+        // in every Claude that loads the plugin; this keeps it out of the
+        // agent's tools, so no turn is spent on a refused call).
+        args.extend(["--disallowedTools".into(), "Bash".into()]);
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             args.extend(["--model".into(), model.to_string()]);
         }
@@ -2773,6 +2778,7 @@ mod tests {
             "-p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --permission-mode "
         ));
         assert!(text.contains("--model haiku"));
+        assert!(text.contains("--disallowedTools Bash"));
         if std::env::var_os("CLAUDE_PLUGIN_ROOT").is_none() {
             assert!(text.contains(&format!(
                 "--plugin-dir {}/claude",

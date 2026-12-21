@@ -7,7 +7,9 @@
 //! - UserPromptSubmit: busy; pending notifications join the prompt.
 //! - Stop: deliver pending notifications by continuing the turn, else idle;
 //!   honor babysit_kill { id: "self" }.
-//! - PreToolUse (Bash): refuse interactive claude/pi launches.
+//! - PreToolUse (Bash): refuse every direct shell command (as pi's babysit
+//!   extension does): shell commands go through babysit_run. An interactive
+//!   claude/pi launch gets its own reason.
 //! - PostToolUse (babysit tools, asyncRewake): the one notification waiter;
 //!   exits 2 with the notification text to wake Claude. A one-shot print
 //!   session (`claude -p` with a text prompt) has none: Claude Code runs the
@@ -23,6 +25,18 @@
 //! detached timer process (`babysit claude reap`), cancelled by the next
 //! UserPromptSubmit, which runs the quit cleanup (bounded) and then ends the
 //! agent.
+
+/// Why a direct Bash command is refused: every shell command goes through
+/// babysit_run, so its output is supervised and kept out of the context
+/// (pi's babysit extension refuses direct bash the same way).
+fn direct_bash_refusal(command: &str) -> String {
+    format!(
+        "Use babysit_run for shell commands so output is supervised and captured outside model context \
+         (foreground: true returns the result in the same call). Retry as babysit_run({{ description: \
+         \"Explain the purpose of this command\", command: {} }}).",
+        serde_json::Value::from(command)
+    )
+}
 
 use super::bs::{BsOpts, bs, bs_detached, is_one_shot_claude_process};
 use super::guard::tui_agent_violation;
@@ -301,6 +315,7 @@ pub async fn handle_hook(event: &str, input: &Value, ctx: &mut HookContext) -> i
                 if let Some(violation) = tui_agent_violation(command) {
                     return deny(ctx, &violation);
                 }
+                return deny(ctx, &direct_bash_refusal(command));
             }
             0
         }
@@ -601,7 +616,7 @@ mod tests {
         );
         run("Stop", json!({}), none()).await;
 
-        // PreToolUse refuses an interactive claude in Bash
+        // PreToolUse refuses an interactive claude in Bash, with its reason
         let (_, out, _) = run(
             "PreToolUse",
             json!({"tool_name": "Bash", "tool_input": {"command": "claude"}}),
@@ -610,9 +625,31 @@ mod tests {
         .await;
         let out: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(
+            !out["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .starts_with("Use babysit_run")
+        );
+        // and every other Bash command: shell commands go through babysit_run
         let (_, out, _) = run(
             "PreToolUse",
             json!({"tool_name": "Bash", "tool_input": {"command": "claude -p hi"}}),
+            none(),
+        )
+        .await;
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        let reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.starts_with("Use babysit_run") && reason.contains(r#"command: "claude -p hi""#)
+        );
+        // Other tools pass.
+        let (_, out, _) = run(
+            "PreToolUse",
+            json!({"tool_name": "Read", "tool_input": {"file_path": "x"}}),
             none(),
         )
         .await;
