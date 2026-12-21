@@ -65,6 +65,7 @@ with no wrapper:
 babysit run -d --no-tty [--host H] [--no-parent] --env BABYSIT_SUBAGENT=1 --env <limits> \
   --timeout T -- claude -p --input-format stream-json --output-format stream-json \
   --verbose --replay-user-messages --permission-mode bypassPermissions \
+  --disallowedTools Bash \
   [--model M] [--tools T] --append-system-prompt <agent guidance>
 ```
 
@@ -120,9 +121,11 @@ plugin:
 - `UserPromptSubmit`: busy; pending notifications join the prompt.
 - `SessionStart`, `UserPromptSubmit` and `Stop` report busy / idle with
   `babysit activity` when this Claude runs under babysit.
-- `PreToolUse` on Bash: refuses commands that would start an interactive
-  (TUI) `claude` or `pi`, or `babysit run ... claude|pi`; `babysit_run`
-  applies the same rule to its `command`.
+- `PreToolUse` on Bash: refuses every direct shell command, as pi's babysit
+  extension does, with a reason that retries it as `babysit_run`; one that
+  would start an interactive (TUI) `claude` or `pi`, or `babysit run ...
+  claude|pi`, gets its own reason, and `babysit_run` applies that rule to
+  its `command`.
 - `SessionEnd`: the quit cleanup (bounded at 20 s), unless the reason is
   `clear`: processes this session started with `timeout: "none"`, and the
   sessions their commands started, are terminated. Agents are not.

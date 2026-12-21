@@ -360,9 +360,17 @@ fn hooks_guard_and_session_start() {
     let (_, out, _) = hook(
         &home,
         "PreToolUse",
-        json!({"tool_name": "Bash", "tool_input": {"command": "claude -p hi"}}),
+        json!({"tool_name": "Read", "tool_input": {"file_path": "x"}}),
     );
     assert_eq!(out, "");
+    // Every direct Bash command is refused: shell commands go through babysit_run.
+    let (_, out, _) = hook(
+        &home,
+        "PreToolUse",
+        json!({"tool_name": "Bash", "tool_input": {"command": "claude -p hi"}}),
+    );
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
     // Unknown events and empty input are no-ops.
     assert_eq!(hook(&home, "Nonsense", json!({})).0, 0);
     let (code, out, _) = hook(
