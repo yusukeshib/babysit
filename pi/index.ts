@@ -6184,11 +6184,19 @@ export default function (pi: ExtensionAPI) {
 			"`returnPattern`/`returnLines` bound foreground output. Sessions support check, wait, send, and kill. " +
 			"A command must never start an interactive (TUI) pi or `babysit run ... pi`: use `--print`/`-p`/`--mode json` for one-shot pi, and this profile for agents.",
 		promptSnippet: "Run supervised commands or start independent pi agents (any host); never a TUI pi",
+		// pi runs sibling tool calls of one assistant message concurrently by
+		// default. Models often batch a command with a read/edit of the file it
+		// writes or tests, and the sibling then races the command (ENOENT on a
+		// file the command creates a moment later). A babysit_run in the batch
+		// makes the whole batch run in source order; parallel work still runs
+		// as background sessions collected with one babysit_wait.
+		executionMode: "sequential",
 		promptGuidelines: [
 			"Use babysit_run for shell commands and give meaningful sessions a stable name; bundle tiny related read-only observations into one command.",
 			"Before work that takes more than a few minutes or needs a GPU (builds, test suites, renders, evaluations, subagents), run babysit_check { scope: \"hosts\" } and pick the host whose label and description fit the work and whose usage has room (load against CPU count, free memory and disk, GPU memory); respect descriptions such as \"Do not use\". If you stay local, say why in one sentence.",
 			"babysit_run commands default to a 60s execution timeout (agents: 15m, plus a 120s idle reap). Set a longer timeout for long-running work; for a process, timeout: none is allowed only for explicit background runs, never foreground or non-interactive runs. A long-lived agent (such as a team lead) takes timeout: \"none\" and reapAfter: \"none\".",
 			"Use babysit_run foreground mode for one process or agent whose result is needed now; never issue sibling foreground runs in parallel. For parallel process checks, start background runs with continueAfterStart and collect them with one multi-session babysit_wait.",
+			"Sibling calls in one message run in order after a babysit_run, but a background run only starts there: read, edit or test what a background run writes only after its exit notification.",
 			"Use returnPattern/returnLines for noisy commands. During edit/fix loops run targeted checks first and one full validation suite at the end instead of repeating every full gate.",
 			"After a background process starts, stop the turn for its automatic notification; never poll or sleep. Use continueAfterStart only for specific non-polling process work.",
 			"Inspect large logs with a narrow babysit_check pattern and maxBytes rather than broad tails.",

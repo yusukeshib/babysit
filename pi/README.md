@@ -521,6 +521,10 @@ All shell commands, including `pwd` and Git, go through `babysit_run`. Bundle
 closely related tiny observations when doing so safely reduces tool turns. For
 parallel checks, do not issue sibling `foreground: true` calls: start them with
 `continueAfterStart: true` and collect them in one multi-session `babysit_wait`.
+`babysit_run` is a sequential tool: a message that contains one runs all its
+tool calls in order, so a `read` or `edit` after a foreground run sees what the
+run wrote instead of racing it. A background run only starts in that slot; read
+what it writes after its exit notification.
 During fix loops, prefer targeted checks after each edit and one full validation
 suite at the end. A background agent's answer is optional to read: its
 starter is told when it settles, and its usage is rolled up either way.
