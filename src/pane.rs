@@ -3203,11 +3203,14 @@ mod tests {
             80,
             &[],
             Some(&log),
-            hub,
+            hub.clone(),
             false,
         )
         .unwrap();
         output_until_exit(&pane, &mut output).await;
+        // The writer may still be writing the log, as a session's end waits
+        // for it before reading the log.
+        assert_eq!(hub.finish_capture().await, None);
         let live = pane.screenshot(ShotFormat::Plain, false);
         let logged = std::fs::read(&log).unwrap();
         let replayed = crate::render::render_log_sized(
