@@ -67,11 +67,19 @@ application event timestamp). Metadata appends with an existing raw log and
 resets when that log is empty. Metadata failures disable timestamp recording
 without interrupting output. Readers must tolerate missing, partial, or corrupt
 metadata and uncovered bytes, including older logs; raw log commands remain
-unchanged. If writing `output.log` fails (a full disk), the worker keeps
-the missing output in its 1 MiB in-memory backlog and writes it once writes
-succeed again, so the log stays exact; if more is missed than the backlog
-holds, capture stops at that byte. Either case is recorded as the session's
-note. `screenshot` of a `--no-tty` session renders each `\n` as a new line,
+unchanged. A separate writer thread writes `output.log`, so a slow or full
+disk never stops the command, live clients or resumed attaches (which get
+the unwritten part from memory). If a write fails (a full disk), the writer
+keeps the unwritten output in memory, up to 64 MiB per session, and retries
+every second, also when no new output arrives; once writes succeed the log
+continues exactly. Output past that bound is dropped oldest first: its range
+becomes a hole in `output.log` (NUL bytes, so later offsets stay exact) and a
+`[start,end]` row in `output.gaps.jsonl`. Text readers skip holes: `log`
+shows a `[babysit: N bytes of output were lost here]` line, and `log --since`,
+`--follow` and `expect` output `ESC _ babysit-lost:N ESC \` (no LF), which
+stands for `N` raw bytes. Terminal replays (attach, `screenshot`) may get
+the NULs, which terminals ignore. A failing write and any loss are recorded
+as the session's note. `screenshot` of a `--no-tty` session renders each `\n` as a new line,
 as a terminal would.
 
 `-s <id>` selects a session; there is no "most recent" fallback. Inside the
@@ -89,7 +97,8 @@ starts, it creates the state root (`~/.babysit`) and `sessions/` with mode
 belong to you (a symlinked root is followed; a directory owned by another
 user is left as it is). Each session directory is 0700, and every file
 babysit writes in it (`meta.json`, `status.json`, `output.log`,
-`output.timestamps.jsonl`, `note`, `title`, `size`, `activity`) is 0600.
+`output.timestamps.jsonl`, `output.gaps.jsonl`, `note`, `title`, `size`,
+`activity`) is 0600.
 Session directories created by older versions keep their modes; the private
 root protects them. `meta.json`, `status.json`, `note`, `title`, `size` and
 `activity` are replaced atomically (a temp file, then a rename), so a reader

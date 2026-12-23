@@ -13,7 +13,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, NativePtySystem, PtyS
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,33 +29,125 @@ pub(crate) const BACKLOG_CAP: usize = 1 << 20; // 1 MiB
 /// be disconnected), so a stalled client never grows the worker's memory.
 pub const CLIENT_QUEUE_CAP: usize = 4 << 20; // 4 MiB
 
-/// Fans PTY output out to attached clients and keeps a bounded backlog so a
-/// newly attached client can be caught up. The backlog and client list share
-/// one lock, so `subscribe` snapshots the backlog and registers atomically —
-/// a client sees the backlog then live output with no gap and no duplicate.
+/// Maximum bytes of output kept in memory while the log writer is behind (a
+/// full or stalled disk). Past it the oldest unwritten output is dropped: the
+/// log gets a hole there (offsets stay exact), listed in `output.gaps.jsonl`.
+pub(crate) const PENDING_CAP: usize = 64 << 20; // 64 MiB
+
+/// Output the writer takes per write, so unwritten output is written (and
+/// can be dropped while the writer is blocked) in bounded steps.
+const WRITE_BATCH: usize = 1 << 20;
+
+/// How long the writer waits before it retries a failed write.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Fans PTY output out to attached clients, keeps a bounded backlog so a
+/// newly attached client can be caught up, and queues the output for the log
+/// writer. The backlog, the write queue and the client list share one lock,
+/// so `subscribe` snapshots the backlog and registers atomically — a client
+/// sees the backlog then live output with no gap and no duplicate.
 ///
-/// Disk writes never happen under that lock, so the async runtime, which
-/// takes it to subscribe clients, never waits for a slow or stalled disk.
-/// The log files have their own lock, taken only by the output reader
-/// threads (and by [`finish_capture`](Self::finish_capture) off the
-/// runtime). A reader holds it from assigning a chunk's offset until the
-/// chunk is on disk, so the log is written in offset order.
+/// Only the writer thread (started by [`configure_log`](Self::configure_log))
+/// writes the log, never under that lock, so neither the output readers nor
+/// the async runtime ever wait for the disk. When writes fail (a full disk)
+/// the writer keeps up to [`PENDING_CAP`] of output in memory and retries
+/// every [`RETRY_INTERVAL`], whether or not more output arrives; output that
+/// no longer fits is dropped and leaves a hole in the log, so the log is
+/// written again once the disk has room.
 #[derive(Default)]
 pub struct OutputHub {
     /// Lock order: `capture` before `inner`.
     inner: Mutex<HubInner>,
+    /// The capture files, written only by the writer thread (tests replace
+    /// them).
     capture: Mutex<CaptureFiles>,
-    /// Signalled when the state of output capture changes (a log write
-    /// failed, or capture stopped for good), so the worker can record it.
+    wake: Arc<Wake>,
+    /// Signalled when the state of output capture changes (writes started
+    /// failing, recovered, or output was lost), so the worker can record it.
     capture_changed: tokio::sync::Notify,
 }
 
-/// The files output is captured to. `None` once capture stopped (or before
-/// it was configured).
+impl Drop for OutputHub {
+    fn drop(&mut self) {
+        // The writer exits without writing more.
+        self.wake.update(|state| state.closed = true);
+    }
+}
+
+/// The files output is captured to. `log` is `None` before capture is
+/// configured.
 #[derive(Default)]
 struct CaptureFiles {
     log: Option<File>,
     timestamps: Option<File>,
+    /// Where lost ranges are recorded (`output.gaps.jsonl`).
+    gaps_path: Option<PathBuf>,
+    /// Opened when the first range is recorded.
+    gaps: Option<File>,
+    /// A row write failed part way: the next row starts on a new line.
+    gaps_torn: bool,
+}
+
+impl CaptureFiles {
+    /// Record `[from, to)` as lost and extend the log over it with a hole, so
+    /// the bytes after it keep their offsets. The row comes first: a hole
+    /// nobody can tell from output is worse than a row for a hole the next
+    /// attempt makes.
+    fn make_hole(&mut self, from: u64, to: u64) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let Some(log) = self.log.as_ref() else {
+            return Ok(());
+        };
+        if self.gaps.is_none()
+            && let Some(path) = &self.gaps_path
+        {
+            self.gaps = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(crate::session::PRIVATE_FILE_MODE)
+                    .open(path)?,
+            );
+        }
+        if let Some(gaps) = self.gaps.as_mut() {
+            let row = format!("{}[{from},{to}]\n", if self.gaps_torn { "\n" } else { "" });
+            self.gaps_torn = true;
+            gaps.write_all(row.as_bytes())?;
+            self.gaps_torn = false;
+        }
+        log.set_len(to)
+    }
+}
+
+/// Wakes the writer thread.
+#[derive(Default)]
+struct Wake {
+    state: Mutex<WakeState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    /// Output was queued since the writer last looked.
+    work: bool,
+    /// The session is ending: write what is queued once more, then stop.
+    finish: bool,
+    /// The hub is gone: stop at once.
+    closed: bool,
+    /// The writer has stopped.
+    done: bool,
+    /// [`RETRY_INTERVAL`] unless a test changes it.
+    retry: Option<Duration>,
+    /// Retry at once (tests).
+    poke: bool,
+}
+
+impl Wake {
+    fn update(&self, change: impl FnOnce(&mut WakeState)) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut state);
+        self.cv.notify_all();
+    }
 }
 
 /// One output chunk and its absolute offset in the raw log. The bytes are
@@ -78,36 +170,122 @@ pub struct ResumeSubscription {
     /// The end of the range to replay from the log (the resume offset when
     /// there is nothing to replay). The log holds every byte before it.
     pub snapshot_end: u64,
-    /// Output to send before the queue, starting at `snapshot_end` (or at
-    /// the resume offset): a fresh client's backlog, or for a resume the
-    /// output still being written to the log when the client subscribed.
-    pub backlog: Option<OutputChunk>,
+    /// Output to send before the queue, in order, starting at
+    /// `snapshot_end` (or at the resume offset): a fresh client's backlog, or
+    /// for a resume the output not yet in the log when the client subscribed
+    /// (the queued chunks themselves, so a long one is never copied).
+    pub backlog: VecDeque<OutputChunk>,
 }
 
-/// The state of output capture to `output.log`.
+#[cfg(test)]
+impl ResumeSubscription {
+    /// The backlog as one chunk.
+    pub(crate) fn backlog_joined(&self) -> Option<OutputChunk> {
+        let first = self.backlog.front()?;
+        let data: Vec<u8> = self
+            .backlog
+            .iter()
+            .flat_map(|c| c.data.iter().copied())
+            .collect();
+        Some(OutputChunk {
+            offset: first.offset,
+            data: data.into(),
+        })
+    }
+}
+
+/// What is wrong with output capture: writes failing now, output lost so
+/// far, or both.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureProblem {
+    /// Writing the log fails at this offset; the writer retries.
+    pub failing: Option<Failing>,
+    /// Output that never reached the log.
+    pub lost: Option<Loss>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CaptureProblem {
-    /// Writing failed at `offset`. The missing output is still in the
-    /// in-memory backlog and is written as soon as writes succeed again.
-    Failing { offset: u64, error: String },
-    /// Writing failed for longer than the backlog covers: the log ends at
-    /// `offset` and later output is not captured.
-    Stopped { offset: u64, error: String },
+pub struct Failing {
+    pub offset: u64,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loss {
+    /// Lost bytes in all.
+    pub bytes: u64,
+    /// Lost ranges, each a hole in the log listed in `output.gaps.jsonl`.
+    pub ranges: u64,
+    /// Set when the session ended before the last unwritten output could be
+    /// written: the log ends at this offset.
+    pub ends_at: Option<u64>,
+    /// The write error when the output was lost.
+    pub error: String,
 }
 
 impl std::fmt::Display for CaptureProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if let Some(Failing { offset, error }) = &self.failing {
+            parts.push(format!(
+                "writing the output log failed at byte {offset} ({error}); babysit keeps up to \
+                 {} MiB of output in memory and retries every {}s",
+                PENDING_CAP >> 20,
+                RETRY_INTERVAL.as_secs()
+            ));
+        }
+        if let Some(Loss {
+            bytes,
+            ranges,
+            ends_at,
+            error,
+        }) = &self.lost
+        {
+            let mut lost = format!("{bytes} bytes of output were lost ({error})");
+            if *ranges > 0 {
+                lost.push_str(&format!(
+                    "; {ranges} lost range(s) are holes in the output log, listed in output.gaps.jsonl"
+                ));
+            }
+            if let Some(end) = ends_at {
+                lost.push_str(&format!(
+                    "; the output log ends at byte {end}, later output is missing"
+                ));
+            }
+            parts.push(lost);
+        }
+        f.write_str(&parts.join("; "))
+    }
+}
+
+/// Output queued for the log writer, in offset order.
+#[derive(Clone)]
+enum Pending {
+    Data {
+        chunk: OutputChunk,
+        timestamp: u64,
+    },
+    /// Output dropped before it was written: the writer records the range
+    /// and leaves a hole for it.
+    Lost {
+        offset: u64,
+        len: u64,
+    },
+}
+
+impl Pending {
+    fn end(&self) -> u64 {
         match self {
-            Self::Failing { offset, error } => write!(
-                f,
-                "writing the output log failed at byte {offset} ({error}); \
-                 babysit retries from its in-memory backlog"
-            ),
-            Self::Stopped { offset, error } => write!(
-                f,
-                "output capture stopped at byte {offset} ({error}); \
-                 later output is missing from the output log"
-            ),
+            Self::Data { chunk, .. } => chunk.end(),
+            Self::Lost { offset, len } => offset + len,
+        }
+    }
+
+    /// Bytes held in memory.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Data { chunk, .. } => chunk.data.len(),
+            Self::Lost { .. } => 0,
         }
     }
 }
@@ -120,113 +298,129 @@ struct HubInner {
     /// Whether `configure_log` already ran: offsets are fixed from then on,
     /// so a later call (a restart) must not reopen or re-measure the log.
     log_configured: bool,
-    /// Offset up to which the log holds the output. Behind `next_offset`
-    /// while a chunk is being written, and after a failed write.
+    /// The writer runs: output is queued in `pending`.
+    capturing: bool,
+    /// Offset up to which the log holds the output (lost ranges as holes).
     log_end: u64,
-    capture_problem: Option<CaptureProblem>,
+    /// While capturing: everything in `[log_end, next_offset)`, in order.
+    pending: VecDeque<Pending>,
+    /// Bytes held by `pending`.
+    pending_bytes: usize,
+    /// Leading `pending` entries the writer is writing now. They are never
+    /// dropped: the write may still succeed.
+    in_flight: usize,
+    /// [`PENDING_CAP`] unless a test changes it.
+    pending_cap: Option<usize>,
+    failing: Option<Failing>,
+    lost: Option<Loss>,
     clients: Vec<Arc<ClientQueue>>,
 }
 
-/// What a broadcast writes to the log, decided under the hub lock and done
-/// after it is released.
-enum LogWrite<'a> {
-    /// Nothing: capture is not configured or stopped.
-    Nothing,
-    /// The log is behind and the missing output left the backlog: capture
-    /// stops for good.
-    Stop,
-    /// Write these bytes, which start at `log_end`.
-    Bytes(std::borrow::Cow<'a, [u8]>),
-}
-
 impl HubInner {
-    /// True when the log is configured and has no capture problem: it holds
-    /// every byte before `log_end`, and the output after it is in flight to
-    /// it (in the backlog).
-    fn capture_healthy(&self) -> bool {
-        self.log_configured && self.capture_problem.is_none()
-    }
-
-    /// What to write to the log for the chunk `data` at `offset` (already
-    /// in the backlog). After a failed write the log falls behind; the next
-    /// write starts with the missing range from the backlog, so the log
-    /// stays an exact copy of the stream.
-    fn log_write<'a>(&self, files: &CaptureFiles, offset: u64, data: &'a [u8]) -> LogWrite<'a> {
-        if files.log.is_none() {
-            LogWrite::Nothing
-        } else if self.log_end == offset {
-            LogWrite::Bytes(data.into())
-        } else if self.log_end >= self.backlog_start {
-            let skip = (self.log_end - self.backlog_start) as usize;
-            LogWrite::Bytes(
-                self.backlog
-                    .range(skip..)
-                    .copied()
-                    .collect::<Vec<u8>>()
-                    .into(),
-            )
-        } else {
-            LogWrite::Stop
-        }
-    }
-
-    /// Capture stops for good at `log_end`.
-    fn stop_capture(&mut self, files: &mut CaptureFiles) {
-        let error = match self.capture_problem.take() {
-            Some(CaptureProblem::Failing { error, .. } | CaptureProblem::Stopped { error, .. }) => {
-                error
-            }
-            None => "the output log fell behind".into(),
-        };
-        self.capture_problem = Some(CaptureProblem::Stopped {
-            offset: self.log_end,
-            error,
-        });
-        files.log = None;
-        files.timestamps = None;
-    }
-
-    /// Record the outcome of a log write that ended at `end`.
-    fn log_written(
-        &mut self,
-        files: &mut CaptureFiles,
-        end: u64,
-        result: std::io::Result<()>,
-    ) -> LogWritten {
-        self.log_end = end;
-        match result {
-            Ok(()) => {
-                let recovered = self.capture_problem.take().is_some();
-                LogWritten {
-                    changed: recovered,
-                    record_row: !recovered,
+    /// Drop the oldest unwritten output past [`PENDING_CAP`], except what the
+    /// writer is writing and the newest chunk, turning it into lost ranges.
+    /// Returns whether a new lost range began.
+    fn shed(&mut self) -> bool {
+        let mut began = false;
+        while self.pending_bytes > self.pending_cap.unwrap_or(PENDING_CAP) {
+            let last = self.pending.len().saturating_sub(1);
+            let Some(j) =
+                (self.in_flight..last).find(|&j| matches!(self.pending[j], Pending::Data { .. }))
+            else {
+                break;
+            };
+            let Pending::Data { chunk, .. } = &self.pending[j] else {
+                unreachable!("found a data entry");
+            };
+            // Only the front entry can be partly written.
+            let start = chunk.offset.max(self.log_end);
+            let end = chunk.end();
+            self.pending_bytes -= chunk.data.len();
+            let error = self
+                .failing
+                .as_ref()
+                .map_or_else(|| "the log writer fell behind".into(), |f| f.error.clone());
+            let loss = self.lost.get_or_insert_with(|| Loss {
+                bytes: 0,
+                ranges: 0,
+                ends_at: None,
+                error: String::new(),
+            });
+            loss.bytes += end - start;
+            loss.error = error;
+            match (j > self.in_flight).then(|| &mut self.pending[j - 1]) {
+                Some(Pending::Lost { offset, len }) if *offset + *len == start => {
+                    *len += end - start;
+                    self.pending.remove(j);
+                }
+                _ => {
+                    loss.ranges += 1;
+                    began = true;
+                    self.pending[j] = Pending::Lost {
+                        offset: start,
+                        len: end - start,
+                    };
                 }
             }
+        }
+        began
+    }
+
+    /// Record a write attempt that got the log to `end`, with `result`.
+    /// Returns whether the capture state changed.
+    fn written(&mut self, end: u64, result: &std::io::Result<()>) -> bool {
+        self.in_flight = 0;
+        self.log_end = end;
+        while self.pending.front().is_some_and(|p| p.end() <= end) {
+            if let Some(done) = self.pending.pop_front() {
+                self.pending_bytes -= done.bytes();
+            }
+        }
+        match result {
+            Ok(()) => self.failing.take().is_some(),
             Err(error) => {
-                // Timestamps are optional metadata; rows for the missing
-                // range would be wrong, so stop recording them.
-                files.timestamps = None;
-                let first = self.capture_problem.is_none();
-                self.capture_problem = Some(CaptureProblem::Failing {
+                let first = self.failing.is_none();
+                self.failing = Some(Failing {
                     offset: end,
                     error: error.to_string(),
                 });
-                LogWritten {
-                    changed: first,
-                    record_row: false,
-                }
+                first
             }
         }
     }
-}
 
-/// The outcome of a log write, as [`HubInner::log_written`] records it.
-struct LogWritten {
-    /// The capture state changed (a write failed first, or recovered).
-    changed: bool,
-    /// The write was the plain write of one chunk (no recovery), which gets
-    /// a timestamp row.
-    record_row: bool,
+    /// Output from `from` to the end, from memory (empty when there is
+    /// none). Fails when part of it was lost or is not held in memory.
+    fn pending_from(&self, from: u64) -> Result<VecDeque<OutputChunk>> {
+        let mut chunks = VecDeque::new();
+        if from >= self.next_offset {
+            return Ok(chunks);
+        }
+        if !self.capturing || from < self.log_end {
+            anyhow::bail!("output from byte {from} is not in the output log");
+        }
+        for entry in &self.pending {
+            if entry.end() <= from {
+                continue;
+            }
+            match entry {
+                Pending::Lost { offset, len } => anyhow::bail!(
+                    "output from byte {offset} to {} was lost: it could not be written to the \
+                     output log",
+                    offset + len
+                ),
+                Pending::Data { chunk, .. } if chunk.offset < from => {
+                    let skip = (from - chunk.offset) as usize;
+                    chunks.push_back(OutputChunk {
+                        offset: from,
+                        data: Arc::from(&chunk.data[skip..]),
+                    });
+                }
+                Pending::Data { chunk, .. } => chunks.push_back(chunk.clone()),
+            }
+        }
+        Ok(chunks)
+    }
 }
 
 /// Write all of `data`, advancing `end` by every byte the file accepted, so a
@@ -360,15 +554,15 @@ impl OutputHub {
         Arc::new(Self::default())
     }
 
-    /// Configure the append-only log once. All output readers write through
-    /// the hub so pipe-mode stdout/stderr have one total order and offsets map
-    /// exactly to bytes in the persisted log. Later calls (restarts) keep the
-    /// existing capture and its offsets.
-    pub fn configure_log(&self, path: &Path) -> std::io::Result<()> {
+    /// Configure the append-only log once and start its writer. All output
+    /// readers write through the hub so pipe-mode stdout/stderr have one
+    /// total order and offsets map exactly to bytes in the persisted log.
+    /// Later calls (restarts) keep the existing capture and its offsets.
+    pub fn configure_log(self: &Arc<Self>, path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         let poisoned = || std::io::Error::other("output hub poisoned");
         // A restart finds the log configured without waiting for the
-        // previous instance's readers, which may still be writing.
+        // writer, which may still be writing.
         if self.inner.lock().map_err(|_| poisoned())?.log_configured {
             return Ok(());
         }
@@ -392,84 +586,188 @@ impl OutputHub {
             .ok();
         let mut files = self.capture.lock().map_err(|_| poisoned())?;
         let mut g = self.inner.lock().map_err(|_| poisoned())?;
-        if !g.log_configured {
-            g.next_offset = len;
-            g.backlog_start = len;
-            g.log_end = len;
-            files.log = Some(file);
-            files.timestamps = timestamps;
-            g.log_configured = true;
+        if g.log_configured {
+            return Ok(());
         }
+        let hub = Arc::downgrade(self);
+        let wake = self.wake.clone();
+        spawn_thread("babysit-log", move || write_log(hub, wake))?;
+        g.next_offset = len;
+        g.backlog_start = len;
+        g.log_end = len;
+        g.log_configured = true;
+        g.capturing = true;
+        files.log = Some(file);
+        files.timestamps = timestamps;
+        files.gaps_path = Some(crate::rawlog::gaps_path(path));
         Ok(())
     }
 
-    /// Append a chunk to the backlog, push it to every attached client, then
-    /// write it to the log (after the hub lock is released).
+    /// Append a chunk to the backlog, push it to every attached client and
+    /// queue it for the log writer. Never waits for the disk.
     pub fn broadcast(&self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        // When the chunk arrived, not when a slow disk let it be written.
+        // When the chunk arrived, not when the disk let it be written.
         let timestamp = now_ms();
-        // Held until the chunk is on disk: writes happen in offset order.
-        let Ok(mut files) = self.capture.lock() else {
+        let Ok(mut g) = self.inner.lock() else {
             return;
         };
-        let (offset, mut end, write) = {
-            let Ok(mut g) = self.inner.lock() else {
-                return;
-            };
-            let offset = g.next_offset;
-            g.next_offset = g.next_offset.saturating_add(data.len() as u64);
-            g.backlog.extend(data);
-            let overflow = g.backlog.len().saturating_sub(BACKLOG_CAP);
-            if overflow > 0 {
-                g.backlog.drain(..overflow);
-                g.backlog_start = g.backlog_start.saturating_add(overflow as u64);
-            }
-            if !g.clients.is_empty() {
-                let chunk = OutputChunk {
-                    offset,
-                    data: Arc::from(data),
-                };
-                g.clients.retain(|client| client.push(&chunk));
-            }
-            let write = g.log_write(&files, offset, data);
-            if matches!(write, LogWrite::Stop) {
-                g.stop_capture(&mut files);
-                self.capture_changed.notify_one();
-            }
-            (offset, g.log_end, write)
-        };
-        let LogWrite::Bytes(bytes) = write else {
-            return;
-        };
-        let Some(log) = files.log.as_mut() else {
-            return;
-        };
-        let result = write_tracking(log, &bytes, &mut end);
-        let Ok(LogWritten {
-            changed,
-            record_row,
-        }) = self
-            .inner
-            .lock()
-            .map(|mut g| g.log_written(&mut files, end, result))
-        else {
-            return;
-        };
-        if record_row && let Some(timestamps) = files.timestamps.as_mut() {
-            // Format first so an unbuffered file does not write each fragment.
-            let row = format!("[{offset},{},{timestamp}]\n", data.len());
-            if timestamps.write_all(row.as_bytes()).is_err() {
-                // Metadata is optional: never interrupt raw capture or
-                // delivery.
-                files.timestamps = None;
-            }
+        let offset = g.next_offset;
+        g.next_offset = g.next_offset.saturating_add(data.len() as u64);
+        g.backlog.extend(data);
+        let overflow = g.backlog.len().saturating_sub(BACKLOG_CAP);
+        if overflow > 0 {
+            g.backlog.drain(..overflow);
+            g.backlog_start = g.backlog_start.saturating_add(overflow as u64);
         }
-        if changed {
+        let chunk = OutputChunk {
+            offset,
+            data: Arc::from(data),
+        };
+        if !g.clients.is_empty() {
+            g.clients.retain(|client| client.push(&chunk));
+        }
+        if !g.capturing {
+            return;
+        }
+        g.pending_bytes += chunk.data.len();
+        g.pending.push_back(Pending::Data { chunk, timestamp });
+        let lost = g.shed();
+        drop(g);
+        if lost {
             self.capture_changed.notify_one();
         }
+        self.wake.update(|state| state.work = true);
+    }
+
+    /// Write the queued output until none is left (true) or a write fails
+    /// (false). Runs on the writer thread.
+    fn write_pending(&self) -> bool {
+        let Ok(mut files) = self.capture.lock() else {
+            return false;
+        };
+        loop {
+            let (batch, start) = {
+                let Ok(mut g) = self.inner.lock() else {
+                    return false;
+                };
+                if g.pending.is_empty() {
+                    return true;
+                }
+                let mut taken = 0;
+                let mut bytes = 0;
+                for entry in &g.pending {
+                    taken += 1;
+                    bytes += entry.bytes();
+                    if bytes >= WRITE_BATCH {
+                        break;
+                    }
+                }
+                g.in_flight = taken;
+                let batch: Vec<Pending> = g.pending.iter().take(taken).cloned().collect();
+                (batch, g.log_end)
+            };
+            let mut end = start;
+            let mut rows = Vec::new();
+            let mut result = Ok(());
+            for entry in &batch {
+                result = match entry {
+                    Pending::Lost { offset, len } => {
+                        let to = offset + len;
+                        files.make_hole(end, to).map(|()| end = to)
+                    }
+                    Pending::Data { chunk, timestamp } => {
+                        // The front chunk may be partly written already.
+                        let skip = end.saturating_sub(chunk.offset) as usize;
+                        match files.log.as_mut() {
+                            Some(log) => {
+                                let written = write_tracking(log, &chunk.data[skip..], &mut end);
+                                if written.is_ok() && skip == 0 {
+                                    rows.push(format!(
+                                        "[{},{},{timestamp}]\n",
+                                        chunk.offset,
+                                        chunk.data.len()
+                                    ));
+                                }
+                                written
+                            }
+                            // Capture switched off (tests): nothing to write.
+                            None => {
+                                end = chunk.end();
+                                Ok(())
+                            }
+                        }
+                    }
+                };
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_err() {
+                // Rows for a log with a missing range would be wrong.
+                files.timestamps = None;
+            } else if let Some(timestamps) = files.timestamps.as_mut()
+                && timestamps.write_all(rows.concat().as_bytes()).is_err()
+            {
+                // Metadata is optional: never interrupt raw capture.
+                files.timestamps = None;
+            }
+            let changed = match self.inner.lock() {
+                Ok(mut g) => g.written(end, &result),
+                Err(_) => return false,
+            };
+            if changed {
+                self.capture_changed.notify_one();
+            }
+            if result.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// The writer stops: output still queued is lost, and the log ends where
+    /// it got to.
+    fn stop_writing(&self) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        g.capturing = false;
+        let unwritten: u64 = g
+            .pending
+            .iter()
+            .map(|entry| match entry {
+                // Counted when it was dropped.
+                Pending::Lost { .. } => 0,
+                Pending::Data { chunk, .. } => chunk.end() - chunk.offset.max(g.log_end),
+            })
+            .sum();
+        let has_lost_range = g
+            .pending
+            .iter()
+            .any(|entry| matches!(entry, Pending::Lost { .. }));
+        g.pending.clear();
+        g.pending_bytes = 0;
+        g.in_flight = 0;
+        let error = g.failing.take().map(|f| f.error);
+        if unwritten == 0 && !has_lost_range {
+            return;
+        }
+        let ends_at = g.log_end;
+        let loss = g.lost.get_or_insert_with(|| Loss {
+            bytes: 0,
+            ranges: 0,
+            ends_at: None,
+            error: String::new(),
+        });
+        loss.bytes += unwritten;
+        loss.ends_at = Some(ends_at);
+        if let Some(error) = error {
+            loss.error = error;
+        }
+        drop(g);
+        self.capture_changed.notify_one();
     }
 
     /// Make the log reject writes (a read-only handle), as a full disk would.
@@ -491,47 +789,73 @@ impl OutputHub {
             Some(OpenOptions::new().append(true).open(path).unwrap());
     }
 
-    /// End capture: one last attempt to write output still missing from the
-    /// log; if that fails too, capture stops there. Returns the remaining
-    /// problem, if any. The write runs on a blocking thread, off the runtime.
-    pub async fn finish_capture(self: &Arc<Self>) -> Option<CaptureProblem> {
-        let hub = self.clone();
-        match tokio::task::spawn_blocking(move || hub.finish_capture_blocking()).await {
-            Ok(problem) => problem,
-            Err(_) => self.capture_problem(),
+    /// Retry failed writes after `retry` instead of [`RETRY_INTERVAL`].
+    #[cfg(test)]
+    pub(crate) fn set_retry_for_test(&self, retry: Duration) {
+        self.wake.update(|state| state.retry = Some(retry));
+    }
+
+    /// Retry a failed write now.
+    #[cfg(test)]
+    pub(crate) fn poke_for_test(&self) {
+        self.wake.update(|state| state.poke = true);
+    }
+
+    /// Keep at most `cap` bytes of unwritten output.
+    #[cfg(test)]
+    pub(crate) fn set_pending_cap_for_test(&self, cap: usize) {
+        self.inner.lock().unwrap().pending_cap = Some(cap);
+    }
+
+    /// Wait until the writer has written everything queued or a write
+    /// failed.
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let g = self.inner.lock().unwrap();
+                if g.failing.is_some() || (g.pending.is_empty() && g.in_flight == 0) {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the writer did not settle"
+            );
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
+    /// End capture: the writer tries once more to write what is queued; what
+    /// it cannot write is lost. Returns the remaining problem, if any. Waits
+    /// off the runtime.
+    pub async fn finish_capture(self: &Arc<Self>) -> Option<CaptureProblem> {
+        let hub = self.clone();
+        let _ = tokio::task::spawn_blocking(move || hub.finish_capture_blocking()).await;
+        self.capture_problem()
+    }
+
     fn finish_capture_blocking(&self) -> Option<CaptureProblem> {
-        let mut files = self.capture.lock().ok()?;
-        let (write, mut end) = {
-            let g = self.inner.lock().ok()?;
-            if !matches!(g.capture_problem, Some(CaptureProblem::Failing { .. })) {
-                return g.capture_problem.clone();
+        let capturing = self.inner.lock().ok()?.capturing;
+        if capturing {
+            let mut state = self.wake.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.finish = true;
+            self.wake.cv.notify_all();
+            while !state.done {
+                state = self.wake.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            (g.log_write(&files, g.next_offset, &[]), g.log_end)
-        };
-        let result = match (&write, files.log.as_mut()) {
-            (LogWrite::Bytes(bytes), Some(log)) => Some(write_tracking(log, bytes, &mut end)),
-            _ => None,
-        };
-        let mut g = self.inner.lock().ok()?;
-        match result {
-            Some(result) => {
-                g.log_written(&mut files, end, result);
-            }
-            None if matches!(write, LogWrite::Stop) => g.stop_capture(&mut files),
-            None => {}
         }
-        if matches!(g.capture_problem, Some(CaptureProblem::Failing { .. })) {
-            g.stop_capture(&mut files);
-        }
-        g.capture_problem.clone()
+        self.capture_problem()
     }
 
     /// The current problem with output capture, if any.
     pub fn capture_problem(&self) -> Option<CaptureProblem> {
-        self.inner.lock().ok()?.capture_problem.clone()
+        let g = self.inner.lock().ok()?;
+        (g.failing.is_some() || g.lost.is_some()).then(|| CaptureProblem {
+            failing: g.failing.clone(),
+            lost: g.lost.clone(),
+        })
     }
 
     /// Wait until the capture state may have changed (see
@@ -572,9 +896,9 @@ impl OutputHub {
     /// Atomically capture the current end and subscribe to subsequent chunks.
     /// A fresh client also receives the bounded backlog with its true offset.
     /// A resumed client replays the range up to `snapshot_end` from
-    /// output.log, then gets `backlog` (output not yet written to the log),
-    /// then the queued live chunks. Resuming before the current end needs a
-    /// log that holds that range.
+    /// output.log, then gets `backlog` (output not yet written to the log,
+    /// from memory), then the queued live chunks. This works while log
+    /// writes fail; a resume into output that was lost fails.
     pub fn subscribe_resumable(&self, since: Option<u64>) -> Result<ResumeSubscription> {
         let mut g = self
             .inner
@@ -582,25 +906,25 @@ impl OutputHub {
             .map_err(|_| anyhow::anyhow!("output hub poisoned"))?;
         let end = g.next_offset;
         let (snapshot_end, backlog) = match since {
-            None => (end, Self::backlog_chunk(&g, g.backlog_start)),
+            None => (
+                end,
+                Self::backlog_chunk(&g, g.backlog_start)
+                    .into_iter()
+                    .collect(),
+            ),
             Some(since) if since > end => anyhow::bail!("resume offset is beyond output end"),
-            Some(since) if since == end => (end, None),
+            Some(since) if since == end => (end, VecDeque::new()),
             Some(since) => {
-                if !g.capture_healthy() {
-                    match &g.capture_problem {
-                        Some(problem) => {
-                            anyhow::bail!("output log is unavailable for resume: {problem}")
-                        }
-                        None => anyhow::bail!("output log is unavailable for resume"),
-                    }
-                }
-                // Output after `log_end` is still being written to the log;
-                // it is in the backlog.
-                let from = since.max(g.log_end);
-                if from < g.backlog_start {
+                if !g.log_configured {
                     anyhow::bail!("output log is unavailable for resume");
                 }
-                (from, Self::backlog_chunk(&g, from))
+                // The log holds everything before `log_end`; the rest is in
+                // memory.
+                let from = since.max(g.log_end);
+                let backlog = g
+                    .pending_from(from)
+                    .context("output log is unavailable for resume")?;
+                (from, backlog)
             }
         };
         let output = Self::register(&mut g, None);
@@ -609,6 +933,79 @@ impl OutputHub {
             snapshot_end,
             backlog,
         })
+    }
+}
+
+/// The writer thread: writes queued output whenever there is some, and
+/// after a failure retries every [`RETRY_INTERVAL`] (more output does not
+/// make it retry sooner). It holds the hub only while writing, so dropping
+/// the hub ends it.
+fn write_log(hub: std::sync::Weak<OutputHub>, wake: Arc<Wake>) {
+    let mut retry_at: Option<std::time::Instant> = None;
+    loop {
+        let finishing = {
+            let mut state = wake.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.closed {
+                    state.done = true;
+                    wake.cv.notify_all();
+                    return;
+                }
+                if state.finish {
+                    break true;
+                }
+                if state.poke {
+                    state.poke = false;
+                    state.work = false;
+                    break false;
+                }
+                match retry_at {
+                    None if state.work => {
+                        state.work = false;
+                        break false;
+                    }
+                    None => {
+                        state = wake.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Some(at) => {
+                        let now = std::time::Instant::now();
+                        if now >= at {
+                            state.work = false;
+                            break false;
+                        }
+                        state = wake
+                            .cv
+                            .wait_timeout(state, at - now)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                }
+            }
+        };
+        let Some(hub) = hub.upgrade() else {
+            wake.update(|state| state.done = true);
+            return;
+        };
+        if finishing {
+            // Queue nothing more; what is queued gets this one attempt.
+            if let Ok(mut g) = hub.inner.lock() {
+                g.capturing = false;
+            }
+            if !hub.write_pending() {
+                hub.stop_writing();
+            }
+            drop(hub);
+            wake.update(|state| state.done = true);
+            return;
+        }
+        let written = hub.write_pending();
+        drop(hub);
+        retry_at = (!written).then(|| {
+            let retry = wake.state.lock().map_or(RETRY_INTERVAL, |state| {
+                state.retry.unwrap_or(RETRY_INTERVAL)
+            });
+            std::time::Instant::now() + retry
+        });
     }
 }
 
@@ -1723,6 +2120,7 @@ mod tests {
         hub.broadcast(b"\x1b[31mhi\r\n");
         hub.broadcast(&[0xff, 0, b'\n']);
         let after = now_ms();
+        hub.settle_for_test();
         assert_eq!(std::fs::read(&path).unwrap(), b"\x1b[31mhi\r\n\xff\0\n");
         let metadata = std::fs::read_to_string(dir.join("output.timestamps.jsonl")).unwrap();
         assert!(metadata.ends_with('\n'));
@@ -1748,6 +2146,7 @@ mod tests {
         let hub = OutputHub::new();
         hub.configure_log(&path).unwrap();
         hub.broadcast(b"new");
+        hub.settle_for_test();
         assert_eq!(std::fs::read(&path).unwrap(), b"oldnew");
         assert!(
             std::fs::read_to_string(&metadata)
@@ -1760,6 +2159,7 @@ mod tests {
         hub.configure_log(&path).unwrap();
         assert_eq!(std::fs::read(&metadata).unwrap(), b"");
         hub.broadcast(b"x");
+        hub.settle_for_test();
         assert!(
             std::fs::read_to_string(&metadata)
                 .unwrap()
@@ -1779,6 +2179,7 @@ mod tests {
         let mut client = hub.subscribe();
         hub.broadcast(b"still captured");
         assert_eq!(&*chunk(client.recv().await).data, b"still captured");
+        hub.settle_for_test();
         assert_eq!(std::fs::read(&path).unwrap(), b"still captured");
         assert!(hub.capture.lock().unwrap().timestamps.is_none());
         assert!(hub.subscribe_resumable(Some(0)).is_ok());
@@ -1796,8 +2197,10 @@ mod tests {
         // A read-only file deterministically rejects metadata writes.
         hub.capture.lock().unwrap().timestamps = Some(File::open(&path).unwrap());
         hub.broadcast(b"first");
+        hub.settle_for_test();
         assert!(hub.capture.lock().unwrap().timestamps.is_none());
         hub.broadcast(b"second");
+        hub.settle_for_test();
         assert_eq!(std::fs::read(&path).unwrap(), b"firstsecond");
         assert!(hub.subscribe_resumable(Some(0)).is_ok());
         drop(hub);
@@ -1840,9 +2243,10 @@ mod tests {
         let hub = OutputHub::new();
         hub.configure_log(&path).unwrap();
         hub.broadcast(b"abc");
+        hub.settle_for_test();
         let mut resumed = hub.subscribe_resumable(Some(1)).unwrap();
         assert_eq!(resumed.snapshot_end, 3);
-        assert!(resumed.backlog.is_none());
+        assert!(resumed.backlog.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
 
         hub.broadcast(b"de");
@@ -1851,7 +2255,7 @@ mod tests {
         assert_eq!(&*live.data, b"de");
 
         let fresh = hub.subscribe_resumable(None).unwrap();
-        let backlog = fresh.backlog.unwrap();
+        let backlog = fresh.backlog_joined().unwrap();
         assert_eq!(backlog.offset, 0);
         assert_eq!(&*backlog.data, b"abcde");
         assert!(hub.subscribe_resumable(Some(6)).is_err());
@@ -1907,96 +2311,150 @@ mod tests {
         hub.repair_log_for_test(path);
     }
 
-    /// A failed log write is retried from the backlog, so the log stays an
-    /// exact copy of the output once writes succeed again.
+    /// Wait until `done` holds for the capture state.
+    fn wait_for_capture(hub: &OutputHub, done: impl Fn(Option<CaptureProblem>) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done(hub.capture_problem()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture state did not change"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A failed log write is retried by the writer on its own, without more
+    /// output, so the log is an exact copy of the output once writes
+    /// succeed again; meanwhile a resume gets the unwritten part from memory.
     #[tokio::test]
-    async fn log_write_failure_is_retried_from_the_backlog() {
+    async fn a_failed_log_write_is_retried_without_more_output() {
         let dir = test_log_dir();
         let path = dir.join("output.log");
         let hub = OutputHub::new();
+        hub.set_retry_for_test(Duration::from_millis(20));
         hub.configure_log(&path).unwrap();
         hub.broadcast(b"one ");
+        hub.settle_for_test();
         break_log(&hub, &path);
         hub.broadcast(b"two ");
+        hub.settle_for_test();
         assert!(matches!(
             hub.capture_problem(),
-            Some(CaptureProblem::Failing { offset: 4, .. })
+            Some(CaptureProblem {
+                failing: Some(Failing { offset: 4, .. }),
+                lost: None,
+            })
         ));
-        // The change is announced (once) for the note.
+        // The change is announced for the note.
         tokio::time::timeout(Duration::from_secs(1), hub.capture_changed())
             .await
             .unwrap();
         hub.broadcast(b"three ");
-        // A fresh attach does not need the log; a resume before the end does.
         assert!(hub.subscribe_resumable(None).is_ok());
-        assert!(hub.subscribe_resumable(Some(14)).is_ok());
-        let error = hub.subscribe_resumable(Some(0)).err().unwrap();
-        assert!(error.to_string().contains("unavailable"), "{error:#}");
+        // The log part from disk, the rest from memory.
+        let resumed = hub.subscribe_resumable(Some(0)).unwrap();
+        assert_eq!(resumed.snapshot_end, 4);
+        let tail = resumed.backlog_joined().unwrap();
+        assert_eq!((tail.offset, &*tail.data), (4, &b"two three "[..]));
 
         repair_log(&hub, &path);
-        hub.broadcast(b"four");
-        assert_eq!(hub.capture_problem(), None);
-        assert_eq!(std::fs::read(&path).unwrap(), b"one two three four");
-        assert!(hub.subscribe_resumable(Some(0)).is_ok());
+        wait_for_capture(&hub, |problem| problem.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one two three ");
+        assert!(hub.subscribe_resumable(Some(0)).unwrap().backlog.is_empty());
 
         // A restart configures the log again: offsets must not move.
         hub.configure_log(&path).unwrap();
         hub.broadcast(b"!");
-        assert_eq!(hub.subscribe_resumable(None).unwrap().snapshot_end, 19);
-        assert_eq!(std::fs::read(&path).unwrap(), b"one two three four!");
+        hub.settle_for_test();
+        assert_eq!(hub.subscribe_resumable(None).unwrap().snapshot_end, 15);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one two three !");
         drop(hub);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// When the missing output has left the backlog, capture stops for good
-    /// and says where the log ends; it never writes a log with a hole.
-    #[test]
-    fn log_capture_stops_when_the_backlog_no_longer_covers_the_gap() {
+    /// Output past the memory bound is dropped oldest first. Once writes
+    /// succeed, the log gets a hole for it, recorded in output.gaps.jsonl,
+    /// and later output keeps its exact offsets.
+    #[tokio::test]
+    async fn output_past_the_memory_bound_leaves_a_recorded_hole() {
         let dir = test_log_dir();
         let path = dir.join("output.log");
         let hub = OutputHub::new();
+        // The writer retries only when poked.
+        hub.set_retry_for_test(Duration::from_secs(600));
         hub.configure_log(&path).unwrap();
         hub.broadcast(b"kept");
+        hub.settle_for_test();
         break_log(&hub, &path);
-        let block = vec![b'x'; 64 * 1024];
-        for _ in 0..(BACKLOG_CAP / block.len() + 1) {
-            hub.broadcast(&block);
-        }
+        hub.broadcast(b"aaaa");
+        hub.settle_for_test();
+        hub.set_pending_cap_for_test(10);
+        hub.broadcast(b"bbbb");
+        hub.broadcast(b"cccc");
+        hub.broadcast(b"dddd");
+        let problem = hub.capture_problem().unwrap();
+        assert!(problem.failing.is_some());
+        let lost = problem.lost.unwrap();
+        assert_eq!((lost.bytes, lost.ranges, lost.ends_at), (8, 1, None));
+        assert!(problem_text_mentions(&hub, "output.gaps.jsonl"));
+        let error = hub.subscribe_resumable(Some(6)).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("from byte 4 to 12 was lost"),
+            "{error:#}"
+        );
+        let resumed = hub.subscribe_resumable(Some(12)).unwrap();
+        assert_eq!(&*resumed.backlog_joined().unwrap().data, b"ccccdddd");
+
         repair_log(&hub, &path);
-        hub.broadcast(b"late");
-        match hub.capture_problem() {
-            Some(CaptureProblem::Stopped { offset: 4, error }) => {
-                assert!(!error.is_empty())
-            }
-            other => panic!("unexpected capture state {other:?}"),
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
-        hub.broadcast(b"later");
-        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
-        assert!(hub.subscribe_resumable(None).is_ok());
+        hub.poke_for_test();
+        wait_for_capture(&hub, |problem| {
+            problem.is_some_and(|p| p.failing.is_none() && p.lost.is_some())
+        });
+        let mut expected = b"kept".to_vec();
+        expected.extend([0; 8]);
+        expected.extend(b"ccccdddd");
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("output.gaps.jsonl")).unwrap(),
+            "[4,12]\n"
+        );
+        hub.broadcast(b"e");
+        hub.settle_for_test();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 21);
+        assert!(hub.subscribe_resumable(Some(0)).unwrap().backlog.is_empty());
         drop(hub);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// At the end of the session a log that is still behind gets one more
-    /// attempt; if that fails, the problem is final.
+    fn problem_text_mentions(hub: &OutputHub, text: &str) -> bool {
+        hub.capture_problem()
+            .is_some_and(|problem| problem.to_string().contains(text))
+    }
+
+    /// At the end of the session the writer tries once more; what it cannot
+    /// write is lost, and the problem says where the log ends.
     #[test]
-    fn finishing_capture_retries_once_then_reports_where_the_log_ends() {
+    fn finishing_capture_tries_once_more_then_reports_where_the_log_ends() {
         let dir = test_log_dir();
         let path = dir.join("output.log");
         let hub = OutputHub::new();
         hub.configure_log(&path).unwrap();
         break_log(&hub, &path);
         hub.broadcast(b"lost");
-        assert!(matches!(
-            hub.finish_capture_blocking(),
-            Some(CaptureProblem::Stopped { offset: 0, .. })
-        ));
+        hub.settle_for_test();
+        let problem = hub.finish_capture_blocking().unwrap();
+        assert_eq!(problem.failing, None);
+        let lost = problem.lost.unwrap();
+        assert_eq!((lost.bytes, lost.ranges, lost.ends_at), (4, 0, Some(0)));
+        // Nothing is queued after the end.
+        hub.broadcast(b"late");
+        assert!(hub.inner.lock().unwrap().pending.is_empty());
 
         let hub = OutputHub::new();
         hub.configure_log(&path).unwrap();
         break_log(&hub, &path);
         hub.broadcast(b"saved");
+        hub.settle_for_test();
         repair_log(&hub, &path);
         assert_eq!(hub.finish_capture_blocking(), None);
         assert_eq!(std::fs::read(&path).unwrap(), b"saved");
@@ -2666,9 +3124,10 @@ mod tests {
         rx.recv_timeout(limit).expect(what)
     }
 
-    /// A log write that does not return (a stalled disk) blocks only the
-    /// output reader: subscribing, resuming and the capture state answer at
-    /// once, and a resume gets the output not yet on disk from memory.
+    /// A log write that blocks (a stalled disk) blocks only the writer:
+    /// output is still broadcast, subscribing, resuming and the capture state
+    /// answer at once, and a resume gets the output not yet on disk from
+    /// memory.
     #[cfg(unix)]
     #[test]
     fn a_stuck_log_write_does_not_block_the_hub() {
@@ -2677,37 +3136,38 @@ mod tests {
         let hub = OutputHub::new();
         hub.configure_log(&path).unwrap();
         hub.broadcast(b"on disk");
+        hub.settle_for_test();
         // The log is now a pipe nobody reads: a large write blocks.
         let (mut pipe_reader, pipe_writer) = std::io::pipe().unwrap();
         hub.capture.lock().unwrap().log = Some(File::from(std::os::fd::OwnedFd::from(pipe_writer)));
         let stuck = 256 * 1024;
-        let writer = {
+        within({
             let hub = hub.clone();
-            thread::spawn(move || hub.broadcast(&vec![b'x'; stuck]))
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while hub.inner.lock().unwrap().next_offset != 7 + stuck as u64 {
-            assert!(std::time::Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(5));
-        }
+            move || hub.broadcast(&vec![b'x'; stuck])
+        });
+        // Let the writer block on the pipe.
         thread::sleep(Duration::from_millis(50));
-        assert!(!writer.is_finished(), "the write did not block");
+        assert!(
+            hub.inner.lock().unwrap().in_flight > 0,
+            "the write did not block"
+        );
 
         let checked = within({
             let hub = hub.clone();
             move || {
+                hub.broadcast(b"more");
                 let fresh = hub.subscribe_resumable(None).unwrap();
-                assert_eq!(fresh.backlog.unwrap().offset, 0);
+                assert_eq!(fresh.backlog_joined().unwrap().offset, 0);
                 // Replay "on disk" from the log, the rest from memory.
                 let resumed = hub.subscribe_resumable(Some(2)).unwrap();
                 assert_eq!(resumed.snapshot_end, 7);
-                let tail = resumed.backlog.unwrap();
-                assert_eq!((tail.offset, tail.data.len()), (7, stuck));
+                let tail = resumed.backlog_joined().unwrap();
+                assert_eq!((tail.offset, tail.data.len()), (7, stuck + 4));
                 // A resume past the log's end needs no log at all.
                 let resumed = hub.subscribe_resumable(Some(10)).unwrap();
                 assert_eq!(resumed.snapshot_end, 10);
-                let tail = resumed.backlog.unwrap();
-                assert_eq!((tail.offset, tail.data.len()), (10, stuck - 3));
+                let tail = resumed.backlog_joined().unwrap();
+                assert_eq!((tail.offset, tail.data.len()), (10, stuck + 1));
                 drop(hub.subscribe());
                 hub.capture_problem()
             }
@@ -2719,10 +3179,11 @@ mod tests {
             pipe_reader.read_to_end(&mut data).unwrap();
             data.len()
         });
-        writer.join().unwrap();
+        hub.settle_for_test();
+        // Close the pipe so the reader sees its end.
         hub.capture.lock().unwrap().log = None;
-        assert_eq!(drained.join().unwrap(), stuck);
-        assert_eq!(hub.inner.lock().unwrap().log_end, 7 + stuck as u64);
+        assert_eq!(drained.join().unwrap(), stuck + 4);
+        assert_eq!(hub.inner.lock().unwrap().log_end, 7 + stuck as u64 + 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2742,11 +3203,14 @@ mod tests {
             80,
             &[],
             Some(&log),
-            hub,
+            hub.clone(),
             false,
         )
         .unwrap();
         output_until_exit(&pane, &mut output).await;
+        // The writer may still be writing the log, as a session's end waits
+        // for it before reading the log.
+        assert_eq!(hub.finish_capture().await, None);
         let live = pane.screenshot(ShotFormat::Plain, false);
         let logged = std::fs::read(&log).unwrap();
         let replayed = crate::render::render_log_sized(

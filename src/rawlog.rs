@@ -137,6 +137,50 @@ pub fn marker(len: u64) -> Vec<u8> {
     format!("\x1b_babysit-skip:{len}\x1b\\\n").into_bytes()
 }
 
+/// What a reader outputs for `len` bytes of output lost to a write failure
+/// (a hole in the log): `ESC _ babysit-lost:<len> ESC \`, without an LF
+/// (the bytes around it may belong to one line).
+pub fn lost_marker(len: u64) -> Vec<u8> {
+    format!("\x1b_babysit-lost:{len}\x1b\\").into_bytes()
+}
+
+/// The file listing the lost ranges of the log at `log`.
+pub fn gaps_path(log: &Path) -> std::path::PathBuf {
+    log.with_extension("gaps.jsonl")
+}
+
+/// The lost ranges `[start, end)` of the log at `log`, sorted and merged.
+/// Each is a hole in the log (once the log reaches its end), listed as a
+/// `[start,end]` row in [`gaps_path`]. Lines that do not parse (a torn last
+/// row) are ignored; no file means no gaps.
+pub fn read_gaps(log: &Path) -> std::io::Result<Vec<(u64, u64)>> {
+    let text = match std::fs::read_to_string(gaps_path(log)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut gaps: Vec<(u64, u64)> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<(u64, u64)>(line).ok())
+        .filter(|(start, end)| start < end)
+        .collect();
+    gaps.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(gaps.len());
+    for (start, end) in gaps {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Ok(merged)
+}
+
+/// [`read_gaps`] off the runtime.
+async fn read_gaps_async(log: &Path) -> Result<Vec<(u64, u64)>> {
+    let log = log.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || read_gaps(&log)).await??)
+}
+
 /// What the start of a line says about `--skip-json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Head {
@@ -596,21 +640,44 @@ impl RangeReader {
             self.carry_esc = None;
             self.read_pos = len;
         }
-        if self.read_pos < len {
-            f.seek(std::io::SeekFrom::Start(self.read_pos)).await?;
-        }
+        let gaps = read_gaps_async(path).await?;
         let mut chunk = vec![0u8; CHUNK.min(max)];
         let mut read = 0usize;
-        while self.read_pos < len && read < max {
+        // Where reading stops for now: the end of the log, or the start of a
+        // hole not made yet (its row is written before the hole).
+        let mut avail = len;
+        let mut seeked = None;
+        while self.read_pos < avail && read < max {
+            // Reading stops at a lost range: its bytes are a hole.
+            let mut limit = avail;
+            if let Some(&(start, end)) = gaps.iter().find(|(_, end)| self.read_pos < *end) {
+                if start <= self.read_pos {
+                    if len < end {
+                        avail = self.read_pos;
+                        break;
+                    }
+                    // What is held back ends where the output was lost.
+                    self.release(path, out).await?;
+                    out.extend_from_slice(&lost_marker(end - self.read_pos));
+                    self.filter.restart(end, false);
+                    self.read_pos = end;
+                    continue;
+                }
+                limit = limit.min(start);
+            }
+            if seeked != Some(self.read_pos) {
+                f.seek(std::io::SeekFrom::Start(self.read_pos)).await?;
+            }
             let want = chunk
                 .len()
                 .min(max - read)
-                .min((len - self.read_pos) as usize);
+                .min((limit - self.read_pos) as usize);
             let n = f.read(&mut chunk[..want]).await?;
             if n == 0 {
                 break;
             }
             read += n;
+            seeked = Some(self.read_pos + n as u64);
             let new = &chunk[..n];
             let held = self.carry.len();
             let base = self.read_pos - held as u64;
@@ -683,7 +750,7 @@ impl RangeReader {
             self.carry = buf;
             self.carry_esc = esc.map(|e| e - fed);
         }
-        let more = self.read_pos < len;
+        let more = self.read_pos < avail;
         if finished && !more {
             self.release(path, out).await?;
         }
@@ -733,7 +800,9 @@ pub async fn read_range(
 /// `>= until - 1`, or the end of the log). If they never do, the first line
 /// start at or after `since`. Returns `since` if no line starts in
 /// `(since, until)`, and for a degenerate range (`until <= since`, or `since`
-/// at or past the end of the log).
+/// at or past the end of the log). The scan never goes back into a lost
+/// range ([`read_gaps`]): `since` is raised to the end of the last one
+/// before `until`.
 ///
 /// The log is scanned backwards from `until` in [`CHUNK`]-sized reads; each
 /// line is judged from its head as [`LineFilter`] would. Only the line that
@@ -758,6 +827,15 @@ pub async fn last_kept_start(
             Err(e) => return Err(e.into()),
         };
         let len = f.metadata()?.len();
+        // Never scan back into a lost range (a hole): the lines before it
+        // count as not reached.
+        let since = read_gaps(&path)?
+            .iter()
+            .filter(|(start, _)| *start < until)
+            .fold(since, |lo, &(_, end)| lo.max(end.min(until)));
+        if since >= until {
+            return Ok(since);
+        }
         let mut scan = BackScan {
             rules: &rules,
             target,
@@ -1562,6 +1640,7 @@ mod tests {
     impl Drop for TempLog {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(gaps_path(&self.0));
         }
     }
 
@@ -2390,5 +2469,108 @@ mod tests {
             .unwrap();
         assert_eq!(out, input);
         assert_eq!(off, input.len() as u64);
+    }
+
+    /// A log with the lost range `[start, end)` as a hole (NULs) and its row.
+    fn log_with_gap(label: &str, before: &[u8], lost: usize, after: &[u8]) -> TempLog {
+        let mut bytes = before.to_vec();
+        bytes.extend(std::iter::repeat_n(0, lost));
+        bytes.extend_from_slice(after);
+        let log = TempLog::new(label, &bytes);
+        let (start, end) = (before.len(), before.len() + lost);
+        std::fs::write(gaps_path(&log.0), format!("[{start},{end}]\n[x\n")).unwrap();
+        log
+    }
+
+    #[test]
+    fn gaps_are_sorted_merged_and_tolerate_bad_rows() {
+        let log = TempLog::new("gaps", b"");
+        assert_eq!(read_gaps(&log.0).unwrap(), vec![]);
+        std::fs::write(
+            gaps_path(&log.0),
+            "[10,20]\n[2,4]\n[15,30]\n[5,5]\nnope\n[40,4",
+        )
+        .unwrap();
+        assert_eq!(read_gaps(&log.0).unwrap(), vec![(2, 4), (10, 30)]);
+    }
+
+    /// A reader skips a hole: what it held back is output, then one marker
+    /// for the lost bytes, and offsets stay exact after it.
+    #[tokio::test]
+    async fn reader_skips_a_lost_range_with_a_marker() {
+        let log = log_with_gap("gap-read", b"one\ntw", 5, b"o\nthree\n");
+        let mut expected = b"one\ntw".to_vec();
+        expected.extend(lost_marker(5));
+        expected.extend(b"o\nthree\n");
+        let (out, offset) = read_range(&log.0, 0, None, LineOptions::default(), false)
+            .await
+            .unwrap();
+        assert_eq!((out, offset), (expected, 19));
+        // From inside the range: the marker counts only the rest.
+        let (out, offset) = read_range(&log.0, 8, None, LineOptions::default(), false)
+            .await
+            .unwrap();
+        let mut expected = lost_marker(3);
+        expected.extend(b"o\nthree\n");
+        assert_eq!((out, offset), (expected, 19));
+        // `--until` inside the range ends at the first LF after it.
+        let (out, offset) = read_range(&log.0, 0, Some(8), LineOptions::default(), false)
+            .await
+            .unwrap();
+        let mut expected = b"one\ntw".to_vec();
+        expected.extend(lost_marker(5));
+        expected.extend(b"o\n");
+        assert_eq!((out, offset), (expected, 13));
+        // Skip rules restart after the hole: the line there is partial.
+        let opts = LineOptions {
+            skip_json: rules(&["type=x"]),
+            skip_partial: false,
+        };
+        let (out, _) = read_range(&log.0, 0, None, opts, false).await.unwrap();
+        assert!(out.ends_with(b"o\nthree\n"), "{out:?}");
+    }
+
+    /// A hole whose row is written but which the log does not reach yet
+    /// stops the reader before it; it continues once the hole is made.
+    #[tokio::test]
+    async fn reader_waits_for_a_hole_being_made() {
+        let log = TempLog::new("gap-wait", b"abc");
+        std::fs::write(gaps_path(&log.0), "[3,8]\n").unwrap();
+        let mut reader = RangeReader::open(&log.0, 0, None, LineOptions::default())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        assert!(
+            !reader
+                .pump(&log.0, usize::MAX, false, &mut out)
+                .await
+                .unwrap()
+        );
+        assert_eq!((out.as_slice(), reader.offset()), (&b"abc"[..], 3));
+        let mut bytes = b"abc".to_vec();
+        bytes.extend([0; 5]);
+        bytes.extend(b"de");
+        std::fs::write(&log.0, bytes).unwrap();
+        out.clear();
+        reader
+            .pump(&log.0, usize::MAX, false, &mut out)
+            .await
+            .unwrap();
+        let mut expected = lost_marker(5);
+        expected.extend(b"de");
+        assert_eq!((out, reader.offset()), (expected, 10));
+    }
+
+    /// `--last-kept` never scans back into a hole; the line after the hole
+    /// is partial (its start was lost), so it starts at the next line.
+    #[tokio::test]
+    async fn last_kept_stops_at_a_lost_range() {
+        let log = log_with_gap("gap-kept", b"aaaa\nbbbb\n", 4, b"cc\ndd\n");
+        let (out, offset) = read_last_kept(&log.0, 0, 20, vec![], 1000, true)
+            .await
+            .unwrap();
+        let mut expected = marker(17);
+        expected.extend(b"dd\n");
+        assert_eq!((out, offset), (expected, 20));
     }
 }
