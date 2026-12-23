@@ -97,6 +97,38 @@ fn a_session_started_inside_another_records_it_as_its_parent() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `status --json` reports the current parent, so a session can read its own
+/// link after `babysit parent` changed it (the pi extension's idle reap does).
+#[test]
+fn status_reports_the_current_parent() {
+    let root = temp_root();
+    for id in ["p", "c"] {
+        json(&cli(
+            &root,
+            &["run", "-d", "--json", "--no-tty", "--id", id, "--", "sleep", "30"],
+        ));
+    }
+    let parent = |root: &Path| {
+        json(&cli(root, &["status", "-s", "c", "--json"]))["status"]
+            .get("parent")
+            .cloned()
+            .expect("status --json has a parent field")
+    };
+    assert_eq!(parent(&root), Value::Null);
+    assert!(cli(&root, &["parent", "-s", "c", "p"]).status.success());
+    assert_eq!(parent(&root), "p");
+    assert!(cli(&root, &["parent", "-s", "c", "--clear"]).status.success());
+    assert_eq!(parent(&root), Value::Null);
+
+    // A finished session still reports it (the status is read from disk).
+    assert!(cli(&root, &["parent", "-s", "c", "p"]).status.success());
+    cli(&root, &["kill", "-s", "c"]);
+    assert_eq!(parent(&root), "p");
+
+    cli(&root, &["kill", "-s", "p"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn no_parent_records_none_inside_a_session() {
     let root = temp_root();
