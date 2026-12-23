@@ -1200,19 +1200,36 @@ pub async fn clear_note(bs: &Babysit, id: &str) -> Result<()> {
 /// marker's contents change, so each write stores unique contents. Call it
 /// after the change itself.
 pub(crate) async fn mark_registry_changed(bs: &Babysit) -> Result<()> {
-    write_marker(&bs.registry_marker_path()).await
+    write_marker(bs, &bs.registry_marker_path()).await
+}
+
+/// Where marker `path` is written while the disk is full.
+fn spill_marker_path(bs: &Babysit, path: &Path) -> Option<PathBuf> {
+    Some(bs.spill_dir()?.join(path.file_name()?))
+}
+
+/// The contents of the marker at `path` (see [`mark_registry_changed`]): the disk's
+/// and the spill directory's, which it is written to while the disk is full.
+pub(crate) fn read_marker(bs: &Babysit, path: &Path) -> Option<Vec<u8>> {
+    let disk = std::fs::read(path).ok();
+    let spill = spill_marker_path(bs, path).and_then(|path| std::fs::read(path).ok());
+    match (disk, spill) {
+        (None, None) => None,
+        (disk, spill) => Some([disk.unwrap_or_default(), spill.unwrap_or_default()].concat()),
+    }
 }
 
 /// Like [`mark_registry_changed`], after removing sessions: streams then also
 /// re-check sessions outside their namespace, one of which a new session may
 /// have replaced under the same id (and inode number) in the meantime.
 pub(crate) async fn mark_registry_removed(bs: &Babysit) -> Result<()> {
-    write_marker(&bs.registry_removal_marker_path()).await?;
+    write_marker(bs, &bs.registry_removal_marker_path()).await?;
     mark_registry_changed(bs).await
 }
 
 /// Store unique contents in a marker file.
-async fn write_marker(path: &Path) -> Result<()> {
+/// Written to the spill directory when the disk is full.
+async fn write_marker(bs: &Babysit, path: &Path) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -1220,9 +1237,19 @@ async fn write_marker(path: &Path) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let count = WRITES.fetch_add(1, Ordering::Relaxed);
-    tokio::fs::write(path, format!("{} {nanos} {count}\n", std::process::id()))
-        .await
-        .with_context(|| format!("writing {}", path.display()))
+    let contents = format!("{} {nanos} {count}\n", std::process::id());
+    let error = match tokio::fs::write(path, &contents).await {
+        Ok(()) => return Ok(()),
+        Err(error) => anyhow::Error::new(error).context(format!("writing {}", path.display())),
+    };
+    let Some(spill) = spill_marker_path(bs, path).filter(|_| crate::spill::is_storage_full(&error))
+    else {
+        return Err(error);
+    };
+    if let Some(dir) = spill.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    tokio::fs::write(&spill, &contents).await.map_err(|_| error)
 }
 
 /// Read a session's attention note, if flagged. A present-but-empty file
@@ -1378,23 +1405,48 @@ pub async fn list_ids(bs: &Babysit) -> Result<Vec<String>> {
 }
 
 fn list_ids_blocking(bs: &Babysit) -> Result<Vec<String>> {
-    let dir = bs.sessions_dir();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading registry {}", dir.display()));
-        }
-    };
     let mut ids = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("reading registry {}", dir.display()))?;
-        ids.extend(registry_id(
-            &entry.file_name(),
-            entry.file_type().map(|t| t.is_dir()),
-        ));
+    for (dir, spill) in registry_dirs(bs) {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // The spill directory is a fallback: never fail a listing for it.
+            Err(_) if spill => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading registry {}", dir.display()));
+            }
+        };
+        let first_spilled = ids.len();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading registry {}", dir.display()))?;
+            ids.extend(registry_id(
+                &entry.file_name(),
+                entry.file_type().map(|t| t.is_dir()),
+            ));
+        }
+        if spill {
+            // A session on disk is not also listed from the spill directory
+            // (it is there only while moving).
+            let (disk, spilled) = ids.split_at(first_spilled);
+            let disk: std::collections::HashSet<&String> = disk.iter().collect();
+            let spilled: Vec<String> = spilled
+                .iter()
+                .filter(|id| !disk.contains(id))
+                .cloned()
+                .collect();
+            ids.truncate(first_spilled);
+            ids.extend(spilled);
+        }
     }
     Ok(ids)
+}
+
+/// The directories sessions are listed from: `<root>/sessions`, then the
+/// spill directory's `sessions` (true) if there is one.
+pub(crate) fn registry_dirs(bs: &Babysit) -> Vec<(PathBuf, bool)> {
+    let mut dirs = vec![(bs.sessions_dir(), false)];
+    dirs.extend(bs.spill_sessions_dir().map(|dir| (dir, true)));
+    dirs
 }
 
 /// The session id of a registry entry named `name`, given whether it is a

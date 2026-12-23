@@ -121,6 +121,28 @@ Linux and macOS, or a `/proc` that hides other users' processes). Readers
 check the worker before they read the status, so a worker that records its
 exit and then exits is never reported `dead`.
 
+### A full disk
+
+A session starts even when the disk is full (or over quota). If its worker
+cannot create the session on disk, it creates it in the spill directory, a
+memory-backed per-user directory: `$BABYSIT_SPILL_DIR` if set, else on
+Linux `/dev/shm/babysit-spill-<uid>`. It must be a directory of yours that
+others cannot write to (babysit creates it with mode 0700); otherwise it is
+not used.
+On other systems without `BABYSIT_SPILL_DIR` the launch fails with the
+worker's error (for example `No space left on device`). Every command finds
+a session there (`list`, `events`, `send`, `expect`, `log`, `kill`, ...),
+and its control socket goes there too when the sockets directory refuses
+one. Its log there is limited to 64 MiB; past that, output waits in the
+worker's memory and is then lost, as for any session on a full disk (see
+above). Once the disk has room, the session moves to
+`~/.babysit/sessions/<id>`: its worker tries every 5 s while it runs and
+once when it ends, and `babysit serve` moves finished sessions whose worker
+is gone. A move copies the files to `~/.babysit/spill-moving/<id>`, then
+renames that into place, so a reader sees the session complete in one place
+or the other. The spill directory does not survive a reboot: a session that
+finished there and was not moved before is lost.
+
 `babysit put -s ID NAME` stores files under `~/.babysit/uploads/ID/`.
 `prune` removes a session's uploads with the session, and a new session that
 reuses an id starts without the files of an earlier session with that id.

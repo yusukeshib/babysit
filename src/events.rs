@@ -302,8 +302,8 @@ impl Registry {
         self.cutoff = self.recent.map(|window| Utc::now() - window);
         // Read the markers before any session: a note written after this
         // read changes the marker again, so the next scan sees it.
-        let marker = fs::read(bs.registry_marker_path()).ok();
-        let removal = fs::read(bs.registry_removal_marker_path()).ok();
+        let marker = session::read_marker(bs, &bs.registry_marker_path());
+        let removal = session::read_marker(bs, &bs.registry_removal_marker_path());
         let periodic = self
             .swept_at
             .is_none_or(|at| at.elapsed() >= SWEEP_INTERVAL);
@@ -317,7 +317,13 @@ impl Registry {
         // Poll the directory before listing it, so a change during the
         // listing shows next scan.
         let dir = bs.sessions_dir();
-        let dir_changed = self.directory_changed(&dir);
+        // Sessions in the spill directory (started while the disk was full)
+        // are rare and short-lived there: list it every scan while it has any.
+        let spilled = bs
+            .spill_sessions_dir()
+            .and_then(|spill| fs::read_dir(spill).ok())
+            .is_some_and(|mut entries| entries.next().is_some());
+        let dir_changed = self.directory_changed(&dir) | spilled;
         self.excluded_stale |= dir_changed;
         let verify_excluded = periodic || removed || (sync && self.excluded_stale);
         let verify_settled = verify_excluded || sync || marked;
@@ -352,14 +358,36 @@ impl Registry {
                 }
             };
             self.counters.listings += 1;
-            for entry in entries.into_iter().flatten() {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
+            let mut on_disk = std::collections::HashSet::new();
+            let disk_entries = entries.into_iter().flatten().map(|entry| (entry, false));
+            let spill_entries = bs
+                .spill_sessions_dir()
+                .and_then(|spill| fs::read_dir(spill).ok())
+                .into_iter()
+                .flatten()
+                .map(|entry| (entry, true));
+            for (entry, spill) in disk_entries.chain(spill_entries) {
+                // The spill directory is a fallback: its errors never fail
+                // a scan.
+                let is_dir = match entry.and_then(|entry| Ok((entry.file_type()?.is_dir(), entry)))
+                {
+                    Ok((is_dir, entry)) => is_dir.then_some(entry),
+                    Err(_) if spill => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let Some(entry) = is_dir else {
                     continue;
-                }
+                };
                 let Ok(id) = entry.file_name().into_string() else {
                     continue;
                 };
+                // A session on disk wins over its spill copy (moving).
+                if spill && on_disk.contains(&id) {
+                    continue;
+                }
+                if !spill {
+                    on_disk.insert(id.clone());
+                }
                 self.observe(
                     bs,
                     id,

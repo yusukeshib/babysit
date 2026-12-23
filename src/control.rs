@@ -222,34 +222,15 @@ impl Handle {
 /// The task is detached; on shutdown the caller should call `cleanup()`.
 pub async fn serve(handle: Handle) -> Result<()> {
     let path = handle.bs.control_socket_path(&handle.session_id);
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("control socket has no parent: {}", path.display()))?;
-    let user_dir = parent.parent().ok_or_else(|| {
-        anyhow!(
-            "control socket directory has no parent: {}",
-            parent.display()
-        )
-    })?;
-    // The per-root directory is removed by `cleanup` once its last socket is
-    // gone, so a sibling worker of the same root can delete it between our
-    // mkdir and bind. Recreate it and retry in that case.
-    let mut attempt = 0;
-    let listener = loop {
-        ensure_private_dir(user_dir)?;
-        ensure_private_dir(parent)?;
-        // If a stale socket exists from a prior run with the same id, remove it.
-        let _ = tokio::fs::remove_file(&path).await;
-        match UnixListener::bind(&path) {
-            Ok(listener) => break listener,
-            Err(error) if error.kind() == ErrorKind::NotFound && attempt < 10 => attempt += 1,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("binding control socket at {}", path.display()));
-            }
-        }
+    // On a full disk the sockets directory may refuse a new socket: bind in
+    // the memory-backed spill directory instead, where clients look too.
+    let listener = match bind_control_socket(&path).await {
+        Ok(listener) => listener,
+        Err(error) => match handle.bs.spill_control_socket_path(&handle.session_id) {
+            Some(spill) => bind_control_socket(&spill).await.map_err(|_| error)?,
+            None => return Err(error),
+        },
     };
-    secure_socket(&path)?;
     spawn_listener(listener, handle.clone());
     spawn_capture_watcher(handle.clone());
 
@@ -290,6 +271,40 @@ pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     text.chunks(2)
         .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
         .collect()
+}
+
+/// Bind a private control socket at `path` (`<user dir>/<root>/<id>`),
+/// creating its directories.
+async fn bind_control_socket(path: &std::path::Path) -> Result<UnixListener> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("control socket has no parent: {}", path.display()))?;
+    let user_dir = parent.parent().ok_or_else(|| {
+        anyhow!(
+            "control socket directory has no parent: {}",
+            parent.display()
+        )
+    })?;
+    // The per-root directory is removed by `cleanup` once its last socket is
+    // gone, so a sibling worker of the same root can delete it between our
+    // mkdir and bind. Recreate it and retry in that case.
+    let mut attempt = 0;
+    let listener = loop {
+        ensure_private_dir(user_dir)?;
+        ensure_private_dir(parent)?;
+        // If a stale socket exists from a prior run with the same id, remove it.
+        let _ = tokio::fs::remove_file(path).await;
+        match UnixListener::bind(path) {
+            Ok(listener) => break listener,
+            Err(error) if error.kind() == ErrorKind::NotFound && attempt < 10 => attempt += 1,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("binding control socket at {}", path.display()));
+            }
+        }
+    };
+    secure_socket(path)?;
+    Ok(listener)
 }
 
 /// Record problems with output capture as the session's note, so a log that
@@ -1554,10 +1569,13 @@ impl Drop for AttachedGuard {
 /// leaves an empty directory behind in `~/.babysit-sockets`. Called on
 /// graceful shutdown.
 pub fn cleanup(bs: &Babysit, session_id: &str) {
-    let path = bs.control_socket_path(session_id);
-    let _ = std::fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::remove_dir(parent);
+    let paths = std::iter::once(bs.control_socket_path(session_id))
+        .chain(bs.spill_control_socket_path(session_id));
+    for path in paths {
+        let _ = std::fs::remove_file(&path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
     let _ = std::fs::remove_file(bs.legacy_control_socket_path(session_id));
 }

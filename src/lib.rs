@@ -34,6 +34,7 @@ pub mod render;
 pub mod run;
 mod send_keys;
 pub mod session;
+pub mod spill;
 pub mod sub;
 #[cfg(feature = "tailnet")]
 pub mod tailnet;
