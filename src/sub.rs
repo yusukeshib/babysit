@@ -941,6 +941,9 @@ impl Babysit {
                 }
                 let _ = tokio::fs::remove_file(self.control_socket_path(id)).await;
                 let _ = tokio::fs::remove_file(self.legacy_control_socket_path(id)).await;
+                if let Some(spill) = self.spill_control_socket_path(id) {
+                    let _ = tokio::fs::remove_file(spill).await;
+                }
                 // The files `put` received for the session go with it, so a
                 // later session with the same id starts without them.
                 if let Err(e) = session::remove_uploads(self, id).await {

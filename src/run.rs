@@ -304,7 +304,15 @@ impl Babysit {
                     .with_context(|| format!("parsing {WORKER_ENV_VAR}"))?;
                 env.extend(passed);
             }
-            session::claim_worker_id(self, &worker_id).await?;
+            if let Err(error) = session::claim_worker_id(self, &worker_id).await {
+                // A full disk: start in the memory-backed spill directory.
+                if !crate::spill::is_storage_full(&error) || self.spill_dir().is_none() {
+                    return Err(error);
+                }
+                crate::spill::claim(self, &worker_id)
+                    .await
+                    .map_err(|spill_error| error.context(format!("{spill_error:#}")))?;
+            }
             // Before the command starts, so it and all it starts share the
             // session's memory limit.
             if let Some(problem) = crate::memlimit::confine_worker(&worker_id) {
@@ -459,10 +467,6 @@ impl Babysit {
         // point ends the session like `kill` instead of killing the worker.
         let mut signals = TerminationSignals::new()?;
 
-        // Before meta: once a session is listed, its title is already there.
-        if let Some(title) = &title {
-            session::write_title(self, &id, title).await?;
-        }
         let meta = Meta {
             id: id.clone(),
             cmd: cmd.clone(),
@@ -478,8 +482,27 @@ impl Babysit {
         // a sane default. Attached clients send their real size via a resize
         // frame.
         let (cols, rows) = size.unwrap_or((80, 24));
-        session::write_meta_with_tty(self, &meta, tty, (cols, rows)).await?;
-        session::write_status(self, &id, &Status::starting()).await?;
+        let register = async || -> Result<()> {
+            // Before meta: once a session is listed, its title is already there.
+            if let Some(title) = &title {
+                session::write_title(self, &id, title).await?;
+            }
+            session::write_meta_with_tty(self, &meta, tty, (cols, rows)).await?;
+            session::write_status(self, &id, &Status::starting()).await
+        };
+        if let Err(error) = register().await {
+            // The disk filled up after the claim: start over in the
+            // memory-backed spill directory.
+            if crate::spill::is_spilled(self, &id)
+                || !crate::spill::is_storage_full(&error)
+                || self.spill_dir().is_none()
+            {
+                return Err(error);
+            }
+            let _ = tokio::fs::remove_dir_all(self.disk_session_dir(&id)).await;
+            crate::spill::claim(self, &id).await?;
+            register().await?;
+        }
         // Registered: the starter no longer reads our errors.
         detach_stderr();
 
@@ -505,6 +528,8 @@ impl Babysit {
             hub: OutputHub::new(),
             tty,
         };
+        // A session in the spill directory moves to disk once it has room.
+        let mover = crate::spill::Mover::start(self, &id, &spawner.hub);
         let pane = match spawner.spawn() {
             Ok(pane) => Arc::new(pane),
             Err(error) => {
@@ -569,8 +594,16 @@ impl Babysit {
             )
             .await
         };
-        self.finalize(&id, end, &spawner.hub, &mut action_rx, &exit_tx, &attached)
-            .await
+        self.finalize(
+            &id,
+            end,
+            &spawner.hub,
+            mover.as_ref(),
+            &mut action_rx,
+            &exit_tx,
+            &attached,
+        )
+        .await
     }
 
     /// Supervise the command until the session ends, serving restarts.
@@ -711,11 +744,13 @@ impl Babysit {
     /// pending lifecycle requests, tell attached clients the exit code, and
     /// remove the control socket. A supervisor failure is recorded as a note
     /// with `killed` and exit code 1, and returned.
+    #[allow(clippy::too_many_arguments)]
     async fn finalize(
         &self,
         id: &str,
         end: LoopEnd,
         hub: &Arc<OutputHub>,
+        mover: Option<&crate::spill::Mover>,
         action_rx: &mut mpsc::UnboundedReceiver<LoopMessage>,
         exit_tx: &watch::Sender<Option<ExitInfo>>,
         attached: &AtomicUsize,
@@ -746,6 +781,9 @@ impl Babysit {
         // A terminal state is a promise that the log is complete: readers that
         // observe it (`wait`, `events`, remote clients) read the log next.
         drain_output(&pane, &mut false).await;
+        if let Some(mover) = mover {
+            mover.before_finish().await;
+        }
         // A log that could not be completed says so before the terminal state.
         if let Some(problem) = hub.finish_capture().await {
             let _ = session::write_note(self, id, &format!("babysit: {problem}")).await;
@@ -836,6 +874,9 @@ impl Babysit {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         control::cleanup(self, id);
+        if let Some(mover) = mover {
+            mover.after_finish().await;
+        }
         match failure {
             Some((_, error)) => Err(error),
             None => Ok(()),

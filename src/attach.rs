@@ -640,10 +640,12 @@ pub(crate) async fn connect_session(
     patience: Duration,
 ) -> Result<Connection> {
     const RETRY: Duration = Duration::from_millis(40);
-    let paths = [
-        bs.control_socket_path(id),
-        bs.legacy_control_socket_path(id),
-    ];
+    // The spill socket: bound by a worker whose sockets directory is on a
+    // full disk.
+    let paths: Vec<_> = std::iter::once(bs.control_socket_path(id))
+        .chain(bs.spill_control_socket_path(id))
+        .chain([bs.legacy_control_socket_path(id)])
+        .collect();
     let deadline = tokio::time::Instant::now() + patience;
     let mut last_error = None;
     loop {

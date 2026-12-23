@@ -203,11 +203,24 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         lock.fd(),
     ));
 
+    // Sessions that started and finished while the disk was full wait in
+    // the memory-backed spill directory: move them once the disk has room.
+    let unspill = tokio::spawn({
+        let bs = bs.clone();
+        async move {
+            loop {
+                crate::spill::move_finished(&bs).await;
+                tokio::time::sleep(crate::spill::MOVE_INTERVAL * 6).await;
+            }
+        }
+    });
+
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+    unspill.abort();
     supervisor.abort();
     local.abort();
     let _ = std::fs::remove_file(&socket);

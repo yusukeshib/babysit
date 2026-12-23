@@ -18,6 +18,11 @@
 //! is no home at all) do sockets go to `/tmp/babysit-<uid>`. So every process
 //! that shares a root must see the same `$HOME`; a client with a different
 //! one computes other socket paths and finds no worker.
+//!
+//! When the disk is full, a new session starts in the spill directory, a
+//! memory-backed per-user directory (see [`Babysit::spill_dir`]), and its
+//! worker moves it to `<root>/sessions/<id>` once the disk has room.
+//! [`Babysit::session_dir`] finds a session in either place.
 
 use anyhow::{Context, Result};
 use directories::BaseDirs;
@@ -43,6 +48,9 @@ pub struct Babysit {
     /// path here so a long-lived process isn't broken by an upgrade/move of its
     /// own binary. See [`Babysit::with_supervisor_exe`].
     supervisor: Option<PathBuf>,
+    /// The memory-backed directory sessions start in when the disk is full
+    /// (`None`: there is none, and a launch on a full disk fails).
+    spill: Option<PathBuf>,
 }
 
 impl Babysit {
@@ -61,7 +69,15 @@ impl Babysit {
             sockets,
             cli: false,
             supervisor: None,
+            spill: default_spill_dir(uid),
         }
+    }
+
+    /// Spill sessions to `dir` instead of the default (tests).
+    #[cfg(test)]
+    pub(crate) fn with_spill_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.spill = dir;
+        self
     }
 
     /// Keep sockets (the sessions' and `serve.sock`) under `dir` (tests).
@@ -154,9 +170,70 @@ impl Babysit {
         self.root.join("uploads").join(id)
     }
 
-    /// `<root>/sessions/<id>`.
+    /// The directory of session `id`: `<root>/sessions/<id>`, or its spill
+    /// directory while the session is there (it started while the disk was
+    /// full and has not moved yet). A session in neither place gets the
+    /// disk path.
     pub fn session_dir(&self, id: &str) -> PathBuf {
+        let disk = self.disk_session_dir(id);
+        if let Some(spilled) = self.spill_session_dir(id)
+            && std::fs::symlink_metadata(&disk).is_err()
+            && std::fs::symlink_metadata(&spilled).is_ok_and(|m| m.is_dir())
+        {
+            return spilled;
+        }
+        disk
+    }
+
+    /// `<root>/sessions/<id>`, wherever the session is.
+    pub fn disk_session_dir(&self, id: &str) -> PathBuf {
         self.sessions_dir().join(id)
+    }
+
+    /// The per-root part of the spill directory:
+    /// `<spill>/<root-hash>`. Holds `sessions/<id>` of the sessions that
+    /// started while the disk was full. `<spill>` is `$BABYSIT_SPILL_DIR`,
+    /// else on Linux `/dev/shm/babysit-spill-<uid>`: memory-backed, so a full
+    /// disk does not stop it, and the same for every process of the user
+    /// whatever its environment. Elsewhere there is none by default.
+    /// `None` too when `<spill>` exists but is not a private directory of
+    /// this user (`/dev/shm` is shared: another user could create it first).
+    pub fn spill_dir(&self) -> Option<PathBuf> {
+        let spill = self.spill.as_ref().filter(|spill| spill_trusted(spill))?;
+        Some(spill.join(format!(
+            "{:016x}",
+            stable_hash(self.root.as_os_str().as_encoded_bytes())
+        )))
+    }
+
+    /// `<spill_dir>/sessions`.
+    pub fn spill_sessions_dir(&self) -> Option<PathBuf> {
+        self.spill_dir().map(|dir| dir.join("sessions"))
+    }
+
+    /// `<spill_dir>/sessions/<id>`.
+    pub fn spill_session_dir(&self, id: &str) -> Option<PathBuf> {
+        self.spill_sessions_dir().map(|dir| dir.join(id))
+    }
+
+    /// Where a worker binds its control socket when the sockets directory
+    /// is on a full disk: `<spill>/sockets/<root-hash>/<id-hash>`; `None` if
+    /// there is no spill directory or the path is too long for a socket.
+    pub fn spill_control_socket_path(&self, id: &str) -> Option<PathBuf> {
+        let sockets = self
+            .spill
+            .as_ref()
+            .filter(|spill| spill_trusted(spill))?
+            .join("sockets");
+        fits_socket_path(&sockets).then(|| Self::socket_in(&sockets, &self.root, id))
+    }
+
+    fn socket_in(dir: &Path, root: &Path, id: &str) -> PathBuf {
+        dir.join(format!(
+            "{:016x}",
+            stable_hash(root.as_os_str().as_encoded_bytes())
+        ))
+        .join(format!("{:016x}", stable_hash(id.as_bytes())))
     }
 
     /// `<session_dir>/meta.json` — session metadata, including the current parent.
@@ -182,12 +259,7 @@ impl Babysit {
     /// state root or valid 64-character session id is long. The control server
     /// creates the per-user directory privately (0700) before binding.
     pub fn control_socket_path(&self, id: &str) -> PathBuf {
-        self.sockets
-            .join(format!(
-                "{:016x}",
-                stable_hash(self.root.as_os_str().as_encoded_bytes())
-            ))
-            .join(format!("{:016x}", stable_hash(id.as_bytes())))
+        Self::socket_in(&self.sockets, &self.root, id)
     }
 
     /// Socket location used before 0.13. Clients probe this as a fallback so an
@@ -240,6 +312,32 @@ impl Babysit {
 /// `dir`.
 const SOCKET_PATH_MAX: usize = 103;
 
+/// The spill directory (see [`Babysit::spill_dir`]) without the root part.
+fn default_spill_dir(uid: u32) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("BABYSIT_SPILL_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let shm = Path::new("/dev/shm");
+    shm.is_dir()
+        .then(|| shm.join(format!("babysit-spill-{uid}")))
+}
+
+/// Whether the spill directory can be used: missing (it is created private
+/// when needed), or a real directory (not a symlink) of the effective user
+/// that others cannot write to.
+fn spill_trusted(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) => {
+            m.is_dir() && m.uid() == nix::unistd::Uid::effective().as_raw() && m.mode() & 0o022 == 0
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn fits_socket_path(dir: &Path) -> bool {
     dir.as_os_str().as_encoded_bytes().len() + 34 <= SOCKET_PATH_MAX
 }
@@ -287,6 +385,26 @@ mod tests {
             Some(Path::new("/usr/local/bin/looop")),
             "an embedder can pin a stable supervisor path"
         );
+    }
+
+    #[test]
+    fn only_a_private_spill_directory_of_this_user_is_used() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("babysit-spill-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bs = Babysit::new("/tmp/x").with_spill_dir(Some(dir.clone()));
+        // Missing: created private when needed.
+        assert!(bs.spill_dir().is_some());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(bs.spill_dir().is_some());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(bs.spill_dir().is_none());
+        assert!(bs.spill_control_socket_path("s").is_none());
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink("/tmp", &dir).unwrap();
+        assert!(bs.spill_dir().is_none());
+        std::fs::remove_file(&dir).unwrap();
     }
 
     #[test]

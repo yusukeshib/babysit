@@ -86,6 +86,20 @@ struct CaptureFiles {
     gaps: Option<File>,
     /// A row write failed part way: the next row starts on a new line.
     gaps_torn: bool,
+    /// Writes past this offset fail as if the disk were full: a log in the
+    /// memory-backed spill directory must not grow without bound.
+    limit: Option<u64>,
+}
+
+/// The error of a write past [`CaptureFiles::limit`].
+fn limit_reached(limit: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        format!(
+            "the session's log in memory is full ({} MiB) until the disk has room",
+            limit >> 20
+        ),
+    )
 }
 
 impl CaptureFiles {
@@ -138,7 +152,7 @@ struct WakeState {
     done: bool,
     /// [`RETRY_INTERVAL`] unless a test changes it.
     retry: Option<Duration>,
-    /// Retry at once (tests).
+    /// Retry at once (tests, a moved log).
     poke: bool,
 }
 
@@ -693,9 +707,18 @@ impl OutputHub {
                     Pending::Data { chunk, timestamp } => {
                         // The front chunk may be partly written already.
                         let skip = end.saturating_sub(chunk.offset) as usize;
+                        let limit = files.limit;
                         match files.log.as_mut() {
                             Some(log) => {
-                                let written = write_tracking(log, &chunk.data[skip..], &mut end);
+                                let data = &chunk.data[skip..];
+                                let written = match limit {
+                                    Some(limit) if end + data.len() as u64 > limit => {
+                                        let room = limit.saturating_sub(end) as usize;
+                                        write_tracking(log, &data[..room], &mut end)
+                                            .and(Err(limit_reached(limit)))
+                                    }
+                                    _ => write_tracking(log, data, &mut end),
+                                };
                                 if written.is_ok() && skip == 0 {
                                     rows.push(format!(
                                         "[{},{},{timestamp}]\n",
@@ -780,6 +803,44 @@ impl OutputHub {
         }
         drop(g);
         self.capture_changed.notify_one();
+    }
+
+    /// Limit the log to `limit` bytes (see [`CaptureFiles::limit`]).
+    pub fn set_log_limit(&self, limit: Option<u64>) {
+        if let Ok(mut files) = self.capture.lock() {
+            files.limit = limit;
+        }
+    }
+
+    /// Move the log: with the writer paused, `relocate` copies the log
+    /// files and returns the log's new path; the writer then continues there,
+    /// without a limit. Output keeps arriving in memory meanwhile. If
+    /// `relocate` fails, nothing changes.
+    pub fn move_log(
+        &self,
+        relocate: impl FnOnce() -> std::io::Result<PathBuf>,
+    ) -> std::io::Result<()> {
+        let mut files = self
+            .capture
+            .lock()
+            .map_err(|_| std::io::Error::other("output hub poisoned"))?;
+        let path = relocate()?;
+        if files.log.is_some() {
+            files.log = Some(OpenOptions::new().append(true).open(&path)?);
+        }
+        if files.timestamps.is_some() {
+            files.timestamps = OpenOptions::new()
+                .append(true)
+                .open(path.with_extension("timestamps.jsonl"))
+                .ok();
+        }
+        files.gaps = None;
+        files.gaps_path = Some(crate::rawlog::gaps_path(&path));
+        files.limit = None;
+        drop(files);
+        // Writes that failed at the limit go on now.
+        self.wake.update(|state| state.poke = true);
+        Ok(())
     }
 
     /// Make the log reject writes (a read-only handle), as a full disk would.
