@@ -258,6 +258,18 @@ impl std::fmt::Display for CaptureProblem {
     }
 }
 
+/// What [`OutputHub::read_memory`] found at the offset asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MemoryRead {
+    /// The output from there (empty at the end).
+    Data(Vec<u8>),
+    /// The output from there up to `end` was lost: it will be a hole in the
+    /// log.
+    Lost { end: u64 },
+    /// The log has it (or will have it, once capture ended): read the log.
+    OnDisk,
+}
+
 /// Output queued for the log writer, in offset order.
 #[derive(Clone)]
 enum Pending {
@@ -856,6 +868,52 @@ impl OutputHub {
             failing: g.failing.clone(),
             lost: g.lost.clone(),
         })
+    }
+
+    /// The offset just past the output so far: where the log will end once
+    /// the writer catches up (the log may be shorter).
+    pub fn output_end(&self) -> u64 {
+        self.inner.lock().map_or(0, |g| g.next_offset)
+    }
+
+    /// Output from `since`, at most `max` bytes, for a reader that has read
+    /// the log to its end while the writer is behind (a full or stalled
+    /// disk). Also returns the output end.
+    pub fn read_memory(&self, since: u64, max: usize) -> (MemoryRead, u64) {
+        let Ok(g) = self.inner.lock() else {
+            return (MemoryRead::OnDisk, 0);
+        };
+        let end = g.next_offset;
+        if since >= end {
+            return (MemoryRead::Data(Vec::new()), end);
+        }
+        if !g.capturing || since < g.log_end {
+            return (MemoryRead::OnDisk, end);
+        }
+        let mut data = Vec::new();
+        for entry in &g.pending {
+            if entry.end() <= since {
+                continue;
+            }
+            if data.len() >= max {
+                break;
+            }
+            match entry {
+                Pending::Lost { offset, len } => {
+                    if data.is_empty() {
+                        return (MemoryRead::Lost { end: offset + len }, end);
+                    }
+                    break;
+                }
+                Pending::Data { chunk, .. } => {
+                    let from = since.max(chunk.offset) - chunk.offset;
+                    let bytes = &chunk.data[from as usize..];
+                    let take = bytes.len().min(max - data.len());
+                    data.extend_from_slice(&bytes[..take]);
+                }
+            }
+        }
+        (MemoryRead::Data(data), end)
     }
 
     /// Wait until the capture state may have changed (see
@@ -2458,6 +2516,45 @@ mod tests {
         repair_log(&hub, &path);
         assert_eq!(hub.finish_capture_blocking(), None);
         assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// While the writer is behind, the output past the log is read from
+    /// memory; a lost range is reported as such, and what the log has is
+    /// left to the log.
+    #[test]
+    fn output_past_the_log_is_read_from_memory() {
+        let dir = test_log_dir();
+        let path = dir.join("output.log");
+        let hub = OutputHub::new();
+        hub.set_retry_for_test(Duration::from_secs(600));
+        hub.configure_log(&path).unwrap();
+        hub.broadcast(b"disk");
+        hub.settle_for_test();
+        break_log(&hub, &path);
+        hub.broadcast(b"aaaa");
+        hub.settle_for_test();
+        hub.set_pending_cap_for_test(10);
+        hub.broadcast(b"bbbb");
+        hub.broadcast(b"cccc");
+        hub.broadcast(b"dddd");
+        assert_eq!(hub.output_end(), 20);
+        assert_eq!(hub.read_memory(0, 100), (MemoryRead::OnDisk, 20));
+        assert_eq!(hub.read_memory(5, 100), (MemoryRead::Lost { end: 12 }, 20));
+        assert_eq!(
+            hub.read_memory(13, 100),
+            (MemoryRead::Data(b"cccdddd".to_vec()), 20)
+        );
+        assert_eq!(
+            hub.read_memory(13, 2),
+            (MemoryRead::Data(b"cc".to_vec()), 20)
+        );
+        assert_eq!(hub.read_memory(20, 100), (MemoryRead::Data(Vec::new()), 20));
+        assert_eq!(
+            hub.read_memory(u64::MAX, 0),
+            (MemoryRead::Data(Vec::new()), 20)
+        );
+        drop(hub);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

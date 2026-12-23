@@ -551,6 +551,12 @@ pub struct RangeReader {
     /// An LF at or after this offset ends the range.
     stop_lf_from: Option<u64>,
     done: bool,
+    /// Output came from the worker's memory past the end of the log: a log
+    /// shorter than `read_pos` is behind, not replaced.
+    ahead_of_log: bool,
+    /// Opened past the end of the log with skip rules: whether `since` is a
+    /// line start is not known until the byte before it is.
+    line_start_unknown: bool,
 }
 
 impl RangeReader {
@@ -560,11 +566,14 @@ impl RangeReader {
         until: Option<u64>,
         opts: LineOptions,
     ) -> Result<Self> {
-        // An offset past the end (the log was replaced) resumes from the end.
-        let since = match tokio::fs::metadata(path).await {
-            Ok(m) => since.min(m.len()),
-            Err(_) => since,
+        // An offset past the end of the log is output the log writer has
+        // not written yet (the worker has it), or the log was replaced: the
+        // reader waits for the log or the worker to tell which.
+        let ahead_of_log = match tokio::fs::metadata(path).await {
+            Ok(m) => since > m.len(),
+            Err(_) => since > 0,
         };
+        let opts_active = opts.is_active();
         let mut done = false;
         let mut stop_lf_from = None;
         match until {
@@ -582,7 +591,7 @@ impl RangeReader {
                 }
             }
         }
-        let line_start = opts.is_active() && at_line_start(path, since).await?;
+        let line_start = opts.is_active() && !ahead_of_log && at_line_start(path, since).await?;
         Ok(RangeReader {
             filter: LineFilter::new(opts, since, line_start),
             carry: Vec::new(),
@@ -591,6 +600,8 @@ impl RangeReader {
             read_pos: since,
             stop_lf_from,
             done,
+            ahead_of_log,
+            line_start_unknown: ahead_of_log && opts_active,
         })
     }
 
@@ -631,6 +642,23 @@ impl RangeReader {
             Err(e) => return Err(e.into()),
         };
         let len = f.metadata().await?.len();
+        if self.ahead_of_log {
+            if len >= self.read_pos {
+                self.ahead_of_log = false;
+                if self.line_start_unknown {
+                    self.line_start_unknown = false;
+                    let line_start = at_line_start(path, self.read_pos).await?;
+                    self.filter.restart(self.read_pos, line_start);
+                }
+            } else if !finished {
+                // The log has not caught up with what the worker has.
+                return Ok(false);
+            }
+            // A finished session's log is complete: one shorter than
+            // `read_pos` was replaced.
+            self.ahead_of_log = false;
+            self.line_start_unknown = false;
+        }
         if len < self.read_pos {
             // The log was replaced by a shorter one: resume from its end, as
             // `open` does for an offset past the end.
@@ -678,83 +706,151 @@ impl RangeReader {
             }
             read += n;
             seeked = Some(self.read_pos + n as u64);
-            let new = &chunk[..n];
-            let held = self.carry.len();
-            let base = self.read_pos - held as u64;
-            // A long held-back escape that `new` neither ends nor follows by
-            // another ESC stays held back entirely (what `split_tail` would
-            // return), without rescanning it: keeps a very long unterminated
-            // escape linear instead of quadratic in the chunk count.
-            let still_held = self.carry_esc.is_some_and(|e| {
-                held - e >= 3 && !new.contains(&0x1b) && !escape_terminated(self.carry[e + 1], new)
-            });
-            let mut buf = std::mem::take(&mut self.carry);
-            buf.extend_from_slice(new);
-            self.read_pos += n as u64;
-            if let Some(from) = self.stop_lf_from {
-                // The carry was searched with the previous chunk.
-                let start = (from.saturating_sub(base) as usize).max(held);
-                if let Some(i) = buf
-                    .get(start..)
-                    .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
-                {
-                    self.filter.feed(&buf[..start + i + 1], out);
-                    self.done = true;
-                    return Ok(false);
-                }
+            self.take(&chunk[..n], out);
+            if self.done {
+                return Ok(false);
             }
-            // A line being replaced is only counted up to its LF, so none of
-            // it is held back (an escape or UTF-8 char it splits is never
-            // output): a long replaced line is never kept in memory.
-            // A line that starts being replaced inside the safe prefix is
-            // handled the same way on the next round. The rounds end: each
-            // one consumes a whole line or the rest of `buf`, and after one
-            // round past the held-back ESC, split_tail holds back at most a
-            // truncated UTF-8 char.
-            let mut fed = 0;
-            let esc = loop {
-                if self.filter.skipping() {
-                    let end = buf[fed..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .map_or(buf.len(), |i| fed + i + 1);
-                    self.filter.feed(&buf[fed..end], out);
-                    fed = end;
-                }
-                let (safe, esc) = if still_held && fed == 0 {
-                    (0, self.carry_esc)
-                } else {
-                    let (safe, esc) = split_tail(&buf[fed..]);
-                    (fed + safe, esc.map(|e| fed + e))
-                };
-                self.filter.feed(&buf[fed..safe], out);
-                fed = safe;
-                if fed == buf.len() || !self.filter.skipping() {
-                    break esc;
-                }
-            };
-            // An escape run held back too long is output as it is, except a
-            // truncated UTF-8 char at its end. Whatever follows is judged
-            // afresh. (`fed` is at most `e` here: the loop above ends
-            // before the held-back ESC unless all of `buf` was fed.)
-            let esc = match esc {
-                Some(e) if buf.len() - e > self.hold_max => {
-                    let end = utf8_safe_end(&buf, buf.len());
-                    self.filter.feed(&buf[fed..end], out);
-                    fed = end;
-                    None
-                }
-                esc => esc,
-            };
-            buf.drain(..fed);
-            self.carry = buf;
-            self.carry_esc = esc.map(|e| e - fed);
         }
         let more = self.read_pos < avail;
         if finished && !more {
             self.release(path, out).await?;
         }
         Ok(more)
+    }
+
+    /// Take `new`, the bytes at `read_pos`, through the `--until` end, the
+    /// held-back tail and the filter.
+    fn take(&mut self, new: &[u8], out: &mut Vec<u8>) {
+        let held = self.carry.len();
+        let base = self.read_pos - held as u64;
+        // A long held-back escape that `new` neither ends nor follows by
+        // another ESC stays held back entirely (what `split_tail` would
+        // return), without rescanning it: keeps a very long unterminated
+        // escape linear instead of quadratic in the chunk count.
+        let still_held = self.carry_esc.is_some_and(|e| {
+            held - e >= 3 && !new.contains(&0x1b) && !escape_terminated(self.carry[e + 1], new)
+        });
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(new);
+        self.read_pos += new.len() as u64;
+        if let Some(from) = self.stop_lf_from {
+            // The carry was searched with the previous chunk.
+            let start = (from.saturating_sub(base) as usize).max(held);
+            if let Some(i) = buf
+                .get(start..)
+                .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+            {
+                self.filter.feed(&buf[..start + i + 1], out);
+                self.done = true;
+                return;
+            }
+        }
+        // A line being replaced is only counted up to its LF, so none of
+        // it is held back (an escape or UTF-8 char it splits is never
+        // output): a long replaced line is never kept in memory.
+        // A line that starts being replaced inside the safe prefix is
+        // handled the same way on the next round. The rounds end: each
+        // one consumes a whole line or the rest of `buf`, and after one
+        // round past the held-back ESC, split_tail holds back at most a
+        // truncated UTF-8 char.
+        let mut fed = 0;
+        let esc = loop {
+            if self.filter.skipping() {
+                let end = buf[fed..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(buf.len(), |i| fed + i + 1);
+                self.filter.feed(&buf[fed..end], out);
+                fed = end;
+            }
+            let (safe, esc) = if still_held && fed == 0 {
+                (0, self.carry_esc)
+            } else {
+                let (safe, esc) = split_tail(&buf[fed..]);
+                (fed + safe, esc.map(|e| fed + e))
+            };
+            self.filter.feed(&buf[fed..safe], out);
+            fed = safe;
+            if fed == buf.len() || !self.filter.skipping() {
+                break esc;
+            }
+        };
+        // An escape run held back too long is output as it is, except a
+        // truncated UTF-8 char at its end. Whatever follows is judged
+        // afresh. (`fed` is at most `e` here: the loop above ends
+        // before the held-back ESC unless all of `buf` was fed.)
+        let esc = match esc {
+            Some(e) if buf.len() - e > self.hold_max => {
+                let end = utf8_safe_end(&buf, buf.len());
+                self.filter.feed(&buf[fed..end], out);
+                fed = end;
+                None
+            }
+            esc => esc,
+        };
+        buf.drain(..fed);
+        self.carry = buf;
+        self.carry_esc = esc.map(|e| e - fed);
+    }
+
+    /// Continue with `bytes`, the output at [`read_pos`](Self::read_pos)
+    /// that the log does not have yet (from the worker's memory while the
+    /// log writer is behind). The log gets the same bytes later; reading it
+    /// continues after them.
+    pub fn take_from_memory(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if self.done || bytes.is_empty() {
+            return;
+        }
+        self.ahead_of_log = true;
+        self.line_start_unknown = false;
+        self.take(bytes, out);
+    }
+
+    /// The offset of the byte that tells whether the read starts at a line
+    /// start, while that is not known (see
+    /// [`set_prev_byte`](Self::set_prev_byte)).
+    pub fn prev_byte_needed(&self) -> Option<u64> {
+        (self.line_start_unknown && self.read_pos > 0).then(|| self.read_pos - 1)
+    }
+
+    /// The byte before the start of the read, from the worker's memory.
+    pub fn set_prev_byte(&mut self, byte: u8) {
+        if self.line_start_unknown {
+            self.line_start_unknown = false;
+            self.filter.restart(self.read_pos, byte == b'\n');
+        }
+    }
+
+    /// The worker's output ends before `read_pos`: the log was replaced by
+    /// a shorter one. Continue from the end of the log.
+    pub async fn resync(&mut self, path: &Path) -> Result<()> {
+        let len = tokio::fs::metadata(path).await.map_or(0, |m| m.len());
+        if len < self.read_pos {
+            let line_start = self.filter.opts.is_active() && at_line_start(path, len).await?;
+            self.filter.restart(len, line_start);
+            self.carry.clear();
+            self.carry_esc = None;
+            self.read_pos = len;
+        }
+        self.ahead_of_log = false;
+        self.line_start_unknown = false;
+        Ok(())
+    }
+
+    /// The output from [`read_pos`](Self::read_pos) to `end` was lost (the
+    /// worker says so before the log has the hole): output what is held
+    /// back and a lost marker, and continue at `end`.
+    pub async fn skip_lost(&mut self, path: &Path, end: u64, out: &mut Vec<u8>) -> Result<()> {
+        if self.done || end <= self.read_pos {
+            return Ok(());
+        }
+        self.release(path, out).await?;
+        out.extend_from_slice(&lost_marker(end - self.read_pos));
+        self.filter.restart(end, false);
+        self.read_pos = end;
+        self.ahead_of_log = true;
+        self.line_start_unknown = false;
+        Ok(())
     }
 
     /// Output what is held back, unchanged: the unsafe tail and an unfinished
@@ -2572,5 +2668,84 @@ mod tests {
         let mut expected = marker(17);
         expected.extend(b"dd\n");
         assert_eq!((out, offset), (expected, 20));
+    }
+
+    /// Output from the worker's memory continues the read past the end of
+    /// the log; once the log catches up, reading continues after it without
+    /// repeating it.
+    #[tokio::test]
+    async fn reader_continues_with_output_from_memory() {
+        let log = TempLog::new("memory", b"one\n");
+        let mut r = RangeReader::open(&log.0, 0, None, LineOptions::default())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        r.take_from_memory(b"two\nthr", &mut out);
+        assert_eq!((out.as_slice(), r.read_pos()), (&b"one\ntwo\nthr"[..], 11));
+        // The log is still behind: nothing more, and it is not "replaced".
+        assert!(!r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap());
+        assert_eq!(r.read_pos(), 11);
+        std::fs::write(&log.0, b"one\ntwo\nthree\n").unwrap();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert_eq!(out, b"one\ntwo\nthree\n");
+        // Lost output the log has no hole for yet.
+        r.skip_lost(&log.0, 20, &mut out).await.unwrap();
+        r.take_from_memory(b"x\n", &mut out);
+        let mut expected = b"one\ntwo\nthree\n".to_vec();
+        expected.extend(lost_marker(6));
+        expected.extend(b"x\n");
+        assert_eq!((out, r.offset()), (expected, 22));
+    }
+
+    /// A read opened past the end of the log (a `send` offset while the log
+    /// is behind) waits instead of reading the old output; skip rules learn
+    /// whether it starts at a line start from the byte before it.
+    #[tokio::test]
+    async fn reader_opened_past_the_log_waits_for_it() {
+        let log = TempLog::new("ahead", b"old\n");
+        let mut r = RangeReader::open(&log.0, 6, None, agent().into())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        assert!(!r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap());
+        assert!(out.is_empty());
+        assert_eq!(r.prev_byte_needed(), Some(5));
+        r.set_prev_byte(b'\n');
+        r.take_from_memory(b"{\"type\":\"agent_end\"}\nok\n", &mut out);
+        let mut expected = marker(21);
+        expected.extend(b"ok\n");
+        assert_eq!(out, expected);
+
+        // The log catches up: a line start is judged from the log.
+        let log = TempLog::new("ahead-log", b"old\n");
+        let mut r = RangeReader::open(&log.0, 4, None, agent().into())
+            .await
+            .unwrap();
+        std::fs::write(&log.0, b"old\nzz\n").unwrap();
+        let mut r6 = RangeReader::open(&log.0, 9, None, agent().into())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        r.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        assert_eq!(out, b"zz\n");
+        std::fs::write(&log.0, b"old\nzz\n{\"type\":\"agent_end\"}\n").unwrap();
+        out.clear();
+        r6.pump(&log.0, usize::MAX, false, &mut out).await.unwrap();
+        // 9 is inside the line: passed on unjudged.
+        assert_eq!(out, b"type\":\"agent_end\"}\n");
+
+        // A finished session's shorter log was replaced: resume at its end.
+        let log = TempLog::new("ahead-done", b"abc");
+        let mut r = RangeReader::open(&log.0, 10, None, LineOptions::default())
+            .await
+            .unwrap();
+        r.pump(&log.0, usize::MAX, true, &mut out).await.unwrap();
+        assert_eq!(r.offset(), 3);
+        let mut r = RangeReader::open(&log.0, 10, None, LineOptions::default())
+            .await
+            .unwrap();
+        r.resync(&log.0).await.unwrap();
+        assert_eq!(r.read_pos(), 3);
     }
 }

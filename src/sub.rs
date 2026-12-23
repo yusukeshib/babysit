@@ -271,7 +271,24 @@ impl Babysit {
                 (Some(target), Some(until)) => {
                     rawlog::read_last_kept(&path, off, until, lines.skip_json, target, done).await?
                 }
-                _ => rawlog::read_range(&path, off, until, lines, done).await?,
+                _ => {
+                    let mut reader = rawlog::RangeReader::open(&path, off, until, lines).await?;
+                    let mut bytes = Vec::new();
+                    reader.pump(&path, usize::MAX, done, &mut bytes).await?;
+                    if !done {
+                        // The output the log writer has not written yet.
+                        read_behind_log(
+                            self,
+                            &id,
+                            &path,
+                            &mut reader,
+                            ONE_SHOT_MEMORY_MAX,
+                            &mut bytes,
+                        )
+                        .await?;
+                    }
+                    (bytes, reader.offset())
+                }
             };
             if re.is_some() && !done {
                 // With --grep, stop after the last complete line while the
@@ -724,10 +741,7 @@ impl Babysit {
         // `--since` is the race-free way to wait for output after a point.
         let off = match since {
             Some(o) => o,
-            None if from_now => tokio::fs::metadata(&path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0),
+            None if from_now => output_end(self, &id, &path).await,
             None => 0,
         };
         let mut reader =
@@ -743,6 +757,9 @@ impl Babysit {
                 let more = reader
                     .pump(&path, READ_CHUNK, finished.is_finished(), &mut bytes)
                     .await?;
+                if !more && !finished.is_finished() {
+                    read_behind_log(self, &id, &path, &mut reader, READ_CHUNK, &mut bytes).await?;
+                }
                 if !bytes.is_empty() {
                     buf.push_str(&decode(&bytes, raw));
                     if let Some(m) = re.find(&buf) {
@@ -783,17 +800,11 @@ impl Babysit {
         let timeout = crate::run::parse_timeout(&timeout)?;
         let deadline = timeout.map(|d| std::time::Instant::now() + d);
 
-        let mut last_size = tokio::fs::metadata(&path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let mut last_size = output_end(self, &id, &path).await;
         let mut quiet_since = std::time::Instant::now();
 
         loop {
-            let size = tokio::fs::metadata(&path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let size = output_end(self, &id, &path).await;
             if size != last_size {
                 last_size = size;
                 quiet_since = std::time::Instant::now();
@@ -1413,6 +1424,104 @@ fn exit_code_of(status: &Status) -> i32 {
     }
 }
 
+/// How long the log must not have changed before a reader that reached its
+/// end asks the worker for output the log writer has not written: the writer
+/// is behind (a full or stalled disk). A writer keeping up writes within
+/// milliseconds.
+const LOG_STALL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The most a one-shot `log --since` takes from the worker's memory.
+const ONE_SHOT_MEMORY_MAX: usize = 8 << 20;
+
+/// Whether the log at `path` has not changed for [`LOG_STALL`] (or is
+/// missing).
+async fn log_stalled(path: &std::path::Path) -> bool {
+    match tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
+        Ok(modified) => modified.elapsed().is_ok_and(|age| age >= LOG_STALL),
+        Err(_) => true,
+    }
+}
+
+/// The output end of a running session: the worker's, once the log has
+/// stalled (its writer may be behind), else the log's length.
+async fn output_end(bs: &Babysit, id: &str, path: &std::path::Path) -> u64 {
+    let len = tokio::fs::metadata(path).await.map_or(0, |m| m.len());
+    if !log_stalled(path).await {
+        return len;
+    }
+    let req = Request::ReadOutput {
+        since: u64::MAX,
+        max: 0,
+    };
+    match request(bs, id, &req).await {
+        Ok(r) if r.ok => r.data["end"].as_u64().unwrap_or(len),
+        _ => len,
+    }
+}
+
+/// When `reader` has read the log to its end and the log has stalled, take
+/// up to `max` bytes the log writer has not written yet from the worker's
+/// memory (lost output as a lost marker). Without an answer (a worker that
+/// is gone or predates this), nothing.
+async fn read_behind_log(
+    bs: &Babysit,
+    id: &str,
+    path: &std::path::Path,
+    reader: &mut rawlog::RangeReader,
+    max: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if reader.done() || !log_stalled(path).await {
+        return Ok(());
+    }
+    let mut taken = 0usize;
+    while taken < max && !reader.done() {
+        let prev = reader.prev_byte_needed();
+        let since = prev.unwrap_or(reader.read_pos());
+        let want = (max - taken).min(crate::control::READ_OUTPUT_MAX) + usize::from(prev.is_some());
+        let req = Request::ReadOutput { since, max: want };
+        let data = match request(bs, id, &req).await {
+            Ok(r) if r.ok => r.data,
+            _ => return Ok(()),
+        };
+        let end = data["end"].as_u64().unwrap_or(0);
+        if end < reader.read_pos() {
+            // The worker's output ends before the read: the log was replaced.
+            reader.resync(path).await?;
+            return Ok(());
+        }
+        if let Some(lost) = data["lost_until"].as_u64() {
+            if prev.is_some() {
+                // The byte before the read was lost: not a line start.
+                reader.set_prev_byte(0);
+            }
+            reader.skip_lost(path, lost, out).await?;
+            continue;
+        }
+        let Some(mut bytes) = data["hex"].as_str().and_then(crate::control::unhex) else {
+            // On disk after all (the writer caught up), or no answer.
+            return Ok(());
+        };
+        if prev.is_some() {
+            let Some(&first) = bytes.first() else {
+                return Ok(());
+            };
+            reader.set_prev_byte(first);
+            bytes.remove(0);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        taken += bytes.len();
+        let full = bytes.len() >= want - usize::from(prev.is_some());
+        reader.take_from_memory(&bytes, out);
+        if !full {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 async fn is_finished(bs: &Babysit, id: &str) -> bool {
     finish_state(bs, id).await.is_finished()
 }
@@ -1445,7 +1554,12 @@ async fn follow_log(
         let finished = is_finished(bs, id).await;
         loop {
             let mut bytes = std::mem::take(&mut pending);
-            let more = reader.pump(path, READ_CHUNK, finished, &mut bytes).await?;
+            let mut more = reader.pump(path, READ_CHUNK, finished, &mut bytes).await?;
+            if !more && !finished {
+                let before = reader.read_pos();
+                read_behind_log(bs, id, path, &mut reader, READ_CHUNK, &mut bytes).await?;
+                more = reader.read_pos() > before && !reader.done();
+            }
             if re.is_some() && (more || !finished) {
                 let end = complete_lines_end(&bytes, READ_CHUNK);
                 pending = bytes.split_off(end);
