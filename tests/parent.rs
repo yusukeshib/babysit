@@ -105,7 +105,9 @@ fn status_reports_the_current_parent() {
     for id in ["p", "c"] {
         json(&cli(
             &root,
-            &["run", "-d", "--json", "--no-tty", "--id", id, "--", "sleep", "30"],
+            &[
+                "run", "-d", "--json", "--no-tty", "--id", id, "--", "sleep", "30",
+            ],
         ));
     }
     let parent = |root: &Path| {
@@ -117,7 +119,11 @@ fn status_reports_the_current_parent() {
     assert_eq!(parent(&root), Value::Null);
     assert!(cli(&root, &["parent", "-s", "c", "p"]).status.success());
     assert_eq!(parent(&root), "p");
-    assert!(cli(&root, &["parent", "-s", "c", "--clear"]).status.success());
+    assert!(
+        cli(&root, &["parent", "-s", "c", "--clear"])
+            .status
+            .success()
+    );
     assert_eq!(parent(&root), Value::Null);
 
     // A finished session still reports it (the status is read from disk).
