@@ -77,7 +77,11 @@ becomes a hole in `output.log` (NUL bytes, so later offsets stay exact) and a
 `[start,end]` row in `output.gaps.jsonl`. Text readers skip holes: `log`
 shows a `[babysit: N bytes of output were lost here]` line, and `log --since`,
 `--follow` and `expect` output `ESC _ babysit-lost:N ESC \` (no LF), which
-stands for `N` raw bytes. Terminal replays (attach, `screenshot`) may get
+stands for `N` raw bytes. While the writer is behind, offsets
+(`send`'s `offset`, `status --json` `output_bytes`) are output offsets, and
+`log --since`, `--follow` and `expect` get the output the log does not have
+yet from the worker's memory once the log has not changed for 0.5 s, so a
+session stays reachable on a full disk. Terminal replays (attach, `screenshot`) may get
 the NULs, which terminals ignore. A failing write and any loss are recorded
 as the session's note. `screenshot` of a `--no-tty` session renders each `\n` as a new line,
 as a terminal would.

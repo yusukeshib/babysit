@@ -329,7 +329,8 @@ pub enum Command {
     },
     /// Show status of a session
     ///
-    /// `--json` reports `output_bytes` (raw-log size) and `screen_seq` (a
+    /// `--json` reports `output_bytes` (the output's length in raw-log bytes,
+    /// also while the log is behind a full disk) and `screen_seq` (a
     /// counter bumped on every output chunk). Poll cheaply: if neither changed
     /// since your last check, the command produced nothing new — no need to
     /// re-screenshot. `screen_seq` is live-only; it is `null` once the worker

@@ -16,7 +16,9 @@ use crate::attach::{
     self, C_END_INPUT, C_INPUT, C_RESIZE, S_DETACHED, S_ERROR, S_EXIT, S_OUTPUT, S_OUTPUT_OFFSET,
     S_READY,
 };
-use crate::pane::{ExitInfo, InputError, OutputChunk, OutputHub, OutputReceiver, Pane, Received};
+use crate::pane::{
+    ExitInfo, InputError, MemoryRead, OutputChunk, OutputHub, OutputReceiver, Pane, Received,
+};
 use crate::paths::Babysit;
 use crate::send_keys::{self, Claim, Outcome, SendKeys};
 use crate::session;
@@ -96,7 +98,18 @@ pub enum Request {
     },
     /// Detach any currently-attached clients, leaving the command running.
     Detach,
+    /// Raw output from `since`, at most `max` bytes (capped at
+    /// [`READ_OUTPUT_MAX`]), from the worker's memory: for a reader that has
+    /// read the log to its end while the log writer is behind (a full or
+    /// stalled disk). Answers `{"end": N}` with the output end and either
+    /// `"hex"` (the bytes, hex-encoded; empty at the end), `"lost_until"` (the
+    /// output from `since` to there was lost, a hole in the log) or
+    /// `"on_disk": true` (read the log instead).
+    ReadOutput { since: u64, max: usize },
 }
+
+/// The most a [`Request::ReadOutput`] answers with.
+pub const READ_OUTPUT_MAX: usize = 1 << 20;
 
 fn default_true() -> bool {
     true
@@ -254,6 +267,29 @@ pub async fn serve(handle: Handle) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `bytes` as lowercase hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
+/// The bytes of [`hex`] text; `None` if it is not hex.
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
+    let text = text.as_bytes();
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    text.chunks(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
 }
 
 /// Record problems with output capture as the session's note, so a log that
@@ -433,6 +469,7 @@ impl Request {
             Request::Log { .. } => REPLY_MARGIN * 6,
             Request::Attach { .. } => REPLY_MARGIN,
             Request::Status
+            | Request::ReadOutput { .. }
             | Request::Screenshot { .. }
             | Request::Resize { .. }
             | Request::Detach => REPLY_MARGIN,
@@ -545,16 +582,24 @@ async fn dispatch(
             // Augment with cheap-to-poll liveness metrics so an agent can tell
             // whether output advanced without re-fetching a screenshot/log.
             if let serde_json::Value::Object(map) = &mut obj {
-                let path = handle.bs.output_log_path(&handle.session_id);
-                let output_bytes = tokio::fs::metadata(&path)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
+                // The output end, not the log's length: the log may be
+                // behind (a full disk), and offsets are offsets in the output.
+                let output_bytes = handle.hub.output_end();
                 let screen_seq = handle.cmd_pane.lock().await.clone().screen_seq();
                 map.insert("output_bytes".into(), output_bytes.into());
                 map.insert("screen_seq".into(), screen_seq.into());
             }
             Ok(obj)
+        }
+        Request::ReadOutput { since, max } => {
+            let (read, end) = handle.hub.read_memory(since, max.min(READ_OUTPUT_MAX));
+            Ok(match read {
+                MemoryRead::Data(bytes) => serde_json::json!({ "end": end, "hex": hex(&bytes) }),
+                MemoryRead::Lost { end: lost } => {
+                    serde_json::json!({ "end": end, "lost_until": lost })
+                }
+                MemoryRead::OnDisk => serde_json::json!({ "end": end, "on_disk": true }),
+            })
         }
         Request::Log { tail, raw } => {
             let path = handle.bs.output_log_path(&handle.session_id);
@@ -648,14 +693,11 @@ async fn send_text(
     text: String,
     newline: bool,
 ) -> std::result::Result<(usize, u64), InputError> {
-    // Capture the log size BEFORE injecting input: this is the race-free
+    // Take the output end BEFORE injecting input: this is the race-free
     // offset to hand to `expect --since` so it scans only the output the
-    // command produces in response.
-    let path = handle.bs.output_log_path(&handle.session_id);
-    let offset = tokio::fs::metadata(&path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    // command produces in response. (Not the log's length: the log writer
+    // may be behind.)
+    let offset = handle.hub.output_end();
     let pane = handle.cmd_pane.lock().await.clone();
     // One write, so no other input lands between the text and its Enter;
     // report it only once the command has taken it.
@@ -1825,6 +1867,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(data, serde_json::json!({ "sent": 3, "offset": 0 }));
+    }
+
+    /// While the log writer is behind, `send` and `read_output`
+    /// answer with the output itself, not the log: offsets are output
+    /// offsets, and the output past the log comes from memory.
+    #[tokio::test]
+    async fn offsets_and_output_come_from_memory_while_the_log_is_behind() {
+        let session = TestSession::new("read-output", Some("cat >/dev/null"));
+        let log = session.handle.bs.output_log_path("s");
+        session.hub.set_retry_for_test(Duration::from_secs(600));
+        session.hub.broadcast(b"disk ");
+        session.hub.settle_for_test();
+        session.hub.break_log_for_test(&log);
+        session.hub.broadcast(b"memory");
+        session.hub.settle_for_test();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 5);
+
+        // What `status` reports as `output_bytes`.
+        assert_eq!(session.hub.output_end(), 11);
+        let read = |since, max| dispatch(Request::ReadOutput { since, max }, &session.handle, None);
+        let data = read(5, 100).await.unwrap();
+        assert_eq!(data["end"], 11);
+        assert_eq!(
+            super::unhex(data["hex"].as_str().unwrap()).unwrap(),
+            b"memory"
+        );
+        let data = read(7, 2).await.unwrap();
+        assert_eq!(super::unhex(data["hex"].as_str().unwrap()).unwrap(), b"mo");
+        assert_eq!(read(0, 100).await.unwrap()["on_disk"], true);
+        assert_eq!(read(u64::MAX, 0).await.unwrap()["hex"], "");
+        let sent = dispatch(
+            Request::Send {
+                text: "x".into(),
+                newline: false,
+            },
+            &session.handle,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["offset"], 11);
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(super::unhex(&super::hex(&bytes)).unwrap(), bytes);
+        assert_eq!(super::unhex("abc"), None);
+        assert_eq!(super::unhex("zz"), None);
     }
 
     /// A failing log write flags the session with a note, and the note is
