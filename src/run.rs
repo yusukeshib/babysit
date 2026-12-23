@@ -48,6 +48,33 @@ pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::proces
     command
 }
 
+/// Point stderr at /dev/null: the starter reads it only until the worker has
+/// registered, and a write to a pipe nobody reads fails.
+fn detach_stderr() {
+    if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+        use std::os::fd::AsRawFd;
+        let _ = nix::unistd::dup2(null.as_raw_fd(), 2);
+    }
+}
+
+/// What a worker that exited before registering wrote to stderr (its error,
+/// such as "No space left on device"), as one line; `None` if nothing.
+fn worker_error(stderr: impl std::io::Read) -> Option<String> {
+    let mut text = Vec::new();
+    // The worker has exited: this ends. Bounded in case of a noisy binary.
+    let _ = std::io::Read::read_to_end(&mut stderr.take(16 * 1024), &mut text);
+    let text = String::from_utf8_lossy(&text);
+    let text = text
+        .lines()
+        .map(str::trim)
+        // anyhow's chain: "Error: a", "Caused by:", "b" reads "a: b".
+        .filter(|line| !line.is_empty() && *line != "Caused by:")
+        .collect::<Vec<_>>()
+        .join(": ");
+    let text = text.strip_prefix("Error: ").unwrap_or(&text).trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// Mark every descriptor above stderr close-on-exec with one
 /// `close_range(CLOSE_RANGE_CLOEXEC)` call (Linux 5.11 and later; a no-op on
 /// older kernels, which the worker's startup cleanup covers). Runs between
@@ -331,6 +358,9 @@ impl Babysit {
         // The worker is our child until it exits: reap it, or a long-lived
         // embedder collects zombies that answer `kill(pid, 0)` and so look
         // like live owners.
+        // Dropping the read end of its stderr is safe: a registered worker
+        // has stopped writing to it.
+        drop(worker.stderr.take());
         std::thread::spawn(move || {
             let _ = worker.wait();
         });
@@ -380,7 +410,15 @@ impl Babysit {
                 if registered {
                     return Ok(());
                 }
-                anyhow::bail!("worker for session `{id}` exited before registering ({exit})");
+                let cause = worker
+                    .stderr
+                    .take()
+                    .and_then(worker_error)
+                    .map(|cause| format!(": {cause}"))
+                    .unwrap_or_default();
+                anyhow::bail!(
+                    "worker for session `{id}` exited before registering ({exit}){cause}"
+                );
             }
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!(
@@ -442,6 +480,8 @@ impl Babysit {
         let (cols, rows) = size.unwrap_or((80, 24));
         session::write_meta_with_tty(self, &meta, tty, (cols, rows)).await?;
         session::write_status(self, &id, &Status::starting()).await?;
+        // Registered: the starter no longer reads our errors.
+        detach_stderr();
 
         // Only the CLI exposes the session id to the wrapped command (so nested
         // `babysit` calls can omit -s). As a library, stay invisible: an
@@ -878,7 +918,11 @@ impl Babysit {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            // Until it registers, the worker's errors (a full disk, an
+            // unwritable state directory) go to the starter, which reports
+            // them; then the worker points stderr at /dev/null
+            // (`detach_stderr`).
+            .stderr(Stdio::piped());
 
         #[cfg(unix)]
         {
@@ -1306,13 +1350,23 @@ pub fn parse_size(s: &str) -> Result<(u16, u16)> {
 mod tests {
     #[cfg(unix)]
     use super::terminate_pane;
-    use super::{parse_duration, parse_timeout};
+    use super::{parse_duration, parse_timeout, worker_error};
     #[cfg(unix)]
     use crate::pane::{OutputHub, Pane};
     #[cfg(unix)]
     use crate::session::is_pid_alive;
     #[cfg(unix)]
     use std::sync::Arc;
+
+    #[test]
+    fn worker_error_reads_an_anyhow_chain_as_one_line() {
+        let stderr = b"Error: claiming session `t2`\n\nCaused by:\n    No space left on device (os error 28)\n";
+        assert_eq!(
+            worker_error(&stderr[..]).as_deref(),
+            Some("claiming session `t2`: No space left on device (os error 28)")
+        );
+        assert_eq!(worker_error(&b" \n"[..]), None);
+    }
     use std::time::Duration;
 
     /// Only a failure to start the command itself gets the shell's 126/127:
