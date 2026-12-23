@@ -698,10 +698,18 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   is reaped after its idle grace like a finished one (not while it
   compacts), and its starter reports that it exited before completing.
 
-Every agent runs `self-reap.ts` (installed by pi-babysit in the agent when
-`PI_BABYSIT_SUBAGENT=1`), which exits an idle finished agent after a
-grace window using the same parked-turn rule, so an agent waiting on a long
-build is never false-killed. Before this exit, and before the budget exit
+Every RPC pi under babysit runs `self-reap.ts` (installed by pi-babysit when
+`PI_BABYSIT_SUBAGENT=1`, or when `BABYSIT_SESSION_ID` is set and pi runs
+with `--mode rpc`, as one babysit-app starts), which exits an idle finished
+agent after a grace window using the same parked-turn rule, so an agent
+waiting on a long build is never false-killed. Only an agent with a parent
+is reaped: when the grace is up, it reads its current parent from babysit
+(`babysit status --json`), because `babysit parent` can add, move or clear
+it at any time. A top-level agent (started with `noParent`, by babysit-app,
+or cleared with `babysit parent --clear`) stays, and so does one whose
+parent lookup fails; it looks again after another grace, so a parent added
+later is noticed within two graces. An interactive (TUI) pi is never
+reaped. Before this exit, and before the budget exit
 below, the agent runs the same cleanup as a pi quit (it terminates the
 processes it started with `timeout: "none"` and the work their commands
 started), for at most 20s; then it exits regardless. The tracked processes are
@@ -710,8 +718,8 @@ the agent takes no new work: a prompt or steering message is handled without
 a run (`babysit_send` reports that no answer will come) and tool calls are
 blocked. Callers can set `reapAfter: "5m"` on
 `babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`; the
-default is 120s for every agent. The starter hands the value to the agent as
-`PI_BABYSIT_REAP_AFTER`.
+default is 120s for every agent (also one not started by babysit_run). The
+starter hands the value to the agent as `PI_BABYSIT_REAP_AFTER`.
 `reapAfter: "none"` (also `"off"`, `"0"`, or any zero duration such as `"0s"`)
 disables idle reaping; the absolute
 `timeout` still applies. Any new message cancels the idle timer. This differs

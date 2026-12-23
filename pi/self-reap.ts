@@ -22,14 +22,22 @@
  * BEFORE_EXIT_BOUND_MS): process.exit emits no `session_shutdown`, so the
  * processes the agent started without a timeout would otherwise outlive it.
  *
+ * Only an agent with a parent is reaped: the reaper is the cleanup for an
+ * agent its starter may forget, and a top-level agent is one a person talks to
+ * directly. The parent is read from babysit when the grace expires (`hasParent`),
+ * not at launch, because `babysit parent` adds, moves or clears it at any time.
+ * Without a parent, or when the lookup fails, the agent stays and the grace
+ * starts again, so a parent added later is noticed within two graces.
+ *
  * Grace window: $PI_BABYSIT_REAP_AFTER, which the starter sets from
  * babysit_run's `reapAfter` (e.g. "30s", "2m"; default 120s). "off"/"none"/"0"
  * (or any zero duration) disables it (falls back to the absolute --timeout).
  *
- * index.ts imports this module and installs the reaper when
- * PI_BABYSIT_SUBAGENT=1, next to self-limits.ts (the worker's own budget and
- * time warning). It is also the dependency-free leaf they all share, so the
- * duration grammar and formatting live here.
+ * index.ts imports this module and installs the reaper in every RPC pi that
+ * runs under babysit (agents started by babysit_run, by babysit-app or by
+ * hand), next to self-limits.ts (an agent's own budget and time warning, for
+ * PI_BABYSIT_SUBAGENT=1 only). It is also the dependency-free leaf they all
+ * share, so the duration grammar and formatting live here.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -221,6 +229,12 @@ export interface SelfReaperDeps {
 	beforeExit?: BeforeExit;
 	beforeExitBoundMs?: number;
 	exit?: (code: number) => void;
+	/**
+	 * Whether babysit currently records a parent for this agent: true, false,
+	 * or undefined when unknown (the lookup failed). Asked when the grace
+	 * expires; only true lets the reap go ahead. Omitted: always true.
+	 */
+	hasParent?: () => Promise<boolean | undefined>;
 }
 
 export default function installSelfReaper(pi: Pick<ExtensionAPI, "on">, deps: SelfReaperDeps = {}): boolean {
@@ -234,24 +248,47 @@ export default function installSelfReaper(pi: Pick<ExtensionAPI, "on">, deps: Se
 	let idle = false;
 	let compacting = false;
 	let exiting = false;
+	/** Bumped by every cancel, so a parent lookup that outlived its grace is dropped. */
+	let generation = 0;
 	const cancel = () => {
+		generation++;
 		if (timer) {
 			clearTimeout(timer);
 			timer = undefined;
 		}
 	};
+	const due = async (armed: number) => {
+		let parent: boolean | undefined = true;
+		if (deps.hasParent) {
+			try {
+				parent = await deps.hasParent();
+			} catch {
+				parent = undefined;
+			}
+		}
+		// Work, a compaction or another grace started while babysit answered.
+		if (armed !== generation || !idle || compacting || exiting) return;
+		if (parent !== true) {
+			// Top-level (or unknown): stay, and look again after another grace.
+			arm();
+			return;
+		}
+		// In RPC mode ctx.shutdown() only sets a flag that is checked on the next
+		// command or agent_settled event. An already-idle worker receives neither,
+		// so it would remain alive indefinitely. At this point the grace elapsed,
+		// the agent is settled, parked turns were excluded, and it has a parent;
+		// exit cleanly after the quit cleanup (process.exit emits no
+		// session_shutdown).
+		exiting = true;
+		void exitAfterCleanup(0, deps.beforeExit, exit, deps.beforeExitBoundMs);
+	};
 	const arm = () => {
 		cancel();
 		if (!idle || compacting || exiting) return;
+		const armed = generation;
 		timer = setTimeout(() => {
 			timer = undefined;
-			// In RPC mode ctx.shutdown() only sets a flag that is checked on the next
-			// command or agent_settled event. An already-idle worker receives neither,
-			// so it would remain alive indefinitely. At this point the grace elapsed,
-			// the agent is settled, and parked turns were excluded; exit cleanly
-			// after the quit cleanup (process.exit emits no session_shutdown).
-			exiting = true;
-			void exitAfterCleanup(0, deps.beforeExit, exit, deps.beforeExitBoundMs);
+			void due(armed);
 		}, graceMs);
 		timer.unref?.();
 	};

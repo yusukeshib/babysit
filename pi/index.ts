@@ -797,10 +797,36 @@ export function startedHere(
 	return self !== undefined && meta?.parent === self;
 }
 
+/** Whether pi's own arguments (process.argv after the script) select RPC mode. */
+export function argsSelectRpcMode(args: readonly string[]): boolean {
+	return args.some((arg, index) => arg === "--mode=rpc" || (arg === "--mode" && args[index + 1] === "rpc"));
+}
+
+/**
+ * Whether babysit records a parent for `session` now (`status --json`
+ * `parent`): undefined when that is unknown (the lookup failed, or a babysit
+ * too old to report it).
+ */
+export async function sessionHasParent(
+	session: string,
+	query: (args: string[]) => Promise<{ stdout: string; code: number }>,
+): Promise<boolean | undefined> {
+	const result = await query(["status", "-s", session, "--json"]);
+	if (result.code !== 0) return undefined;
+	try {
+		const status = (JSON.parse(result.stdout) as { status?: Record<string, unknown> }).status;
+		if (!status || !("parent" in status)) return undefined;
+		if (status.parent === null) return false;
+		return typeof status.parent === "string" ? true : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** Whether a registry command line runs `pi` directly in RPC mode (an agent session). */
 export function isPiRpcCommand(cmd: unknown): boolean {
 	if (!Array.isArray(cmd) || typeof cmd[0] !== "string" || path.basename(cmd[0]) !== "pi") return false;
-	return cmd.some((arg, index) => arg === "--mode=rpc" || (arg === "--mode" && cmd[index + 1] === "rpc"));
+	return argsSelectRpcMode(cmd.slice(1) as string[]);
 }
 
 /** A tool's `host` argument: undefined when omitted, else `local` or `ts://<name>`. */
@@ -5591,17 +5617,30 @@ export default function (pi: ExtensionAPI) {
 	// extension path from the starter's machine and its limits hold after the
 	// starter is gone. Its self-steering interrupts a blocked babysit_wait like
 	// any other steering.
-	if (process.env[SUBAGENT_ENV] === "1") {
-		// Both exit with process.exit, which emits no session_shutdown: run the
-		// quit cleanup first (bounded), so the processes this agent started
-		// without a timeout do not outlive it. When the bound expires first, the
-		// process `exit` handler of cliChildren still terminates every CLI
-		// child (log followers included).
-		const beforeExit = async () => {
-			await terminateSessionsOnQuit();
-			terminateCliChildren();
-		};
-		installSelfReaper(pi, { beforeExit });
+	//
+	// Both exit with process.exit, which emits no session_shutdown: run the
+	// quit cleanup first (bounded), so the processes this agent started
+	// without a timeout do not outlive it. When the bound expires first, the
+	// process `exit` handler of cliChildren still terminates every CLI
+	// child (log followers included).
+	const beforeExit = async () => {
+		await terminateSessionsOnQuit();
+		terminateCliChildren();
+	};
+	const isLaunchedAgent = process.env[SUBAGENT_ENV] === "1";
+	// The idle reap applies to every RPC pi under babysit, however it was
+	// started, while babysit records a parent for it (read when the grace
+	// expires, as `babysit parent` changes it at any time). An interactive pi
+	// is never reaped: a person is using it.
+	if (isLaunchedAgent || (ownSessionId !== undefined && argsSelectRpcMode(process.argv.slice(2)))) {
+		const self = ownSessionId;
+		installSelfReaper(pi, {
+			beforeExit,
+			hasParent: async () =>
+				self === undefined ? undefined : sessionHasParent(self, (args) => bs(args, { rawId: true })),
+		});
+	}
+	if (isLaunchedAgent) {
 		installSelfLimits(pi, { onSteer: (customType) => steering.onCustomSteer(customType), beforeExit });
 	}
 	pi.on("input", (event) => {
@@ -6240,7 +6279,7 @@ export default function (pi: ExtensionAPI) {
 			noParent: Type.Optional(
 				Type.Boolean({
 					description:
-						"Subagent profile only. true: babysit records no parent (`babysit run --no-parent`), so babysit-app shows the agent top-level. Nothing else changes: it is started, bounded and messaged like any agent.",
+						"Subagent profile only. true: babysit records no parent (`babysit run --no-parent`), so babysit-app shows the agent top-level. It is started, bounded and messaged like any agent, but an agent without a parent is never idle-reaped (`babysit parent` can add or clear the parent later).",
 				}),
 			),
 			model: Type.Optional(Type.String({ description: "Model override for the subagent, e.g. 'sonnet'." })),
@@ -6282,7 +6321,7 @@ export default function (pi: ExtensionAPI) {
 			),
 			reapAfter: Type.Optional(
 				Type.String({
-					description: "Subagent profile only: the agent stops itself after this long in task-complete IDLE (e.g. 30s, 5m). Default 120s. none/off/0 disables; absolute timeout still applies. Any new message cancels the idle timer.",
+					description: "Subagent profile only: the agent stops itself after this long in task-complete IDLE (e.g. 30s, 5m), while it has a parent (checked when the time is up; a top-level agent stays). Default 120s. none/off/0 disables; absolute timeout still applies. Any new message cancels the idle timer.",
 				}),
 			),
 			idleTimeout: Type.Optional(

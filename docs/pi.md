@@ -57,7 +57,10 @@ Limits: every agent gets the same defaults (timeout 15m, idle reap after
 (`maxCost`, `maxTurns`, `maxToolCalls`, `maxUsageTokens`). The agent enforces
 its budget, its time warning and its idle reap inside its own pi, from limits
 handed over in its environment at launch, so they hold after the pi that
-started it has ended; babysit still enforces the absolute timeout. Before an
+started it has ended; babysit still enforces the absolute timeout. The idle
+reap applies only while babysit records a parent for the agent, read when the
+grace is up (`babysit parent` can change it at any time); a top-level agent,
+or any RPC pi under babysit without a parent, is never idle-reaped. Before an
 agent exits at its idle reap or its budget, it runs the same cleanup as a pi
 quit (below), for at most 20s, and from then on takes no new message or tool
 call. Agents

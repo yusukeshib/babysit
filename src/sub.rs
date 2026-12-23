@@ -174,6 +174,12 @@ impl Babysit {
         if let serde_json::Value::Object(map) = &mut data {
             map.insert("alive".into(), alive.into());
             map.insert("status".into(), session::status_str(s.state, alive).into());
+            // The current parent (`babysit parent` changes it at any time),
+            // null when top-level. Absent when the meta could not be read, so
+            // a reader can tell "no parent" from "unknown".
+            if let Some(m) = meta.as_ref() {
+                map.insert("parent".into(), m.parent.clone().into());
+            }
         }
         if json {
             let mut out = serde_json::Map::new();

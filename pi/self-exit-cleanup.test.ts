@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { KILL_CONFIRM_TIMEOUT_MS } from "./index.ts";
+import { argsSelectRpcMode, isPiRpcCommand, KILL_CONFIRM_TIMEOUT_MS, sessionHasParent } from "./index.ts";
 import { SYNC_TIMEOUT_MS } from "./registry-channel.ts";
 import installSelfReaper, { BEFORE_EXIT_BOUND_MS, EXITING_REFUSAL, exitAfterCleanup } from "./self-reap.ts";
 import { installSelfLimits } from "./self-limits.ts";
@@ -21,6 +21,29 @@ function hookRecorder() {
 		(hooks.get(name) ?? []).map((handler) => handler({ type: name, ...event }));
 	return { pi, emit };
 }
+
+test("the idle reap is installed only for an RPC pi, and reads the parent from status --json", async () => {
+	expect(argsSelectRpcMode(["--mode", "rpc", "--model", "m"])).toBe(true);
+	expect(argsSelectRpcMode(["--mode=rpc"])).toBe(true);
+	expect(argsSelectRpcMode([])).toBe(false);
+	expect(argsSelectRpcMode(["--mode", "json"])).toBe(false);
+	expect(argsSelectRpcMode(["--model", "rpc"])).toBe(false);
+	expect(isPiRpcCommand(["/bin/pi", "--mode", "rpc"])).toBe(true);
+	expect(isPiRpcCommand(["node", "--mode", "rpc"])).toBe(false);
+
+	const asks: string[][] = [];
+	const answer = (stdout: string, code = 0) => async (args: string[]) => {
+		asks.push(args);
+		return { stdout, code };
+	};
+	expect(await sessionHasParent("me", answer(JSON.stringify({ session: "me", status: { parent: "lead" } })))).toBe(true);
+	expect(asks[0]).toEqual(["status", "-s", "me", "--json"]);
+	expect(await sessionHasParent("me", answer(JSON.stringify({ status: { parent: null } })))).toBe(false);
+	// An older babysit without the field, a failure, or garbage: unknown.
+	expect(await sessionHasParent("me", answer(JSON.stringify({ status: { state: "running" } })))).toBeUndefined();
+	expect(await sessionHasParent("me", answer("", 1))).toBeUndefined();
+	expect(await sessionHasParent("me", answer("not json"))).toBeUndefined();
+});
 
 test("the self-exit bound leaves room for a registry sync that times out and a kill confirmation", () => {
 	expect(BEFORE_EXIT_BOUND_MS).toBeGreaterThan(SYNC_TIMEOUT_MS + KILL_CONFIRM_TIMEOUT_MS);
@@ -69,6 +92,59 @@ test("the idle reaper runs the cleanup before its exit, and never reaps a parked
 	await until(() => order.length === 2);
 	expect(order).toEqual(["cleanup", "exit 0"]);
 	expect(installSelfReaper({ on() {} } as never, { graceMs: null })).toBe(false);
+});
+
+test("the idle reaper reaps only while the agent has a parent, read when the grace is up", async () => {
+	const { pi, emit } = hookRecorder();
+	const exits: number[] = [];
+	let parent: boolean | undefined | "throw" = false;
+	let lookups = 0;
+	installSelfReaper(pi as never, {
+		graceMs: 10,
+		exit: (code) => exits.push(code),
+		hasParent: async () => {
+			lookups++;
+			if (parent === "throw") throw new Error("babysit unreachable");
+			return parent;
+		},
+	});
+	emit("agent_end", { messages: [] });
+	emit("agent_settled");
+	// Top-level: it stays, and looks again after every grace.
+	await until(() => lookups >= 3);
+	expect(exits).toEqual([]);
+	// Unknown (no answer, or a failed lookup): it stays too.
+	parent = undefined;
+	const unknownFrom = lookups;
+	await until(() => lookups >= unknownFrom + 2);
+	parent = "throw";
+	const failedFrom = lookups;
+	await until(() => lookups >= failedFrom + 2);
+	expect(exits).toEqual([]);
+	// A parent added later (`babysit parent`) is noticed at the next grace.
+	parent = true;
+	await until(() => exits.length === 1);
+	expect(exits).toEqual([0]);
+});
+
+test("work that starts while the parent lookup runs cancels the reap", async () => {
+	const { pi, emit } = hookRecorder();
+	const exits: number[] = [];
+	let answer: ((value: boolean) => void) | undefined;
+	installSelfReaper(pi as never, {
+		graceMs: 10,
+		exit: (code) => exits.push(code),
+		hasParent: () => new Promise<boolean>((resolve) => {
+			answer = resolve;
+		}),
+	});
+	emit("agent_end", { messages: [] });
+	emit("agent_settled");
+	await until(() => answer !== undefined);
+	emit("before_agent_start");
+	answer?.(true);
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	expect(exits).toEqual([]);
 });
 
 test("once a self-exit has begun, the agent refuses new messages and tool calls", async () => {
@@ -126,13 +202,16 @@ assert.equal(meta('agent').promptOffset, 0, 'a refused message opened a new task
 	expect(result.stdout).toContain("scenario passed");
 });
 
+/** A registry where this pi's own session (FAKE_PI_SESSION) has a parent, so its idle reap may go ahead. */
+const withParent = { sessions: { local: { "pi-test": { id: "pi-test", state: "running", alive: true, parent: "lead", cmd: ["pi", "--mode", "rpc"] } } } };
+
 /**
  * An agent's own pi (PI_BABYSIT_SUBAGENT=1) started a process without a
  * timeout, then exits on its own: the process is killed before the exit.
  * process.exit is replaced to observe the exit; `trigger` drives the second
  * extension instance's hooks (all handlers, in order).
  */
-function selfExitScenario(trigger: string, env: Record<string, string>) {
+function selfExitScenario(trigger: string, env: Record<string, string>, state: Record<string, unknown> = {}) {
 	return runFakeScenario(
 		`
 await startSession();
@@ -154,7 +233,7 @@ assert(kill >= 0, 'the process was not killed: ' + JSON.stringify(calls.map((c) 
 assert(kill < exits[0].calls, 'killed only after the exit');
 assert.equal(read().sessions.local[meta('dev').babysitId].state, 'killed');
 `,
-		{},
+		state,
 		{ env: { PI_BABYSIT_SUBAGENT: "1", ...env } },
 	);
 }
@@ -163,6 +242,38 @@ test("an agent's idle reap terminates the processes it started without a timeout
 	const result = selfExitScenario(
 		"await emit('agent_end', { messages: [] }); await emit('agent_settled');",
 		{ PI_BABYSIT_REAP_AFTER: "100ms" },
+		withParent,
+	);
+	expect(result.status, result.stdout + result.stderr).toBe(0);
+	expect(result.stdout).toContain("scenario passed");
+});
+
+test("an agent without a parent is not idle-reaped, and reads its parent from babysit status", () => {
+	const result = runFakeScenario(
+		`
+await startSession();
+const exits = [];
+const realExit = process.exit;
+process.exit = (code) => { exits.push(code); };
+const all = new Map();
+extension({ registerTool() {}, on: (n, h) => all.set(n, [...(all.get(n) ?? []), h]), getActiveTools: () => [], getThinkingLevel: () => 'low', sendMessage() {}, appendUsage() {} });
+const emit = async (name, event = {}) => { for (const handler of all.get(name) ?? []) await handler({ type: name, ...event }, ctx); };
+await emit('agent_end', { messages: [] });
+await emit('agent_settled');
+const lookups = () => read().calls.filter((c) => c.args[0] === 'status' && c.args.includes('pi-test')).length;
+for (const end = Date.now() + 5_000; lookups() < 2 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+assert(lookups() >= 2, 'the parent was not looked up again after the grace');
+assert.deepEqual(exits, [], 'a top-level agent reaped itself');
+// A parent added later is noticed.
+const state = read();
+state.sessions.local['pi-test'].parent = 'lead';
+set({ sessions: state.sessions });
+for (const end = Date.now() + 5_000; exits.length === 0 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+process.exit = realExit;
+assert.deepEqual(exits, [0], 'the agent did not reap itself once it had a parent');
+`,
+		{ sessions: { local: { "pi-test": { ...withParent.sessions.local["pi-test"], parent: null } } } },
+		{ env: { PI_BABYSIT_SUBAGENT: "1", PI_BABYSIT_REAP_AFTER: "100ms" } },
 	);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
@@ -194,7 +305,7 @@ assert.equal(exits.length, 1, 'no self-exit');
 assert(read().calls.some((c) => c.args[0] === 'kill' && c.args.includes(id)), 'the cleanup did not try to kill the process');
 assert.notEqual(meta('dev').killNotificationSuppressed, true, 'the dead worker was recorded as a shutdown kill');
 `,
-		{},
+		withParent,
 		{ env: { PI_BABYSIT_SUBAGENT: "1", PI_BABYSIT_REAP_AFTER: "100ms" } },
 	);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -225,7 +336,7 @@ assert(killed(), 'the process was not killed within 5s: ' + JSON.stringify(read(
 assert.deepEqual(exits, [], 'exited before the cleanup ended');
 process.exit = realExit;
 `,
-		{},
+		withParent,
 		{ env: { PI_BABYSIT_SUBAGENT: "1", PI_BABYSIT_REAP_AFTER: "100ms" } },
 	);
 	expect(result.status, result.stdout + result.stderr).toBe(0);
