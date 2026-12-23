@@ -3176,13 +3176,21 @@ export function emptyTaskScan(): TaskScan {
 
 const SKIP_MARKER = /^\x1b_babysit-skip:(\d+)\x1b\\$/;
 
+/** Output lost to a log write failure; it stands for its count of bytes. */
+const LOST_MARKER = /\x1b_babysit-lost:(\d+)\x1b\\/g;
+
 /**
  * Log bytes a complete line read with `--skip-json` stands for: the length a
- * babysit skip marker names, else `bytes` (the line's own length with its LF).
+ * babysit skip marker names, else `bytes` (the line's own length with its LF),
+ * with each lost-output marker in it counted as the bytes it stands for.
  */
-function loggedLineBytes(line: string, bytes: number): number {
+export function loggedLineBytes(line: string, bytes: number): number {
 	const marker = SKIP_MARKER.exec(line);
-	return marker ? Number(marker[1]) : bytes;
+	if (marker) return Number(marker[1]);
+	for (const lost of line.matchAll(LOST_MARKER)) {
+		bytes += Number(lost[1]) - Buffer.byteLength(lost[0]);
+	}
+	return bytes;
 }
 
 /**

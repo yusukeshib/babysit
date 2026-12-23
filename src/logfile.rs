@@ -165,11 +165,18 @@ impl RowClip {
     }
 }
 
+/// The line that stands for `len` bytes of lost output (a hole in the log,
+/// see [`crate::rawlog::read_gaps`]) in the text of the log.
+pub(crate) fn lost_line(len: u64) -> String {
+    format!("[babysit: {len} bytes of output were lost here]")
+}
+
 /// The text of the log at `path` (ANSI escapes stripped unless `raw`), only
 /// the lines matching `grep` if given, and only the last `tail` of those if
 /// given. Also returns the raw length the text was read from: its length was
 /// taken first, so `--since` that length continues without a gap or overlap.
-/// A missing log is empty.
+/// A missing log is empty. A lost range is one [`lost_line`] of its own; its
+/// hole is not read.
 pub(crate) async fn read_log_text(
     path: PathBuf,
     tail: Option<usize>,
@@ -185,14 +192,29 @@ pub(crate) async fn read_log_text(
             Err(e) => return Err(e.into()),
         };
         let len = file.metadata()?.len();
+        let gaps = crate::rawlog::read_gaps(&path)?;
         let start = match tail {
-            Some(n) => tail_start_matching(&mut file, len, n, raw, grep.as_ref())?,
+            Some(n) => tail_start_matching(&mut file, len, &gaps, n, raw, grep.as_ref())?,
             None => 0,
         };
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity((len - start) as usize);
-        (&mut file).take(len - start).read_to_end(&mut bytes)?;
-        let text = grep_filter(decode(&bytes, raw), grep.as_ref());
+        let mut text = String::new();
+        let mut pos = start;
+        for (from, to) in segments(&gaps, start, len) {
+            if from > pos {
+                // The lost range `[pos, from)`.
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&lost_line(from - pos));
+                text.push('\n');
+            }
+            file.seek(SeekFrom::Start(from))?;
+            let mut bytes = Vec::with_capacity((to - from) as usize);
+            (&mut file).take(to - from).read_to_end(&mut bytes)?;
+            text.push_str(&decode(&bytes, raw));
+            pos = to;
+        }
+        let text = grep_filter(text, grep.as_ref());
         let text = match tail {
             Some(n) => last_n_lines(&text, n),
             None => text,
@@ -200,6 +222,33 @@ pub(crate) async fn read_log_text(
         Ok((text, len))
     })
     .await?
+}
+
+/// The parts of `[from, to)` outside the lost ranges `gaps` (sorted, merged;
+/// a range only counts once the log reaches its end, i.e. once it is a hole),
+/// in order. A lost range not made into a hole yet ends the log.
+fn segments(gaps: &[(u64, u64)], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut pos = from;
+    for &(start, end) in gaps {
+        if end <= pos {
+            continue;
+        }
+        if start >= to {
+            break;
+        }
+        if start > pos {
+            out.push((pos, start));
+        }
+        if end > to {
+            return out;
+        }
+        pos = end;
+    }
+    if pos < to {
+        out.push((pos, to));
+    }
+    out
 }
 
 /// The raw offset where the last `n` lines of the log at `path` start (of
@@ -217,7 +266,15 @@ pub(crate) async fn tail_offset(
             Err(e) => return Err(e.into()),
         };
         let len = file.metadata()?.len();
-        Ok(tail_start_matching(&mut file, len, n, raw, grep.as_ref())?)
+        let gaps = crate::rawlog::read_gaps(&path)?;
+        Ok(tail_start_matching(
+            &mut file,
+            len,
+            &gaps,
+            n,
+            raw,
+            grep.as_ref(),
+        )?)
     })
     .await?
 }
@@ -226,12 +283,13 @@ pub(crate) async fn tail_offset(
 fn tail_start_matching(
     file: &mut File,
     len: u64,
+    gaps: &[(u64, u64)],
     n: usize,
     raw: bool,
     grep: Option<&Regex>,
 ) -> std::io::Result<u64> {
     let keep = grep.map(|re| move |line: &[u8]| re.is_match(&decode_line(line, raw)));
-    tail_start(file, len, n, keep.as_ref().map(|k| k as LineFilter))
+    tail_start(file, len, gaps, n, keep.as_ref().map(|k| k as LineFilter))
 }
 
 /// Decides whether a line (without its `\n`) counts.
@@ -241,62 +299,86 @@ type LineFilter<'a> = &'a dyn Fn(&[u8]) -> bool;
 /// `keep`, the last `n` lines it accepts; it sees a line without its `\n`).
 /// A final `\n` ends the last line rather than starting an empty one, as in
 /// [`last_n_lines`]. Reads backwards from `len` in blocks, so the cost is
-/// proportional to the part of the log that holds those lines.
+/// proportional to the part of the log that holds those lines. A lost range
+/// in `gaps` ends the line before it and is a line of its own (its
+/// [`lost_line`]); its hole is not read.
 fn tail_start(
     file: &mut File,
     len: u64,
+    gaps: &[(u64, u64)],
     n: usize,
     keep: Option<LineFilter>,
 ) -> std::io::Result<u64> {
     if n == 0 {
         return Ok(len);
     }
+    let parts = segments(gaps, 0, len);
     let mut found = 0usize;
-    // The bytes of the current line that came from later blocks; only kept
-    // when `keep` needs a line's content.
-    let mut carry: VecDeque<u8> = VecDeque::new();
     let mut block = vec![0u8; BLOCK];
-    let mut pos = len;
-    while pos > 0 {
-        let start = pos.saturating_sub(BLOCK as u64);
-        let size = (pos - start) as usize;
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut block[..size])?;
-        let chunk = &block[..size];
-        // End (in `chunk`) of the part of the current line in this block.
-        let mut line_end = size;
-        for i in (0..size).rev() {
-            if chunk[i] != b'\n' {
-                continue;
-            }
-            let at = start + i as u64;
-            if at + 1 < len {
-                // A line starts after this `\n`.
-                let accepted = match keep {
-                    None => true,
-                    Some(keep) => {
-                        let mut line = Vec::with_capacity(line_end - (i + 1) + carry.len());
-                        line.extend_from_slice(&chunk[i + 1..line_end]);
-                        line.extend(carry.iter());
-                        keep(&line)
-                    }
-                };
-                if accepted {
-                    found += 1;
-                    if found == n {
-                        return Ok(at + 1);
+    for (index, &(lo, hi)) in parts.iter().enumerate().rev() {
+        // The bytes of the current line that came from later blocks; only
+        // kept when `keep` needs a line's content.
+        let mut carry: VecDeque<u8> = VecDeque::new();
+        let mut pos = hi;
+        while pos > lo {
+            let start = pos.saturating_sub(BLOCK as u64).max(lo);
+            let size = (pos - start) as usize;
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut block[..size])?;
+            let chunk = &block[..size];
+            // End (in `chunk`) of the part of the current line in this block.
+            let mut line_end = size;
+            for i in (0..size).rev() {
+                if chunk[i] != b'\n' {
+                    continue;
+                }
+                let at = start + i as u64;
+                if at + 1 < hi {
+                    // A line starts after this `\n`.
+                    let accepted = match keep {
+                        None => true,
+                        Some(keep) => {
+                            let mut line = Vec::with_capacity(line_end - (i + 1) + carry.len());
+                            line.extend_from_slice(&chunk[i + 1..line_end]);
+                            line.extend(carry.iter());
+                            keep(&line)
+                        }
+                    };
+                    if accepted {
+                        found += 1;
+                        if found == n {
+                            return Ok(at + 1);
+                        }
                     }
                 }
+                carry.clear();
+                line_end = i;
             }
-            carry.clear();
-            line_end = i;
+            if keep.is_some() {
+                for &b in chunk[..line_end].iter().rev() {
+                    carry.push_front(b);
+                }
+            }
+            pos = start;
         }
-        if keep.is_some() {
-            for &b in chunk[..line_end].iter().rev() {
-                carry.push_front(b);
+        if lo == 0 {
+            return Ok(0);
+        }
+        // The line that starts at `lo`, after a lost range, then the range.
+        let line: Vec<u8> = carry.into_iter().collect();
+        if keep.is_none_or(|keep| keep(&line)) {
+            found += 1;
+            if found == n {
+                return Ok(lo);
             }
         }
-        pos = start;
+        let gap_start = if index == 0 { 0 } else { parts[index - 1].1 };
+        if keep.is_none_or(|keep| keep(lost_line(lo - gap_start).as_bytes())) {
+            found += 1;
+            if found == n {
+                return Ok(gap_start);
+            }
+        }
     }
     Ok(0)
 }
@@ -380,7 +462,7 @@ mod tests {
             let (path, mut file) = temp_file(&format!("tail-{index}"), text);
             for n in [0, 1, 2, 3, 10, 7_001, 29_999, 40_000] {
                 assert_eq!(
-                    tail_start(&mut file, text.len() as u64, n, None).unwrap(),
+                    tail_start(&mut file, text.len() as u64, &[], n, None).unwrap(),
                     expected_start(text, n),
                     "case {index}, n {n}"
                 );
@@ -402,10 +484,13 @@ mod tests {
         let (path, mut file) = temp_file("keep", text.as_bytes());
         let hit = |line: &[u8]| line.ends_with(b"hit");
         let len = text.len() as u64;
-        let start = tail_start(&mut file, len, 3, Some(&hit)).unwrap();
+        let start = tail_start(&mut file, len, &[], 3, Some(&hit)).unwrap();
         assert!(text[start as usize..].starts_with("18000 hit\n"));
-        assert_eq!(tail_start(&mut file, len, 1, Some(&hit)).unwrap(), len - 8);
-        assert_eq!(tail_start(&mut file, len, 100, Some(&hit)).unwrap(), 0);
+        assert_eq!(
+            tail_start(&mut file, len, &[], 1, Some(&hit)).unwrap(),
+            len - 8
+        );
+        assert_eq!(tail_start(&mut file, len, &[], 100, Some(&hit)).unwrap(), 0);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -520,5 +605,54 @@ mod tests {
             read(Some(5), false, None).await.unwrap(),
             (String::new(), 0)
         );
+    }
+
+    /// The text of a log skips a hole: the lost range is one line of its
+    /// own, and `--tail` counts it as one, never reading the hole.
+    #[tokio::test]
+    async fn text_and_tail_show_a_lost_range_as_one_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "babysit-logfile-gap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("output.log");
+        let mut bytes = b"one\ntw".to_vec();
+        bytes.extend([0; 5]);
+        bytes.extend(b"o\nthree\n");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(crate::rawlog::gaps_path(&path), "[6,11]\n").unwrap();
+        let lost = lost_line(5);
+        let (text, len) = read_log_text(path.clone(), None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(text, format!("one\ntw\n{lost}\no\nthree\n"));
+        assert_eq!(len, 19);
+        for (n, start, expected) in [
+            (1, 13, "three\n".to_string()),
+            (2, 11, "o\nthree\n".to_string()),
+            (3, 6, format!("{lost}\no\nthree\n")),
+            (4, 4, format!("tw\n{lost}\no\nthree\n")),
+        ] {
+            assert_eq!(
+                tail_offset(path.clone(), n, false, None).await.unwrap(),
+                start,
+                "{n}"
+            );
+            let (text, _) = read_log_text(path.clone(), Some(n), false, None)
+                .await
+                .unwrap();
+            assert_eq!(text, expected, "{n}");
+        }
+        let grep = Regex::new("lost").unwrap();
+        let (text, _) = read_log_text(path.clone(), Some(5), false, Some(grep))
+            .await
+            .unwrap();
+        assert_eq!(text, format!("{lost}\n"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

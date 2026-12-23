@@ -1001,10 +1001,10 @@ async fn handle_attach(
 /// The output source of a raw (not view-filtered) attach.
 struct RawStream {
     output: OutputReceiver,
-    /// A chunk to send before the queue (after any replay): the fresh
+    /// Chunks to send before the queue (after any replay): the fresh
     /// client's backlog, or for a resume (also after lagging) the output not
     /// yet in the log when it subscribed.
-    pending: Option<OutputChunk>,
+    pending: std::collections::VecDeque<OutputChunk>,
     /// Offset frames (protocol v1) rather than plain output frames. Only
     /// such a client catches up from the log after falling behind.
     offsets: bool,
@@ -1021,7 +1021,7 @@ impl RawStream {
         offsets: bool,
     ) -> Self {
         let next = since
-            .or(subscription.backlog.as_ref().map(|chunk| chunk.offset))
+            .or(subscription.backlog.front().map(|chunk| chunk.offset))
             .unwrap_or(subscription.snapshot_end);
         Self {
             output: subscription.output,
@@ -1086,7 +1086,7 @@ async fn stream_raw(
             log = None;
         }
 
-        let item = if let Some(chunk) = raw.pending.take() {
+        let item = if let Some(chunk) = raw.pending.pop_front() {
             Received::Chunk(chunk)
         } else if exited {
             // Everything the session wrote was queued before its exit was
@@ -1371,7 +1371,7 @@ fn spawn_view_filter(
             let mut pending = backlog;
             let mut exited = exit_rx.borrow_and_update().is_some();
             loop {
-                let item = if let Some(chunk) = pending.take() {
+                let item = if let Some(chunk) = pending.pop_front() {
                     Received::Chunk(chunk)
                 } else if exited {
                     match output.try_recv() {
@@ -1828,7 +1828,8 @@ mod tests {
     }
 
     /// A failing log write flags the session with a note, and the note is
-    /// cleared once the missing output was written and the log is exact.
+    /// cleared once the writer, retrying on its own, wrote the missing output
+    /// and the log is exact.
     #[tokio::test]
     async fn capture_note_is_cleared_after_recovery() {
         let session = TestSession::new("capture-note", None);
@@ -1844,15 +1845,17 @@ mod tests {
             }
         }
 
+        session.hub.set_retry_for_test(Duration::from_millis(20));
         session.hub.broadcast(b"one ");
+        session.hub.settle_for_test();
         session.hub.break_log_for_test(&log);
         session.hub.broadcast(b"two ");
         until(async || note().await.is_some_and(|n| n.contains("failed at byte 4"))).await;
 
+        // No more output: the writer retries by itself.
         session.hub.repair_log_for_test(&log);
-        session.hub.broadcast(b"three");
         until(async || note().await.is_none()).await;
-        assert_eq!(std::fs::read(&log).unwrap(), b"one two three");
+        assert_eq!(std::fs::read(&log).unwrap(), b"one two ");
 
         // A note that replaced the watcher's is left alone.
         session.hub.break_log_for_test(&log);
@@ -1961,9 +1964,9 @@ mod tests {
         finished(task).await;
     }
 
-    /// A protocol-v1 client that lags while a log write is in flight (a
+    /// A protocol-v1 client that lags while the log writer is blocked (a
     /// stalled disk) catches up from the log up to where the log ends, then
-    /// gets the output still being written from memory: nothing is skipped.
+    /// gets the output not yet written from memory: nothing is skipped.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_that_lags_during_a_stuck_log_write_misses_nothing() {
@@ -1977,8 +1980,9 @@ mod tests {
             session.hub.broadcast(&pattern(offset, 8192));
             offset += 8192;
         }
-        // The log is now a pipe nobody reads: the next write blocks, so the
-        // log ends at `on_disk` while the chunk after it is only in memory.
+        session.hub.settle_for_test();
+        // The log is now a pipe nobody reads: the writer blocks, so the log
+        // ends at `on_disk` while the output after it is only in memory.
         let on_disk = offset;
         let stuck = 256 * 1024;
         let (mut pipe_reader, pipe_writer) = std::io::pipe().unwrap();
@@ -1987,29 +1991,18 @@ mod tests {
             .replace_log_for_test(Some(std::fs::File::from(std::os::fd::OwnedFd::from(
                 pipe_writer,
             ))));
-        let writer = {
-            let hub = session.hub.clone();
-            std::thread::spawn(move || hub.broadcast(&pattern(on_disk, stuck)))
-        };
-        // Wait until the stuck chunk has its offset (it is past the end).
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let probe = session.hub.subscribe_resumable(Some(on_disk)).unwrap();
-            if let Some(tail) = probe.backlog {
-                assert_eq!(probe.snapshot_end, on_disk);
-                assert_eq!((tail.offset, tail.data.len()), (on_disk, stuck));
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the write did not start"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(!writer.is_finished(), "the log write did not block");
+        session.hub.broadcast(&pattern(on_disk, stuck));
+        let probe = session.hub.subscribe_resumable(Some(on_disk)).unwrap();
+        assert_eq!(probe.snapshot_end, on_disk);
+        let tail = probe.backlog_joined().unwrap();
+        assert_eq!((tail.offset, tail.data.len()), (on_disk, stuck));
+        drop(probe);
+        let log_path = session.handle.bs.output_log_path("s");
+        let log_len = || std::fs::metadata(&log_path).unwrap().len();
+        assert_eq!(log_len(), on_disk);
 
         // The client reads again: it replays `[next, on_disk)` from the log,
-        // then gets the stuck chunk from memory while the write still blocks.
+        // then gets the stuck output from memory while the write still blocks.
         let end = on_disk + stuck as u64;
         let mut next = 0;
         while next < end {
@@ -2020,24 +2013,25 @@ mod tests {
             assert!(payload[8..] == pattern(offset, payload.len() - 8));
             next += (payload.len() - 8) as u64;
         }
-        assert!(!writer.is_finished(), "the log write did not block");
+        assert_eq!(log_len(), on_disk, "the log write did not block");
 
         // The disk catches up: what the pipe got goes to the log file.
-        let log_path = session.handle.bs.output_log_path("s");
         let hub = session.hub.clone();
+        let copy_to = log_path.clone();
         tokio::task::spawn_blocking(move || {
             let mut log = std::fs::OpenOptions::new()
                 .append(true)
-                .open(&log_path)
+                .open(&copy_to)
                 .unwrap();
             let drained = std::thread::spawn(move || {
                 std::io::copy(&mut pipe_reader, &mut log).unwrap();
             });
-            writer.join().unwrap();
+            hub.settle_for_test();
+            // Closes the pipe, so the copy ends.
             hub.replace_log_for_test(Some(
                 std::fs::OpenOptions::new()
                     .append(true)
-                    .open(&log_path)
+                    .open(&copy_to)
                     .unwrap(),
             ));
             drained.join().unwrap();
@@ -2059,6 +2053,7 @@ mod tests {
     async fn a_resumed_attach_replays_the_log_range_then_live_output() {
         let session = TestSession::new("attach-resume", None);
         session.hub.broadcast(&pattern(0, 200_000));
+        session.hub.settle_for_test();
         let (mut client, task) = session.attach(Some(10), 1);
         assert_eq!(next_frame(&mut client).await.0, attach::S_READY);
         session.hub.broadcast(&pattern(200_000, 5));
@@ -2211,12 +2206,14 @@ mod tests {
         finished(task).await;
     }
 
-    /// After a log write failure a fresh attach still works (it needs only
-    /// the backlog); a resume that needs the missing range gets an error.
+    /// While log writes fail, a fresh attach works (it needs only the
+    /// backlog), and so does a resume: the log part from disk, the unwritten
+    /// part from memory.
     #[tokio::test]
-    async fn a_fresh_attach_works_after_a_log_write_failure() {
+    async fn attaches_work_while_log_writes_fail() {
         let session = TestSession::new("attach-log-error", None);
         session.hub.broadcast(b"abc");
+        session.hub.settle_for_test();
         session
             .hub
             .break_log_for_test(&session.handle.bs.output_log_path("s"));
@@ -2227,15 +2224,23 @@ mod tests {
         assert_eq!(tag, attach::S_OUTPUT_OFFSET);
         assert_eq!(&payload[..8], &0u64.to_be_bytes());
         assert_eq!(&payload[8..], b"abcdef");
-        let (mut resumed, resumed_task) = session.attach(Some(0), 1);
+        session.hub.settle_for_test();
+        let (mut resumed, resumed_task) = session.attach(Some(1), 1);
         assert_eq!(next_frame(&mut resumed).await.0, attach::S_READY);
-        let (tag, message) = next_frame(&mut resumed).await;
-        assert_eq!(tag, attach::S_ERROR);
-        assert!(String::from_utf8_lossy(&message).contains("unavailable"));
-        finished(resumed_task).await;
+        let mut got = Vec::new();
+        while got.len() < 5 {
+            let (tag, payload) = next_frame(&mut resumed).await;
+            assert_eq!(tag, attach::S_OUTPUT_OFFSET);
+            let offset = u64::from_be_bytes(payload[..8].try_into().unwrap());
+            assert_eq!(offset, 1 + got.len() as u64);
+            got.extend_from_slice(&payload[8..]);
+        }
+        assert_eq!(got, b"bcdef");
         session.exit(0);
         assert_eq!(next_frame(&mut fresh).await.0, attach::S_EXIT);
+        assert_eq!(next_frame(&mut resumed).await.0, attach::S_EXIT);
         finished(fresh_task).await;
+        finished(resumed_task).await;
     }
 
     /// A view attach starts where the client asked, as a raw one does: from

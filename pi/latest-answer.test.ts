@@ -3,6 +3,7 @@ import {
 	captureTimeAt,
 	emptyTaskScan,
 	formatLatestAnswer,
+loggedLineBytes,
 	parseTaskSlice,
 	scanTaskBoundaries,
 	senderLine,
@@ -231,4 +232,15 @@ assert.match(text(check), /nothing since this Pi session last messaged or adopte
 	});
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	expect(result.stdout).toContain("scenario passed");
+});
+
+test("a lost-output marker counts as the bytes it stands for", () => {
+	const lost = "\x1b_babysit-lost:1000\x1b\\";
+	const line = `ab${lost}cd${lost}`;
+	expect(loggedLineBytes(line, Buffer.byteLength(line) + 1)).toBe(2 + 1000 + 2 + 1000 + 1);
+	expect(loggedLineBytes("\x1b_babysit-skip:42\x1b\\", 99)).toBe(42);
+	expect(loggedLineBytes("plain", 6)).toBe(6);
+	const scan = emptyTaskScan();
+	scanTaskBoundaries(scan, `x${lost}\n`);
+	expect(scan.offset).toBe(1 + 1000 + 1);
 });
