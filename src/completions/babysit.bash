@@ -101,7 +101,7 @@ _babysit() {
 		;;
 	cat)
 		if [[ "$cur" == -* ]]; then
-			COMPREPLY=($(compgen -W "-s --session --offset" -- "$cur"))
+			COMPREPLY=($(compgen -W "-s --session --offset --length --size" -- "$cur"))
 		else
 			COMPREPLY=($(compgen -f -- "$cur"))
 		fi

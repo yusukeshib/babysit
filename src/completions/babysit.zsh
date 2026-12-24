@@ -238,7 +238,9 @@ _babysit() {
                     _arguments \
                         "$__bs_host_spec" \
                         '(-s --session)'{-s,--session}'[Resolve a relative path in this session directory]:session:__babysit_sessions' \
-                        '--offset=[Start at this byte]:bytes:' \
+                        '(--size)--offset=[Start at this byte]:bytes:' \
+                        '(--size)--length=[Print at most this many bytes]:bytes:' \
+                        '(--offset --length)--size[Print the file size instead]' \
                         ':file:_files'
                     ;;
                 digest)

@@ -76,7 +76,7 @@ or any babysit host. `babysit upgrade` refreshes every installed plugin.
 | `status` | Session state and exit code |
 | `log` | Show output; `--tail`, `--grep`, `--follow`, `--since`/`--until` byte ranges, `--skip-json` to elide large JSONL lines (dotted keys match nested members), `--skip-partial` to elide the rest of the line `--since` starts in, `--last-kept` for the last N bytes of kept lines before `--until` |
 | `screenshot` (`shot`) | Render the current screen; `--format plain\|ansi\|json`, `--trim` |
-| `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory; a path naming no file is retried as pi's `read` retries it (e.g. a macOS screenshot name typed with a plain space before `PM`); `--offset BYTES` resumes an interrupted download |
+| `cat` | Print a file on the host (`--host` for another host); `-s ID` resolves a relative path in the session's directory; a path naming no file is retried as pi's `read` retries it (e.g. a macOS screenshot name typed with a plain space before `PM`); `--offset BYTES` resumes an interrupted download, `--length BYTES` stops after that many bytes, and `--size` prints the size; with `--host`, a large file is fetched over several connections at once |
 | `digest` | Print a file's SHA-256 and size (`--host` for another host), found as `cat` finds it, to check a download |
 | `put` | Write stdin to a new file for a session: `put -s ID NAME` writes `~/.babysit/uploads/ID/NAME` ("NAME 2.ext" if taken) and prints its path |
 | `send` | Send text and Enter to stdin (`-n` no Enter; `--json`; `--key` sends at most once per key; `--eof` ends the input, closing a `--no-tty` session's stdin) |
