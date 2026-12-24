@@ -1250,3 +1250,62 @@ async fn an_old_babysit_on_the_childs_host_is_explained() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// `cat --host` fetches a file larger than one block in blocks over several
+/// connections and prints it in order, from `--offset` on; a smaller rest
+/// takes one connection, and so does a remote babysit without `cat --size`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cat_over_ts_fetches_large_files_in_blocks() {
+    let home = short_home("tscat");
+    let seen = fake_serve(&home);
+    // Three 8 MiB blocks, the last one partial.
+    let bytes: Vec<u8> = (0..(16u32 << 20) + 12_345)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(home.join("big.bin"), &bytes).unwrap();
+    let calls = || seen.lock().unwrap().len();
+
+    let before = calls();
+    let whole = cli(&home, &["--host", "ts://box", "cat", "~/big.bin"]).await;
+    assert!(whole.status.success(), "{}", stderr(&whole));
+    assert!(whole.stdout == bytes, "the blocks were not printed in order");
+    // The size, then three blocks.
+    assert_eq!(calls() - before, 4);
+
+    let before = calls();
+    let rest = cli(&home, &["--host", "ts://box", "cat", "--offset", "1000", "~/big.bin"]).await;
+    assert!(rest.status.success(), "{}", stderr(&rest));
+    assert!(rest.stdout == bytes[1000..]);
+    assert_eq!(calls() - before, 4);
+
+    // Less than a block left: one stream.
+    let before = calls();
+    let offset = (bytes.len() - 100).to_string();
+    let tail = cli(&home, &["--host", "ts://box", "cat", "--offset", &offset, "~/big.bin"]).await;
+    assert!(tail.status.success(), "{}", stderr(&tail));
+    assert!(tail.stdout == bytes[bytes.len() - 100..]);
+    assert_eq!(calls() - before, 2);
+
+    // A missing file fails with the remote's message, after the size alone.
+    let missing = cli(&home, &["--host", "ts://box", "cat", "~/missing.bin"]).await;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("missing.bin"), "{}", stderr(&missing));
+
+    // An older remote babysit rejects `--size` as a usage error: one stream.
+    let wrapper = std::fs::read_to_string(home.join("remote-babysit")).unwrap();
+    std::fs::write(
+        home.join("remote-babysit"),
+        wrapper.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --size ] && { echo \"error: unexpected argument '--size'\" >&2; exit 2; }; done\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let before = calls();
+    let old = cli(&home, &["--host", "ts://box", "cat", "~/big.bin"]).await;
+    assert!(old.status.success(), "{}", stderr(&old));
+    assert!(old.stdout == bytes);
+    assert_eq!(calls() - before, 2);
+    let _ = std::fs::remove_dir_all(&home);
+}

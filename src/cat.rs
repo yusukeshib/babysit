@@ -3,6 +3,11 @@
 //! resumes an interrupted download, and `babysit digest` (SHA-256 and size)
 //! checks the result.
 //!
+//! One tailnet connection carries at most its TCP window per round trip
+//! (64 KiB in tailscale-rs's netstack, which has no congestion control to
+//! make a larger window safe), so `cat --host` fetches a large file in
+//! blocks over several connections at once ([`cat_remote`]).
+//!
 //! Clients pass paths that agents wrote, such as a pi `read` call's path.
 //! pi's `read` finds a file whose name differs slightly from what the model
 //! typed (`resolveReadPath` in pi 1.9.0), so a path that pi read must not
@@ -18,9 +23,16 @@ use crate::session;
 
 /// Prints the file at `path` to stdout, from byte `offset` on. A relative
 /// path starts at the working directory of `session` when given, else at the
-/// current directory. A given `session` must exist, whatever the path.
-pub async fn cat(bs: &Babysit, session: Option<String>, offset: u64, path: &str) -> Result<()> {
-    use tokio::io::AsyncSeekExt as _;
+/// current directory. A given `session` must exist, whatever the path. With
+/// `length`, at most that many bytes.
+pub async fn cat(
+    bs: &Babysit,
+    session: Option<String>,
+    offset: u64,
+    length: Option<u64>,
+    path: &str,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let file = locate(bs, session, path).await?;
     let mut f = open_regular(&file).await?;
     if offset > 0 {
@@ -35,12 +47,117 @@ pub async fn cat(bs: &Babysit, session: Option<String>, offset: u64, path: &str)
             .await
             .with_context(|| format!("seeking in {}", file.display()))?;
     }
+    let mut f = f.take(length.unwrap_or(u64::MAX));
     let mut out = tokio::io::stdout();
     tokio::io::copy(&mut f, &mut out)
         .await
         .with_context(|| format!("reading {}", file.display()))?;
     out.flush().await?;
     Ok(())
+}
+
+/// Prints the size in bytes of the file at `path`, found as [`cat`] finds
+/// it (`cat --size`).
+pub async fn size(bs: &Babysit, session: Option<String>, path: &str) -> Result<()> {
+    let file = locate(bs, session, path).await?;
+    let size = open_regular(&file).await?.metadata().await?.len();
+    let mut out = tokio::io::stdout();
+    out.write_all(format!("{size}\n").as_bytes()).await?;
+    out.flush().await?;
+    Ok(())
+}
+
+/// Bytes per block of a parallel `cat --host`.
+const BLOCK: u64 = 8 << 20;
+
+/// Blocks of a parallel `cat --host` in flight at once (connections, and
+/// at most this many blocks held in memory).
+const PARALLEL: usize = 8;
+
+/// `cat --host`: the file at `path` on `host`, from byte `offset` on, to
+/// stdout. Returns the exit code, as a remote call does.
+///
+/// More than one block is fetched as blocks of [`BLOCK`] bytes,
+/// [`PARALLEL`] at a time, each over its own connection (`cat --offset
+/// --length`), and printed in order; the download ends at the size the
+/// file had at the start. After a failed block, what was printed is the
+/// file's start, so `cat --offset` resumes it. A remote babysit without
+/// `cat --size` (older than this one) streams the file over one connection.
+pub async fn cat_remote(
+    bs: &Babysit,
+    host: &str,
+    session: Option<String>,
+    offset: u64,
+    path: &str,
+) -> Result<i32> {
+    use crate::remote;
+    let args = |extra: &[String]| {
+        let mut args = vec!["cat".to_string()];
+        if let Some(session) = &session {
+            args.push(format!("--session={session}"));
+        }
+        args.extend_from_slice(extra);
+        args.push("--".into());
+        args.push(path.into());
+        args
+    };
+    let stream = |offset: u64| {
+        let args = args(&[format!("--offset={offset}")]);
+        async move { remote::proxy(bs, host, &args).await }
+    };
+    let probe = remote::capture(bs, host, &args(&["--size".into()])).await?;
+    let size = match probe.code {
+        0 => String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok(),
+        // A usage error: an older babysit without `--size`.
+        2 => None,
+        code => {
+            let mut err = tokio::io::stderr();
+            err.write_all(&probe.stderr).await?;
+            err.flush().await?;
+            return Ok(code);
+        }
+    };
+    let Some(size) = size else {
+        return stream(offset).await;
+    };
+    // An offset past the end fails there, with the remote's message.
+    if offset > size || size - offset <= BLOCK {
+        return stream(offset).await;
+    }
+
+    let mut blocks = (offset..size).step_by(BLOCK as usize).map(|start| {
+        let length = BLOCK.min(size - start);
+        let args = args(&[format!("--offset={start}"), format!("--length={length}")]);
+        let (bs, host) = (bs.clone(), host.to_string());
+        tokio::spawn(async move {
+            let output = remote::capture_unbounded(&bs, &host, &args).await;
+            (length, output)
+        })
+    });
+    let mut pending: std::collections::VecDeque<_> = blocks.by_ref().take(PARALLEL).collect();
+    let mut out = tokio::io::stdout();
+    while let Some(block) = pending.pop_front() {
+        let (length, output) = block.await?;
+        let output = output?;
+        if output.code != 0 {
+            out.flush().await?;
+            let mut err = tokio::io::stderr();
+            err.write_all(&output.stderr).await?;
+            err.flush().await?;
+            return Ok(output.code);
+        }
+        if output.stdout.len() as u64 != length {
+            out.flush().await?;
+            bail!("{path} on {host} changed during the download (it shrank)");
+        }
+        out.write_all(&output.stdout).await?;
+        pending.extend(blocks.next());
+    }
+    out.flush().await?;
+    Ok(0)
 }
 
 /// Prints the SHA-256 and size of the file at `path`, found as [`cat`]

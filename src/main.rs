@@ -303,6 +303,16 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
                 }
                 std::process::exit(code);
             }
+            cli::Command::Cat {
+                session,
+                offset,
+                length: None,
+                size: false,
+                path,
+            } => {
+                let code = babysit::cat::cat_remote(&bs, &host, session, offset, &path).await?;
+                std::process::exit(code);
+            }
             _ => {
                 let args = remote::strip_host_args(&raw[1..])?;
                 let code = remote::proxy(&bs, &host, &args).await?;
@@ -495,8 +505,16 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
         cli::Command::Cat {
             session,
             offset,
+            length,
+            size,
             path,
-        } => babysit::cat::cat(&bs, session, offset, &path).await,
+        } => {
+            if size {
+                babysit::cat::size(&bs, session, &path).await
+            } else {
+                babysit::cat::cat(&bs, session, offset, length, &path).await
+            }
+        }
         cli::Command::Digest {
             session,
             json,

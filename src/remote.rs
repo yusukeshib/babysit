@@ -325,6 +325,16 @@ async fn within_capture_timeout(
     }
 }
 
+/// Run `babysit <args>` on `host` without stdin and collect its output, with
+/// no time limit (for a call that may move many bytes, as a `cat` block).
+pub async fn capture_unbounded(
+    bs: &Babysit,
+    host: &str,
+    args: &[String],
+) -> Result<RemoteOutput> {
+    capture_output(bs, host, args).await
+}
+
 async fn capture_output(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

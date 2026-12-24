@@ -142,6 +142,19 @@ fn cat_offset_resumes_and_digest_checks_the_download() {
     )));
     assert_eq!(got, bytes);
 
+    // `--length` bounds a range; one running past the end stops there.
+    assert_eq!(
+        ok(&cli_in(&root, &root, &["cat", "--offset", "10", "--length", "5", path])),
+        &bytes[10..15]
+    );
+    assert_eq!(
+        ok(&cli_in(&root, &root, &["cat", "--offset", "99998", "--length", "9", path])),
+        &bytes[99_998..]
+    );
+    // `--size`: the size, of the file found as `cat` finds it.
+    assert_eq!(ok(&cli_in(&root, &root, &["cat", "--size", "~/data.bin"])), b"100000\n");
+    assert!(!cli_in(&root, &root, &["cat", "--size", root.to_str().unwrap()]).status.success());
+
     // The file's size: nothing left. Past it: an error, not an empty file.
     assert!(ok(&cli_in(&root, &root, &["cat", "--offset", "100000", path])).is_empty());
     let past = cli_in(&root, &root, &["cat", "--offset", "100001", path]);

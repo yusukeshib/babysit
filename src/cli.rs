@@ -508,6 +508,12 @@ pub enum Command {
     ///
     ///   babysit --host ts://A cat --offset "$(wc -c < f)" PATH >> f
     ///   babysit --host ts://A digest PATH   # compare with `babysit digest f`
+    ///
+    /// With `--host`, a large file is fetched in blocks over several
+    /// connections at once (one connection's throughput is bounded by its
+    /// round-trip time), and printed in order: what arrived before an error
+    /// is still the file's start, so `--offset` resumes it as above. The
+    /// download ends at the size the file had when it started.
     Cat {
         /// Resolve a relative PATH against this session's working directory
         #[arg(short = 's', long = "session", value_name = "ID")]
@@ -516,6 +522,12 @@ pub enum Command {
         /// the file's size prints nothing; one past its end is an error.
         #[arg(long, value_name = "BYTES", default_value_t = 0)]
         offset: u64,
+        /// Print at most this many bytes (fewer where the file ends first)
+        #[arg(long, value_name = "BYTES")]
+        length: Option<u64>,
+        /// Print the file's size in bytes instead of its contents
+        #[arg(long, conflicts_with_all = ["offset", "length"])]
+        size: bool,
         /// The file to print
         path: String,
     },
