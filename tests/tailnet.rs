@@ -1268,12 +1268,19 @@ async fn cat_over_ts_fetches_large_files_in_blocks() {
     let before = calls();
     let whole = cli(&home, &["--host", "ts://box", "cat", "~/big.bin"]).await;
     assert!(whole.status.success(), "{}", stderr(&whole));
-    assert!(whole.stdout == bytes, "the blocks were not printed in order");
+    assert!(
+        whole.stdout == bytes,
+        "the blocks were not printed in order"
+    );
     // The size, then three blocks.
     assert_eq!(calls() - before, 4);
 
     let before = calls();
-    let rest = cli(&home, &["--host", "ts://box", "cat", "--offset", "1000", "~/big.bin"]).await;
+    let rest = cli(
+        &home,
+        &["--host", "ts://box", "cat", "--offset", "1000", "~/big.bin"],
+    )
+    .await;
     assert!(rest.status.success(), "{}", stderr(&rest));
     assert!(rest.stdout == bytes[1000..]);
     assert_eq!(calls() - before, 4);
@@ -1281,7 +1288,18 @@ async fn cat_over_ts_fetches_large_files_in_blocks() {
     // Less than a block left: one stream.
     let before = calls();
     let offset = (bytes.len() - 100).to_string();
-    let tail = cli(&home, &["--host", "ts://box", "cat", "--offset", &offset, "~/big.bin"]).await;
+    let tail = cli(
+        &home,
+        &[
+            "--host",
+            "ts://box",
+            "cat",
+            "--offset",
+            &offset,
+            "~/big.bin",
+        ],
+    )
+    .await;
     assert!(tail.status.success(), "{}", stderr(&tail));
     assert!(tail.stdout == bytes[bytes.len() - 100..]);
     assert_eq!(calls() - before, 2);
@@ -1289,7 +1307,11 @@ async fn cat_over_ts_fetches_large_files_in_blocks() {
     // A missing file fails with the remote's message, after the size alone.
     let missing = cli(&home, &["--host", "ts://box", "cat", "~/missing.bin"]).await;
     assert_eq!(missing.status.code(), Some(1));
-    assert!(stderr(&missing).contains("missing.bin"), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("missing.bin"),
+        "{}",
+        stderr(&missing)
+    );
 
     // An older remote babysit rejects `--size` as a usage error: one stream.
     let wrapper = std::fs::read_to_string(home.join("remote-babysit")).unwrap();

@@ -327,11 +327,7 @@ async fn within_capture_timeout(
 
 /// Run `babysit <args>` on `host` without stdin and collect its output, with
 /// no time limit (for a call that may move many bytes, as a `cat` block).
-pub async fn capture_unbounded(
-    bs: &Babysit,
-    host: &str,
-    args: &[String],
-) -> Result<RemoteOutput> {
+pub async fn capture_unbounded(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
     capture_output(bs, host, args).await
 }
 
