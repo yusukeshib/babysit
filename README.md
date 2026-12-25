@@ -49,6 +49,12 @@ The install script drops a prebuilt binary in `~/.local/bin` (override with
 `BABYSIT_INSTALL_DIR`, pin with `BABYSIT_VERSION`). `babysit upgrade`
 self-updates cargo/binary installs; Nix installs are managed by Nix.
 
+The prebuilt macOS binaries are signed with a Developer ID (identifier
+`dev.yusukeshib.babysit.cli`), so macOS privacy permissions granted to them
+(Full Disk Access, Accessibility, Screen Recording) survive upgrades. Builds
+from source carry only an ad-hoc signature, and macOS asks again after every
+rebuild.
+
 Run without installing: `nix run github:yusukeshib/babysit -- -- make local-ci`.
 
 ### Agent plugins
