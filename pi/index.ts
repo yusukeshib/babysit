@@ -245,6 +245,19 @@ function terminateCliChildren(): void {
 	for (const child of cliChildren) terminateCliChild(child);
 }
 
+/**
+ * Most characters of one CLI stream (stdout or stderr) kept in memory. A
+ * JavaScript string cannot grow past about 2^29 characters, and appending to
+ * one at that limit throws inside the stream callback, which ends pi (a
+ * subagent's log can be a gigabyte). Readers of large logs read them in
+ * bounded ranges (readLogChunks); a stream past this cap is an error result.
+ * Override (tests): $PI_BABYSIT_CLI_STREAM_MAX_CHARS.
+ */
+export const CLI_STREAM_MAX_CHARS = (() => {
+	const value = Number(process.env.PI_BABYSIT_CLI_STREAM_MAX_CHARS);
+	return Number.isSafeInteger(value) && value > 0 ? value : 128 * 1024 * 1024;
+})();
+
 // Async, NON-BLOCKING spawn. Using spawnSync here would block Node's event
 // loop (and thus freeze the whole TUI) for the entire duration of the child —
 // which for `babysit wait` can be minutes or forever. A streamed async spawn
@@ -313,11 +326,24 @@ function bs(
 			? (opts.maxStdoutBytes ?? 32_000)
 			: undefined;
 		let truncated = false;
+		let overflow: "stdout" | "stderr" | undefined;
+		const overflowed = (stream: "stdout" | "stderr") => {
+			if (overflow) return;
+			overflow = stream;
+			stdout = "";
+			stderr = "";
+			terminateCliChild(child);
+		};
 		// Decode across chunk boundaries: decoding each pipe chunk on its own
 		// splits a multibyte character that straddles two chunks into U+FFFD.
 		child.stdout?.setEncoding("utf8");
 		child.stderr?.setEncoding("utf8");
 		child.stdout?.on("data", (d: string) => {
+			if (overflow) return;
+			if (stdoutBound === undefined && stdout.length + d.length > CLI_STREAM_MAX_CHARS) {
+				overflowed("stdout");
+				return;
+			}
 			stdout += d;
 			// Drain output but bound log/screen memory even for a huge single line.
 			if (stdoutBound !== undefined && Buffer.byteLength(stdout) > stdoutBound) {
@@ -326,6 +352,11 @@ function bs(
 			}
 		});
 		child.stderr?.on("data", (d: string) => {
+			if (overflow) return;
+			if (stderr.length + d.length > CLI_STREAM_MAX_CHARS) {
+				overflowed("stderr");
+				return;
+			}
 			stderr += d;
 		});
 		child.on("error", (e) => {
@@ -345,6 +376,14 @@ function bs(
 			settle({ stdout, stderr: stderr || "aborted", code: code ?? 130 });
 		});
 		child.on("close", (code) => {
+			if (overflow) {
+				settle({
+					stdout: "",
+					stderr: `babysit ${args.join(" ").slice(0, 200)}: its ${overflow} passed ${CLI_STREAM_MAX_CHARS} characters, more than pi keeps in memory; the read was stopped`,
+					code: 1,
+				});
+				return;
+			}
 			settle({ stdout, stderr, code: code ?? 1, ...(truncated ? { truncated } : {}) });
 		});
 	});
@@ -1847,12 +1886,29 @@ export function rpcResponsePattern(rpcId: string): string {
 }
 
 /**
- * Raw log bytes of a session from byte `since`, through babysit on the
- * session's host. `end` is the log offset just past `bytes`. `until` ends the
- * read after the line holding byte `until - 1`; `skipJson` (babysit
+ * Log bytes one babysit `log` read asks for at most. A subagent's RPC log can
+ * reach gigabytes (every tool result is in it), more than one JavaScript
+ * string holds (CLI_STREAM_MAX_CHARS), so a long range is read in ranges of
+ * this size, each ending at a line end. Override: $PI_BABYSIT_LOG_CHUNK_BYTES.
+ */
+const LOG_CHUNK_BYTES = (() => {
+	const value = Number(process.env.PI_BABYSIT_LOG_CHUNK_BYTES);
+	return Number.isSafeInteger(value) && value > 0 ? value : 8 * 1024 * 1024;
+})();
+
+/**
+ * Most bytes a read that returns a whole range (readLogFrom) collects. Readers
+ * of a range that can be large fold it chunk by chunk (readLogChunks) instead.
+ */
+const LOG_RANGE_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * One babysit `log` read of a session from byte `since`, through babysit on
+ * the session's host. `end` is the log offset just past `bytes`. `until` ends
+ * the read after the line holding byte `until - 1`; `skipJson` (babysit
  * `--skip-json` rules) replaces matching complete lines by length markers.
  */
-async function readLogFrom(
+async function readLogOnce(
 	id: string,
 	since: number,
 	opts: { until?: number; skipJson?: readonly string[] } = {},
@@ -1865,6 +1921,64 @@ async function readLogFrom(
 	const parsed = JSON.parse(r.stdout) as { text?: string; offset?: number; done?: boolean };
 	const bytes = Buffer.from(parsed.text ?? "", "utf8");
 	return { bytes, end: Number(parsed.offset ?? since + bytes.length), done: parsed.done === true };
+}
+
+/**
+ * Read a session's log from `since` to `until` (else to its current end) in
+ * ranges of LOG_CHUNK_BYTES, handing each to `onChunk` with the offsets it
+ * spans. Every range but the last ends at a line end (babysit `--until`), so
+ * a line is never split between two calls. `onChunk` returns false to stop,
+ * or the offset to read on from when it consumed less than the range (a
+ * scanner that keeps an incomplete line for later); otherwise the next read
+ * starts at `end`. The result is the offset after the last range read and
+ * whether the session had finished (nothing follows).
+ */
+export async function readLogChunks(
+	id: string,
+	since: number,
+	opts: { until?: number; skipJson?: readonly string[] },
+	onChunk: (bytes: Buffer, start: number, end: number) => number | boolean | void,
+	read: typeof readLogOnce = readLogOnce,
+	chunkBytes = LOG_CHUNK_BYTES,
+): Promise<{ end: number; done: boolean }> {
+	let start = Math.max(0, since);
+	for (;;) {
+		const limit = opts.until === undefined ? start + chunkBytes : Math.min(opts.until, start + chunkBytes);
+		const chunk = await read(id, start, { until: limit, skipJson: opts.skipJson });
+		// Nothing new: the previous range ended exactly at the log end.
+		if (chunk.bytes.length === 0 && chunk.end === start && start > Math.max(0, since)) return { end: chunk.end, done: chunk.done };
+		const next = onChunk(chunk.bytes, start, chunk.end);
+		if (next === false) return { end: chunk.end, done: chunk.done };
+		const resume = typeof next === "number" ? next : chunk.end;
+		// A read that stopped before its limit reached the log end, and one that
+		// moved nothing forward has nothing more to give.
+		if (chunk.end < limit || resume <= start || (opts.until !== undefined && resume >= opts.until)) {
+			return { end: chunk.end, done: chunk.done };
+		}
+		start = resume;
+	}
+}
+
+/**
+ * Raw log bytes of a session from byte `since` to `until` (else to its end),
+ * collected into one buffer: only for ranges known to be small. A range
+ * larger than LOG_RANGE_MAX_BYTES is an error, never a pi crash.
+ */
+async function readLogFrom(
+	id: string,
+	since: number,
+	opts: { until?: number; skipJson?: readonly string[] } = {},
+): Promise<{ bytes: Buffer; end: number; done: boolean }> {
+	const parts: Buffer[] = [];
+	let size = 0;
+	const result = await readLogChunks(id, since, opts, (bytes) => {
+		size += bytes.length;
+		if (size > LOG_RANGE_MAX_BYTES) {
+			throw new Error(`log range from ${since} of ${id} is larger than ${LOG_RANGE_MAX_BYTES} bytes`);
+		}
+		parts.push(bytes);
+	});
+	return { bytes: Buffer.concat(parts), ...result };
 }
 
 /**
@@ -1912,9 +2026,14 @@ async function readLogWindowFrom(
 	since: number,
 	maxBytes = RPC_RESPONSE_WINDOW_MAX_BYTES,
 ): Promise<{ bytes: Buffer; offset: number }> {
-	const { bytes, end } = await readLogFrom(id, since);
-	const kept = bytes.length > maxBytes ? bytes.subarray(bytes.length - maxBytes) : bytes;
-	return { bytes: kept, offset: end - kept.length };
+	// Read in chunks and keep only the newest window: the range can be the whole
+	// history of a long-lived agent.
+	let window = Buffer.alloc(0);
+	const { end } = await readLogChunks(id, since, {}, (bytes) => {
+		const joined = window.length ? Buffer.concat([window, bytes]) : bytes;
+		window = joined.length > maxBytes ? Buffer.from(joined.subarray(joined.length - maxBytes)) : joined;
+	});
+	return { bytes: window, offset: end - window.length };
 }
 
 /** The response to `sent` (a sendRpc result) for `command`. */
@@ -3085,10 +3204,18 @@ async function ensureTaskProgress(id: string, state?: string, atLeast?: number):
 	if (!cached.reading) {
 		cached.reading = (async () => {
 			try {
-				const read = await readLogFrom(id, cached.offset);
-				if (taskProgressCache.get(id) !== cached || cached.follower) return;
-				const statusDue = feedTaskProgress(cached, read.bytes);
-				cached.offset = read.end;
+				// Fed chunk by chunk: the range from the task start can be gigabytes.
+				let statusDue = false;
+				let stale = false;
+				const read = await readLogChunks(id, cached.offset, {}, (bytes, _start, end) => {
+					if (taskProgressCache.get(id) !== cached || cached.follower) {
+						stale = true;
+						return false;
+					}
+					if (feedTaskProgress(cached, bytes)) statusDue = true;
+					cached.offset = end;
+				});
+				if (stale || taskProgressCache.get(id) !== cached || cached.follower) return;
 				cached.caughtUp = true;
 				cached.complete = read.done;
 				if (!read.done && !finished) {
@@ -3259,18 +3386,47 @@ export function parseTaskSlice(
 	bytes: Buffer,
 	start: number,
 ): { progress: Progress; settle?: { start: number; end: number } } {
+	const parser = taskSliceParser();
+	parser.feed(bytes, start);
+	return parser.finish();
+}
+
+/**
+ * parseTaskSlice fed in pieces: `feed` takes consecutive log bytes read from
+ * offset `start` (a line split between two pieces is joined), `finish` parses
+ * a last line without an LF and returns the result.
+ */
+export function taskSliceParser(): {
+	feed(bytes: Buffer, start: number): void;
+	finish(): { progress: Progress; settle?: { start: number; end: number } };
+} {
 	const progress = emptyProgress();
 	let settle: { start: number; end: number } | undefined;
-	let lineStart = 0;
-	while (lineStart < bytes.length) {
-		const newline = bytes.indexOf(0x0a, lineStart);
-		const end = newline < 0 ? bytes.length : newline + 1;
+	let pending = Buffer.alloc(0);
+	let pendingStart = 0;
+	const parseLine = (line: Buffer, lineStart: number, lineEnd: number) => {
 		const wasSettled = progress.taskSettled;
-		parseEventLine(progress, bytes.subarray(lineStart, newline < 0 ? end : newline).toString("utf8"));
-		if (!wasSettled && progress.taskSettled) settle = { start: start + lineStart, end: start + end };
-		lineStart = end;
-	}
-	return { progress: updateProgressState(progress), settle };
+		parseEventLine(progress, line.toString("utf8"));
+		if (!wasSettled && progress.taskSettled) settle = { start: lineStart, end: lineEnd };
+	};
+	return {
+		feed(bytes, start) {
+			const data = pending.length ? Buffer.concat([pending, bytes]) : bytes;
+			const base = pending.length ? pendingStart : start;
+			let lineStart = 0;
+			for (let newline = data.indexOf(0x0a); newline >= 0; newline = data.indexOf(0x0a, lineStart)) {
+				parseLine(data.subarray(lineStart, newline), base + lineStart, base + newline + 1);
+				lineStart = newline + 1;
+			}
+			pending = Buffer.from(data.subarray(lineStart));
+			pendingStart = base + lineStart;
+		},
+		finish() {
+			if (pending.length) parseLine(pending, pendingStart, pendingStart + pending.length);
+			pending = Buffer.alloc(0);
+			return { progress: updateProgressState(progress), settle };
+		},
+	};
 }
 
 /** Capture time (epoch ms) of log byte `offset` among babysit `log --timestamps` rows `[start, length, ms]`. */
@@ -3353,8 +3509,12 @@ async function settledTaskAt(id: string, cached: LatestTaskCache, start: number,
 	if (checked === UNSETTLED_FINAL) return undefined;
 	// The latest task cannot have settled without a settle after its start.
 	if (until === undefined && (cached.scan.lastSettle <= start || checked === cached.scan.lastSettle)) return undefined;
-	const read = await readLogFrom(id, start, until === undefined ? {} : { until });
-	const { progress, settle } = parseTaskSlice(read.bytes, start);
+	// Parsed chunk by chunk: one task of a long-lived agent can span gigabytes.
+	const parser = taskSliceParser();
+	await readLogChunks(id, start, until === undefined ? {} : { until }, (bytes, chunkStart) => {
+		parser.feed(bytes, chunkStart);
+	});
+	const { progress, settle } = parser.finish();
 	if (!settle) {
 		cached.unsettled.set(start, until === undefined ? cached.scan.lastSettle : UNSETTLED_FINAL);
 		return undefined;
@@ -3383,13 +3543,22 @@ function latestTaskOf(id: string): Promise<LatestTaskState> {
 	}
 	const entry = cached;
 	const result = entry.tail.then(async () => {
-		const read = await readLogFrom(id, entry.scan.offset, { skipJson: TASK_SCAN_SKIP_JSON });
-		if (read.end < entry.scan.offset) {
+		// Scanned chunk by chunk from where the scan stopped (a line start), so
+		// a gigabyte log is never one read.
+		let replaced = false;
+		await readLogChunks(id, entry.scan.offset, { skipJson: TASK_SCAN_SKIP_JSON }, (bytes, start, end) => {
+			if (end < start) {
+				replaced = true;
+				return false;
+			}
+			scanTaskBoundaries(entry.scan, bytes.toString("utf8"));
+			return entry.scan.offset;
+		});
+		if (replaced) {
 			// The log is shorter than what was scanned: it was replaced; start over.
 			if (latestTaskCache.get(id) === entry) latestTaskCache.delete(id);
 			return latestTaskOf(id);
 		}
-		scanTaskBoundaries(entry.scan, read.bytes.toString("utf8"));
 		const starts = entry.scan.starts;
 		for (const start of entry.settled.keys()) if (!starts.includes(start)) entry.settled.delete(start);
 		for (const start of entry.unsettled.keys()) if (!starts.includes(start)) entry.unsettled.delete(start);
