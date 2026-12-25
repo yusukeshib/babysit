@@ -87,6 +87,63 @@ jobs:
         run: cross build --release --target ${{ matrix.target }}
       - name: Rename binary
         run: cp target/${{ matrix.target }}/release/babysit ${{ matrix.asset }}
+      # macOS privacy permissions (Full Disk Access, Accessibility, Screen
+      # Recording) are keyed to the binary's designated requirement. The
+      # linker's ad-hoc signature makes that the cdhash, which changes with
+      # every build, so each upgrade silently drops the permissions. A
+      # Developer ID signature with a fixed identifier makes it "this
+      # identifier, signed by this team", which stays the same across
+      # releases. Never ship an unsigned macOS binary: this step fails
+      # without the certificate.
+      - name: Sign with Developer ID (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          ASSET: ${{ matrix.asset }}
+          IDENTIFIER: dev.yusukeshib.babysit.cli
+          TEAM_ID: 4TZUUASNPN
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERTIFICATE" ] || [ -z "$MACOS_CERTIFICATE_PASSWORD" ]; then
+            echo "::error::MACOS_CERTIFICATE and MACOS_CERTIFICATE_PASSWORD must be set to sign the macOS binary"
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          (umask 077 && printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12")
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -f pkcs12 \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          # The Developer ID intermediate, in case the .p12 lacks it.
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" \
+            https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" >/dev/null 2>&1 || true
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" |
+            awk -v team="($TEAM_ID)" 'index($0, "\"Developer ID Application:") && index($0, team) { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE has no valid \"Developer ID Application: ... ($TEAM_ID)\" identity"
+            exit 1
+          fi
+          codesign --force --timestamp --identifier "$IDENTIFIER" \
+            --sign "$identity" --keychain "$keychain" "$ASSET"
+          codesign --verify --strict --verbose=2 "$ASSET"
+          requirement=$(codesign -d -r- "$ASSET" 2>&1)
+          echo "$requirement"
+          case "$requirement" in
+            *"identifier \"$IDENTIFIER\""*"certificate leaf[subject.OU] = \"$TEAM_ID\""*) ;;
+            *) echo "::error::unexpected designated requirement"; exit 1 ;;
+          esac
+          ./"$ASSET" --version
+      - name: Remove signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
       - name: Generate SHA256 checksum
         run: |
           if [[ "$RUNNER_OS" == "macOS" ]]; then
