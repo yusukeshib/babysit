@@ -64,6 +64,8 @@ struct Shared {
     self_node: Mutex<Option<NodeInfo>>,
     /// Whether control answers this node's own lookup (see `health_check`).
     control: Mutex<ControlLookups>,
+    /// This machine's sessions, for `babysit events`.
+    feed: crate::feed::Feed,
 }
 
 impl Shared {
@@ -191,6 +193,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         connect_timeouts: ConnectTimeouts::new(started, CONNECT_TIMEOUT_REBUILD_WINDOW),
         self_node: Mutex::new(None),
         control: Mutex::new(ControlLookups::default()),
+        feed: crate::feed::Feed::new(),
     });
 
     let listener = bind_local(&socket)?;
@@ -215,11 +218,17 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         }
     });
 
+    let feed = tokio::spawn({
+        let (bs, shared) = (bs.clone(), shared.clone());
+        async move { shared.feed.run(&bs, log).await }
+    });
+
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+    feed.abort();
     unspill.abort();
     supervisor.abort();
     local.abort();
@@ -1224,6 +1233,20 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
                 None => Err("the tailnet node is restarting; try again".into()),
             };
             frame::write_line(&mut stream, &hosts).await
+        }
+        LocalRequest::Events(request) => {
+            let refused = shared.feed.refuses(&request);
+            let reply = ExecReply {
+                ok: refused.is_none(),
+                error: refused,
+            };
+            frame::write_line(&mut stream, &reply).await?;
+            if !reply.ok {
+                return Ok(());
+            }
+            // An error here is the client going away.
+            let _ = shared.feed.serve(stream, &request).await;
+            Ok(())
         }
         LocalRequest::Exec { peer } => {
             let Some(dialed) = unless_closed(&stream, dial(shared, &peer)).await else {

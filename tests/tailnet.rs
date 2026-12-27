@@ -47,6 +47,15 @@ fn fake_serve_to(home: &Path, remote: &Path) -> Arc<Mutex<Vec<String>>> {
             tokio::spawn(async move {
                 let line = frame::read_line(&mut stream).await.unwrap().unwrap();
                 let peer = match serde_json::from_str(&line).unwrap() {
+                    // Refused as by a serve of another version: the client scans itself.
+                    LocalRequest::Events(_) => {
+                        let reply = ExecReply {
+                            ok: false,
+                            error: None,
+                        };
+                        frame::write_line(&mut stream, &reply).await.unwrap();
+                        return;
+                    }
                     LocalRequest::Exec { peer } => peer,
                     LocalRequest::Hosts => {
                         let hosts: Result<Vec<Host>, String> = Ok(vec![

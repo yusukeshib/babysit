@@ -12,14 +12,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::DirEntryExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const EVENTS_PROTOCOL: u32 = 1;
 
 #[derive(Deserialize)]
-struct SyncRequest {
-    sync: u64,
+pub(crate) struct SyncRequest {
+    pub(crate) sync: u64,
 }
 
 impl Babysit {
@@ -41,13 +42,28 @@ impl Babysit {
         let mut output = tokio::io::stdout();
         emit(&mut output, json!({"type": "hello", "protocol": EVENTS_PROTOCOL, "version": env!("CARGO_PKG_VERSION")})).await?;
 
-        let (mut registry, mut sessions, _) = Registry::new(filter.clone())
+        // serve keeps every session in memory, so its answer does not take
+        // longer the more finished sessions there are.
+        #[cfg(feature = "tailnet")]
+        if period >= crate::feed::SCAN_INTERVAL {
+            let request = crate::feed::EventsRequest::new(filter, recent, cmd_max, period);
+            if let Ok(stream) = crate::feed::subscribe(self, request).await {
+                return crate::feed::relay(stream, &mut input, &mut output).await;
+            }
+        }
+
+        let (mut registry, sessions, _) = Registry::new(filter.clone())
             .recent(recent)
             .scan(self, true)
             .await?;
-        for session in &mut sessions {
-            session.truncate_cmd(cmd_max);
-        }
+        let sessions: Vec<SessionInfo> = sessions
+            .into_iter()
+            .map(|session| {
+                let mut session = Arc::unwrap_or_clone(session);
+                session.truncate_cmd(cmd_max);
+                session
+            })
+            .collect();
         emit(
             &mut output,
             json!({"type": "snapshot", "sessions": sessions}),
@@ -81,7 +97,8 @@ impl Babysit {
             // change made before the request, marked or not.
             let (next, changed, removed) = registry.scan(self, sync.is_some()).await?;
             registry = next;
-            for mut session in changed {
+            for session in changed {
+                let mut session = Arc::unwrap_or_clone(session);
                 session.truncate_cmd(cmd_max);
                 emit(&mut output, json!({"type": "changed", "session": session})).await?;
             }
@@ -130,7 +147,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// snapshot and later changes leave them out until they become recent. A
 /// reported session stays reported after it ages out, so the client keeps
 /// getting its changes and its removal.
-struct Registry {
+pub(crate) struct Registry {
     sessions: HashMap<String, CachedSession>,
     /// Sessions outside `filter`.
     excluded: HashMap<String, Excluded>,
@@ -180,7 +197,8 @@ struct CachedSession {
     /// Inode of the session directory.
     dir: u64,
     files: Stamps,
-    info: SessionInfo,
+    /// Shared with the rows serve keeps (see `feed`).
+    info: Arc<SessionInfo>,
     last_change: DateTime<Utc>,
     /// The worker of an unfinished session: its pid and, if recorded, its
     /// start time (see [`session::is_worker_alive`]).
@@ -239,7 +257,7 @@ fn listing_stamp(dir: &Path) -> Option<(FileStamp, bool)> {
 
 #[derive(Default)]
 struct Changes {
-    changed: Vec<(DateTime<Utc>, SessionInfo)>,
+    changed: Vec<(DateTime<Utc>, Arc<SessionInfo>)>,
     removed: Vec<String>,
 }
 
@@ -286,7 +304,11 @@ impl Registry {
     /// Bring the registry up to date. `sync` re-checks every session in
     /// scope, so that the result covers any change made before the call,
     /// marked or not, as the first scan always does.
-    async fn scan(self, bs: &Babysit, sync: bool) -> Result<(Self, Vec<SessionInfo>, Vec<String>)> {
+    pub(crate) async fn scan(
+        self,
+        bs: &Babysit,
+        sync: bool,
+    ) -> Result<(Self, Vec<Arc<SessionInfo>>, Vec<String>)> {
         // Batch filesystem work instead of dispatching each operation to the
         // blocking pool separately.
         let bs = bs.clone();
@@ -297,7 +319,7 @@ impl Registry {
         mut self,
         bs: &Babysit,
         sync: bool,
-    ) -> Result<(Self, Vec<SessionInfo>, Vec<String>)> {
+    ) -> Result<(Self, Vec<Arc<SessionInfo>>, Vec<String>)> {
         self.generation += 1;
         self.cutoff = self.recent.map(|window| Utc::now() - window);
         // Read the markers before any session: a note written after this
@@ -516,7 +538,7 @@ impl Registry {
                     }
                 }
                 if changed {
-                    old.info.set_alive(alive, old.activity);
+                    Arc::make_mut(&mut old.info).set_alive(alive, old.activity);
                     old.reported = true;
                     changes.changed.push((old.last_change, old.info.clone()));
                 }
@@ -553,7 +575,7 @@ impl Registry {
             if let Some(old) = previous
                 && old.reported
             {
-                changes.removed.push(old.info.id);
+                changes.removed.push(old.info.id.clone());
             }
             match (meta, files[0]) {
                 // Stamp taken before the read: a concurrent rewrite only
@@ -617,7 +639,14 @@ impl Registry {
         };
         let last_change = status.last_change;
         let recent = self.is_recent(status.state.is_terminal(), last_change);
-        let info = SessionInfo::from_parts(meta, status, worker_alive, note, title, activity);
+        let info = Arc::new(SessionInfo::from_parts(
+            meta,
+            status,
+            worker_alive,
+            note,
+            title,
+            activity,
+        ));
         let was_reported = previous.as_ref().is_some_and(|old| old.reported);
         let reported = was_reported || recent;
         if reported && (!was_reported || previous.as_ref().is_none_or(|old| old.info != info)) {
@@ -658,7 +687,10 @@ fn read_activity(
     }
 }
 
-async fn emit(output: &mut (impl AsyncWrite + Unpin), event: serde_json::Value) -> Result<()> {
+pub(crate) async fn emit(
+    output: &mut (impl AsyncWrite + Unpin),
+    event: serde_json::Value,
+) -> Result<()> {
     let mut bytes = serde_json::to_vec(&event)?;
     bytes.push(b'\n');
     output.write_all(&bytes).await?;
@@ -909,7 +941,7 @@ mod tests {
         Ok(())
     }
 
-    fn ids(sessions: &[SessionInfo]) -> Vec<&str> {
+    fn ids(sessions: &[Arc<SessionInfo>]) -> Vec<&str> {
         let mut ids: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
         ids.sort();
         ids
@@ -1150,7 +1182,7 @@ mod tests {
         session::write_activity(&bs, "live", Activity::Idle).await?;
         session::write_activity(&bs, "done", Activity::Busy).await?;
         let (mut registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
-        let activity = |sessions: &[SessionInfo], id: &str| {
+        let activity = |sessions: &[Arc<SessionInfo>], id: &str| {
             sessions.iter().find(|s| s.id == id).unwrap().activity
         };
         assert_eq!(activity(&snapshot, "live"), Some(Activity::Idle));
@@ -1159,9 +1191,9 @@ mod tests {
         assert_eq!(activity(&snapshot, "done"), None);
         assert_eq!(registry.counters.reads, 4 + 1 + 4);
         // Absent from the JSON, not null.
-        let done = serde_json::to_value(snapshot.iter().find(|s| s.id == "done").unwrap())?;
+        let done = serde_json::to_value(&**snapshot.iter().find(|s| s.id == "done").unwrap())?;
         assert!(done.get("activity").is_none(), "{done}");
-        let live = serde_json::to_value(snapshot.iter().find(|s| s.id == "live").unwrap())?;
+        let live = serde_json::to_value(&**snapshot.iter().find(|s| s.id == "live").unwrap())?;
         assert_eq!(live["activity"], "idle");
 
         // Set, replaced and cleared on a live session, without marking the
@@ -1339,7 +1371,7 @@ mod tests {
         let listed = bs.list_sessions().await?;
         assert_eq!(ListCache::load(&bs).len(), 2);
         let (registry, snapshot, _) = Registry::default().scan(&bs, true).await?;
-        assert_eq!(snapshot, listed);
+        assert!(snapshot.iter().map(|info| &**info).eq(&listed));
         let a = snapshot.iter().find(|s| s.id == "a").unwrap();
         assert_eq!(a.title.as_deref(), Some("cached title"));
         assert_eq!(
