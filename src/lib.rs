@@ -19,6 +19,8 @@ pub mod cli;
 pub mod control;
 mod events;
 pub mod exe;
+#[cfg(feature = "tailnet")]
+mod feed;
 pub mod host;
 mod logfile;
 mod memlimit;

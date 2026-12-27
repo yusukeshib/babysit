@@ -97,6 +97,9 @@ pub enum LocalRequest {
     Status,
     /// List the babysit nodes this node would accept (same user, untagged).
     Hosts,
+    /// Stream this machine's sessions (see `feed`). After an [`ExecReply`],
+    /// the socket carries the lines of `babysit events` that follow `hello`.
+    Events(crate::feed::EventsRequest),
 }
 
 /// A babysit node on the tailnet, as reported by [`LocalRequest::Hosts`].
