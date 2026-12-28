@@ -1325,6 +1325,30 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_initiation_is_answered_once() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+
+        // A has no confirmed path to B, so its initiation travels both directly and through a
+        // relay, and arrives twice.
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.assert_a_to_b([HandshakeInitiation]);
+        let copy = p.a_to_b.clone();
+        p.recv_at_b(t.at(1));
+        p.a_to_b.extend(copy);
+        p.recv_at_b(t.at(1));
+
+        // B answers only the first copy: a second answer would replace the session of the first,
+        // which is the one A uses.
+        p.assert_b_to_a([HandshakeResponse]);
+        p.recv_at_a(t.at(2));
+        p.recv_at_b(t.at(3));
+        p.assert_received_at_b([packet(1)]);
+    }
+
+    #[test]
     fn removed_peer_forgets_retired_sessions() {
         let t = TestClock::new();
         let mut p = established_pair(&t);

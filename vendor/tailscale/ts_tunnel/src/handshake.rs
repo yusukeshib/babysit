@@ -339,12 +339,17 @@ impl Handshake {
         peer: &PeerConfig,
         now: Instant,
     ) -> Option<PacketMut> {
+        // Each initiation (including a retransmit) carries a later timestamp than the one before, so
+        // an equal one is a copy: a peer without a confirmed path sends the same packet directly and
+        // through a relay. Answering the copy would replace the session of our first answer, which
+        // is the one the peer uses.
         if let Some(last_seen_timestamp) = self.last_seen_timestamp
-            && handshake.timestamp < last_seen_timestamp
+            && handshake.timestamp <= last_seen_timestamp
         {
-            tracing::trace!("handshake replay detected, bailing out");
+            tracing::debug!("ignoring a repeated handshake initiation");
             return None;
         }
+        self.last_seen_timestamp = Some(handshake.timestamp);
 
         let session_handle = endpoint.ids.allocate_session(peer.id);
         let mut response = HandshakeResponse {
