@@ -22,6 +22,7 @@ pub mod exe;
 #[cfg(feature = "tailnet")]
 mod feed;
 pub mod host;
+mod index;
 mod logfile;
 mod memlimit;
 mod other_hosts;

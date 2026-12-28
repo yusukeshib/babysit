@@ -18,6 +18,9 @@ use regex::Regex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// How many deletions `prune` tells the streams about at once.
+const PRUNE_BATCH: usize = 500;
+
 impl Babysit {
     /// List sessions matching `filter`. With `recent` (an age such as `1d`),
     /// only sessions [recent](session::is_recent) within it. With `cmd_max`,
@@ -863,6 +866,20 @@ impl Babysit {
         }
     }
 
+    /// Take deleted sessions out of the index and tell the streams.
+    async fn forget(&self, ids: Vec<String>) -> Result<()> {
+        let bs = self.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            for id in &ids {
+                // On failure the entry stays, which readers ignore.
+                let _ = crate::index::settle(&bs, id);
+            }
+            ids
+        })
+        .await?;
+        session::mark_sessions_removed(self, &ids).await
+    }
+
     /// Delete session directories for sessions that are in a terminal state
     /// (exited / killed) or whose owning babysit process has died. Live
     /// sessions (running, with a live owner) are never touched.
@@ -923,6 +940,8 @@ impl Babysit {
 
         let mut results = Vec::new();
         let mut failed = 0usize;
+        // Even a failed removal may have deleted some of a session's files.
+        let mut touched = Vec::new();
         for (id, meta) in &targets {
             let cmd = meta.cmd.join(" ");
             if dry_run {
@@ -932,6 +951,10 @@ impl Babysit {
                 results.push(serde_json::json!({ "id": id, "cmd": cmd, "deleted": false }));
             } else {
                 let dir = self.session_dir(id);
+                if touched.len() >= PRUNE_BATCH {
+                    self.forget(std::mem::take(&mut touched)).await?;
+                }
+                touched.push(id.clone());
                 if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
                     failed += 1;
                     if !json {
@@ -975,9 +998,10 @@ impl Babysit {
                 results.push(serde_json::json!({ "id": id, "cmd": cmd, "deleted": true }));
             }
         }
-        // Even a failed removal may have deleted some of a session's files.
+        self.forget(touched).await?;
         if !dry_run {
-            session::mark_registry_removed(self).await?;
+            let bs = self.clone();
+            tokio::task::spawn_blocking(move || crate::index::drop_empty_hours(&bs)).await??;
         }
         if json {
             println!("{}", serde_json::to_string_pretty(&results)?);

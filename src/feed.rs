@@ -1,11 +1,11 @@
 //! One warm session registry in `babysit serve`, shared by every
 //! `babysit events` stream on the machine.
 //!
-//! A stream that scans the registry itself starts by checking the files of
-//! every session ever run, so connecting took longer the more history there
-//! was. serve scans once and keeps the rows in memory: a stream that
-//! subscribes gets its snapshot from the last completed scan, without
-//! waiting for one, and then whatever later scans change.
+//! serve scans once for all of them and keeps the rows in memory: a stream
+//! that subscribes gets its snapshot from the last completed scan, without
+//! waiting for one, and then whatever later scans change. It keeps the
+//! sessions of the last [`WINDOW`], not every session ever run; a stream that
+//! asks for more scans the registry itself.
 
 use crate::Babysit;
 use crate::events::{Registry, SyncRequest, emit};
@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -23,6 +23,13 @@ use tokio::sync::watch;
 
 /// How often serve scans. A stream with a shorter interval scans itself.
 pub(crate) const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest `--recent` answered from here.
+pub(crate) const WINDOW: chrono::Duration = chrono::Duration::days(1);
+
+/// How many removals are kept for streams to catch up with. A stream that is
+/// further behind compares all it reported.
+const REMOVALS: usize = 10_000;
 
 /// How long a stream waits for serve to accept its subscription before it
 /// scans the registry itself.
@@ -79,6 +86,13 @@ struct Row {
 #[derive(Default)]
 struct State {
     rows: HashMap<String, Row>,
+    /// The rows by the version that last changed them, so that a stream finds
+    /// what is new to it without looking at every row.
+    by_version: BTreeSet<(u64, String)>,
+    /// The latest removals, with their versions, in order.
+    removals: VecDeque<(u64, String)>,
+    /// The version of the last removal no longer in `removals`.
+    forgotten: u64,
     /// Incremented by every scan that changed something.
     version: u64,
     /// Whether a first scan completed.
@@ -93,14 +107,21 @@ impl State {
     fn apply(&mut self, changed: Vec<Arc<SessionInfo>>, removed: Vec<String>, full: bool) {
         let version = self.version + 1;
         let mut dirty = false;
-        for id in removed {
-            dirty |= self.rows.remove(&id).is_some();
-        }
+        let mut removed = removed;
         if full {
             let present: HashSet<&str> = changed.iter().map(|info| info.id.as_str()).collect();
-            let before = self.rows.len();
-            self.rows.retain(|id, _| present.contains(id.as_str()));
-            dirty |= self.rows.len() != before;
+            let gone = self.rows.keys().filter(|id| !present.contains(id.as_str()));
+            removed.extend(gone.cloned());
+        }
+        for id in removed {
+            if let Some(row) = self.rows.remove(&id) {
+                self.by_version.remove(&(row.version, id.clone()));
+                self.removals.push_back((version, id));
+                dirty = true;
+            }
+        }
+        while self.removals.len() > REMOVALS {
+            self.forgotten = self.removals.pop_front().map_or(0, |(version, _)| version);
         }
         for info in changed {
             if self.rows.get(&info.id).is_some_and(|row| row.info == info) {
@@ -109,15 +130,19 @@ impl State {
             dirty = true;
             let last_change = DateTime::parse_from_rfc3339(&info.last_change)
                 .map_or_else(|_| Utc::now(), |at| at.with_timezone(&Utc));
-            self.rows.insert(
-                info.id.clone(),
-                Row {
-                    version,
-                    finished: !matches!(info.state.as_str(), "starting" | "running"),
-                    last_change,
-                    info,
-                },
-            );
+            let id = info.id.clone();
+            self.by_version.insert((version, id.clone()));
+            let row = Row {
+                version,
+                finished: !matches!(info.state.as_str(), "starting" | "running"),
+                last_change,
+                info,
+            };
+            if let Some(old) = self.rows.insert(id.clone(), row)
+                && old.version != version
+            {
+                self.by_version.remove(&(old.version, id));
+            }
         }
         if dirty {
             self.version = version;
@@ -152,12 +177,13 @@ impl Feed {
         let mut failing = false;
         loop {
             let ticket = *syncs.borrow_and_update();
-            let sync = ticket > self.state.lock().unwrap().synced;
             // A failed scan loses the registry: the next one starts over,
             // and its result is every session.
             let full = registry.is_none();
-            let current: Registry = registry.take().unwrap_or_default();
-            match current.scan(bs, full || sync).await {
+            let current: Registry = registry
+                .take()
+                .unwrap_or_else(|| Registry::default().recent(Some(WINDOW)));
+            match current.scan(bs).await {
                 Ok((next, changed, removed)) => {
                     registry = Some(next);
                     failing = false;
@@ -187,6 +213,12 @@ impl Feed {
     pub(crate) fn refuses(&self, request: &EventsRequest) -> Option<String> {
         if request.version != env!("CARGO_PKG_VERSION") {
             return Some(format!("serve is babysit {}", env!("CARGO_PKG_VERSION")));
+        }
+        if request
+            .recent_ms
+            .is_none_or(|window| window > WINDOW.num_milliseconds())
+        {
+            return Some("serve only keeps the sessions of the last day".into());
         }
         (!self.state.lock().unwrap().loaded).then(|| "the sessions are not loaded yet".into())
     }
@@ -288,18 +320,39 @@ impl Cursor {
         }
         let cutoff = self.recent.map(|window| Utc::now() - window);
         let in_scope = |row: &Row| self.filter.matches(row.info.namespace.as_deref());
-        let removed: Vec<String> = self
-            .reported
-            .iter()
-            .filter(|id| !state.rows.get(*id).is_some_and(in_scope))
-            .cloned()
+        // What changed since, by row.
+        let since = (self.version.map_or(0, |seen| seen + 1), String::new());
+        let candidates: Vec<(&String, &Row)> = state
+            .by_version
+            .range(since..)
+            .filter_map(|(_, id)| state.rows.get_key_value(id))
             .collect();
-        let mut changed: Vec<&Row> = state
-            .rows
-            .iter()
+        let gone = |id: &String| !state.rows.get(id).is_some_and(in_scope);
+        let removed: Vec<String> = match self.version {
+            Some(seen) if seen >= state.forgotten => {
+                let first = state
+                    .removals
+                    .partition_point(|(version, _)| *version <= seen);
+                let deleted = state.removals.range(first..).map(|(_, id)| id);
+                let ids: HashSet<&String> = deleted
+                    .chain(candidates.iter().map(|(id, _)| *id))
+                    .collect();
+                let ids = ids.into_iter();
+                ids.filter(|id| self.reported.contains(*id) && gone(id))
+                    .cloned()
+                    .collect()
+            }
+            _ => self
+                .reported
+                .iter()
+                .filter(|id| gone(id))
+                .cloned()
+                .collect(),
+        };
+        let mut changed: Vec<&Row> = candidates
+            .into_iter()
             .filter(|(id, row)| {
-                self.version.is_none_or(|seen| row.version > seen)
-                    && in_scope(row)
+                in_scope(row)
                     && (!row.finished
                         || cutoff.is_none_or(|cutoff| row.last_change >= cutoff)
                         || self.reported.contains(*id))
@@ -421,7 +474,7 @@ mod tests {
     }
 
     fn request() -> EventsRequest {
-        EventsRequest::new(&NamespaceFilter::All, None, None, SCAN_INTERVAL)
+        EventsRequest::new(&NamespaceFilter::All, Some(WINDOW), None, SCAN_INTERVAL)
     }
 
     fn ids(sessions: &[Arc<SessionInfo>]) -> Vec<&str> {
@@ -544,6 +597,13 @@ mod tests {
         let mut scans = feed.scans.subscribe();
         scans.wait_for(|scans| *scans > 0).await?;
         assert!(feed.refuses(&request()).is_none());
+        assert!(
+            feed.refuses(&EventsRequest {
+                recent_ms: None,
+                ..request()
+            })
+            .is_some()
+        );
         assert!(
             feed.refuses(&EventsRequest {
                 version: "0.0.0".into(),

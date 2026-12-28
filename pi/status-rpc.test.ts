@@ -81,7 +81,7 @@ try {
  // This pi's own activity (idle) is reported once, at session start.
  assert.equal(spawned.filter(c => c === 'tailnet status --json').length, 1, spawned.join(', '));
  assert.deepEqual(spawned.filter(c => c.startsWith('activity ')), ['activity -s ' + process.env.BABYSIT_SESSION_ID + ' idle'], spawned.join(', '));
- assert.deepEqual(spawned.filter(c => c !== 'tailnet status --json' && !c.startsWith('activity ')), ['--version', 'events --interval 1s', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
+ assert.deepEqual(spawned.filter(c => c !== 'tailnet status --json' && !c.startsWith('activity ')), ['--version', 'events --interval 1s --recent 1d', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
  await hooks.get('session_shutdown')({reason:'reload'}, ctx);
  shutDown = true;
  assert.deepEqual(uiRequests, [], 'shutdown must not publish a status line');

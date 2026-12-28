@@ -218,6 +218,21 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         }
     });
 
+    // Index the sessions a version without the index started, then keep the
+    // index of unfinished ones tidy.
+    let tidy = tokio::spawn({
+        let bs = bs.clone();
+        async move {
+            let first = bs.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::index::rebuild(&first)).await;
+            loop {
+                tokio::time::sleep(crate::index::TIDY_INTERVAL).await;
+                let bs = bs.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::index::tidy(&bs)).await;
+            }
+        }
+    });
+
     let feed = tokio::spawn({
         let (bs, shared) = (bs.clone(), shared.clone());
         async move { shared.feed.run(&bs, log).await }
@@ -230,6 +245,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     }
     feed.abort();
     unspill.abort();
+    tidy.abort();
     supervisor.abort();
     local.abort();
     let _ = std::fs::remove_file(&socket);

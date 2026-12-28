@@ -41,6 +41,7 @@ import extension, {
 	isSupportedBabysitVersion,
 		normalizeSession,
 	registryEventsArgs,
+	lookUpSession,
 	hostLabel,
 	LOCAL_HOST,
 	metadataRoot,
@@ -2642,8 +2643,23 @@ test("index.ts imports only gc.mjs exports that every release has, so /reload su
 });
 
 test("every host's registry is observed with one events channel and no namespace filter", () => {
-	expect(registryEventsArgs(LOCAL_HOST)).toEqual(["events", "--interval", "1s"]);
-	expect(registryEventsArgs("ts://box")).toEqual(["--host", "ts://box", "events", "--interval", "1s"]);
+	expect(registryEventsArgs(LOCAL_HOST)).toEqual(["events", "--interval", "1s", "--recent", "1d"]);
+	expect(registryEventsArgs("ts://box")).toEqual(["--host", "ts://box", "events", "--interval", "1s", "--recent", "1d"]);
 	expect(hostLabel(LOCAL_HOST)).toBe("this machine");
 	expect(hostLabel("user@box")).toBe("user@box");
+});
+
+test("a session the stream leaves out is looked up before it counts as removed", async () => {
+	const answer = (stdout: string, code = 0, stderr = "") => async (args: string[]) => {
+		expect(args).toEqual(["status", "-s", "job-1", "--json"]);
+		return { stdout, stderr, code };
+	};
+	const row = JSON.stringify({ session: "job-1", status: { state: "exited", exit_code: 3, alive: false } });
+	expect(await lookUpSession("job-1", answer(row))).toMatchObject({ session: { id: "job-1", state: "exited", exit_code: 3 } });
+	// Removed, or only another id starts with it.
+	expect(await lookUpSession("job-1", answer("", 1, "Error: no session matching `job-1`"))).toEqual({ session: null });
+	expect(await lookUpSession("job-1", answer(row.replace("job-1", "job-12")))).toEqual({ session: null });
+	// Unknown, never reported as gone.
+	expect(await lookUpSession("job-1", answer("", 1, "tailnet: timed out"))).toEqual({ error: "tailnet: timed out" });
+	expect(await lookUpSession("job-1", answer("nonsense"))).toHaveProperty("error");
 });

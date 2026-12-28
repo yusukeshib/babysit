@@ -481,8 +481,8 @@ async function requireBabysit(): Promise<void> {
 // session there. The background poller reads the pushed snapshot; explicit queries add a sync
 // barrier so they reflect the registry after the request. `babysit run -d`
 // returns only after the session is registered, and a launch syncs the
-// channel before its metadata is written, so a ready snapshot that lacks a
-// tracked id is authoritative.
+// channel before its metadata is written, so a tracked id that a ready snapshot
+// lacks finished before the stream's window or was removed (lookUpSession).
 export const LOCAL_HOST = "local";
 
 const registryChannels = new Map<string, RegistryChannel<BsSession>>();
@@ -493,13 +493,14 @@ function closeRegistryChannels(): void {
 }
 
 /**
- * `babysit` arguments that stream a host's whole registry (no namespace filter).
+ * `babysit` arguments that stream a host's registry (no namespace filter):
+ * the unfinished sessions and those of the last day, not every one ever run.
  * From an interval of 1s, `babysit serve` answers from the registry it keeps in
  * memory; with a shorter one, every pi would scan and hold the whole registry
  * itself. Explicit queries sync, so they do not wait for the interval.
  */
 export function registryEventsArgs(host: string): string[] {
-	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "events", "--interval", "1s"];
+	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "events", "--interval", "1s", "--recent", "1d"];
 }
 
 /**
@@ -572,6 +573,30 @@ export function registryBackoffDelayMs(failures: number): number {
 }
 const hostBackoff = new Map<string, { failures: number; nextAt: number; error: string }>();
 const hostBackoffUntil = (host: string): number | undefined => hostBackoff.get(host)?.nextAt;
+
+/**
+ * A session the stream does not report: it finished before the stream's window,
+ * or its record was removed (null). `status` finds it at any age.
+ */
+export async function lookUpSession(
+	babysitId: string,
+	query: (args: string[]) => Promise<{ stdout: string; stderr: string; code: number }>,
+): Promise<{ session: BsSession | null } | { error: string }> {
+	const result = await query(["status", "-s", babysitId, "--json"]);
+	const output = (result.stderr || result.stdout).trim();
+	if (result.code !== 0) {
+		return /no session matching|session not found/i.test(output) ? { session: null } : { error: output || `babysit status exited with ${result.code}` };
+	}
+	try {
+		const row = JSON.parse(result.stdout) as { session?: string; status?: Partial<BsSession> };
+		// `status` also accepts the beginning of an id.
+		if (row.session !== babysitId) return { session: null };
+		if (typeof row.status?.state !== "string") return { error: "babysit status reported no state" };
+		return { session: normalizeSession({ ...row.status, id: babysitId, state: row.status.state }) };
+	} catch {
+		return { error: "babysit status returned invalid JSON" };
+	}
+}
 
 /** Sessions report `host` only for remote hosts; this machine is the default. */
 const hostField = (host: string): { host?: string } => (host === LOCAL_HOST ? {} : { host });
@@ -705,6 +730,16 @@ async function listSessions(
 			return;
 		}
 		const registry = await registrySnapshot(host, !options.poll);
+		const listed = new Map(registry.sessions.map((session) => [session.id, session]));
+		const lookedUp = new Map<string, Awaited<ReturnType<typeof lookUpSession>>>();
+		if (!registry.error) {
+			await Promise.all(tracked.map(async ({ id, meta }) => {
+				const babysitId = babysitIdOf(id, meta);
+				// The poller asks once: the answer is final and recorded.
+				if (listed.has(babysitId) || (options.poll && isResolvedState(meta.remoteTerminalState))) return;
+				lookedUp.set(id, await lookUpSession(babysitId, (args) => bs(args, { host, rawId: true })));
+			}));
+		}
 		for (const { id, meta } of tracked) {
 			if (registry.error) {
 				// Transport failure: status is unknown, never a fabricated exit. A
@@ -716,12 +751,21 @@ async function listSessions(
 				);
 				continue;
 			}
-			const found = registry.sessions.find((session) => session.id === babysitIdOf(id, meta));
+			const answer = lookedUp.get(id);
+			if (answer && "error" in answer) {
+				sessions.push(persistedSession(id, host, meta) ?? unknownSession(id, host, answer.error));
+				continue;
+			}
+			const found = listed.get(babysitIdOf(id, meta)) ?? answer?.session;
+			if (!found && !answer) {
+				sessions.push(persistedSession(id, host, meta)!);
+				continue;
+			}
 			if (found) {
 				sessions.push({ ...found, id, ...hostField(host) });
 				const terminalState = isConfirmedTerminalState(found.state) ? found.state : undefined;
 				const exitCode = terminalState ? (found.exit_code ?? undefined) : undefined;
-				const remoteTiming = terminalState ? { started_at: found.started_at, last_change: found.last_change } : undefined;
+				const remoteTiming = terminalState ? { started_at: found.started_at ?? meta.remoteTiming?.started_at, last_change: found.last_change } : undefined;
 				if (meta.remoteTerminalState !== terminalState || meta.remoteExitCode !== exitCode || meta.remoteTerminalNote !== undefined ||
 					meta.remoteTiming?.started_at !== remoteTiming?.started_at || meta.remoteTiming?.last_change !== remoteTiming?.last_change) {
 					// An observed state supersedes one inferred while the registry was unreachable.
