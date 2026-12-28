@@ -1,0 +1,73 @@
+ts_tunnel: answer a handshake initiation only once
+
+Handshake::respond compared an initiation's timestamp with
+last_seen_timestamp but never set it, so a copy of an initiation was
+answered as if it were a new one. A peer without a confirmed path (for
+example an iPhone that just woke up) sends its initiation both directly and
+through DERP, and both copies arrive when it is on the same LAN. The second
+answer replaced the session of the first, which is the one the peer uses:
+its data was dropped (0015 does nothing while a handshake is unconfirmed)
+until its KEEPALIVE_TIMEOUT + REKEY_TIMEOUT (15 s) started a new handshake.
+
+Accept only timestamps later than the last one, as the WireGuard paper
+(section 5.4.2) requires, and remember it.
+
+diff --git a/ts_tunnel/src/endpoint.rs b/ts_tunnel/src/endpoint.rs
+index 86e20ab..b5e211c 100644
+--- a/ts_tunnel/src/endpoint.rs
++++ b/ts_tunnel/src/endpoint.rs
+@@ -1324,6 +1324,30 @@ mod tests {
+         p.assert_b_to_a([HandshakeInitiation]);
+     }
+ 
++    #[test]
++    fn duplicate_initiation_is_answered_once() {
++        use PacketMatcher::*;
++
++        let t = TestClock::new();
++        let mut p = EndpointPair::new();
++
++        // A has no confirmed path to B, so its initiation travels both directly and through a
++        // relay, and arrives twice.
++        p.send_from_a(t.at(0), [packet(1)]);
++        p.assert_a_to_b([HandshakeInitiation]);
++        let copy = p.a_to_b.clone();
++        p.recv_at_b(t.at(1));
++        p.a_to_b.extend(copy);
++        p.recv_at_b(t.at(1));
++
++        // B answers only the first copy: a second answer would replace the session of the first,
++        // which is the one A uses.
++        p.assert_b_to_a([HandshakeResponse]);
++        p.recv_at_a(t.at(2));
++        p.recv_at_b(t.at(3));
++        p.assert_received_at_b([packet(1)]);
++    }
++
+     #[test]
+     fn removed_peer_forgets_retired_sessions() {
+         let t = TestClock::new();
+diff --git a/ts_tunnel/src/handshake.rs b/ts_tunnel/src/handshake.rs
+index ca1d717..2ea00dc 100644
+--- a/ts_tunnel/src/handshake.rs
++++ b/ts_tunnel/src/handshake.rs
+@@ -339,12 +339,17 @@ impl Handshake {
+         peer: &PeerConfig,
+         now: Instant,
+     ) -> Option<PacketMut> {
++        // Each initiation (including a retransmit) carries a later timestamp than the one before, so
++        // an equal one is a copy: a peer without a confirmed path sends the same packet directly and
++        // through a relay. Answering the copy would replace the session of our first answer, which
++        // is the one the peer uses.
+         if let Some(last_seen_timestamp) = self.last_seen_timestamp
+-            && handshake.timestamp < last_seen_timestamp
++            && handshake.timestamp <= last_seen_timestamp
+         {
+-            tracing::trace!("handshake replay detected, bailing out");
++            tracing::debug!("ignoring a repeated handshake initiation");
+             return None;
+         }
++        self.last_seen_timestamp = Some(handshake.timestamp);
+ 
+         let session_handle = endpoint.ids.allocate_session(peer.id);
+         let mut response = HandshakeResponse {
