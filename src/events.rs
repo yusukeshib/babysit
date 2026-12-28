@@ -3,17 +3,16 @@
 use crate::cache::{FileStamp, ListCache, Stamps, session_paths};
 use crate::session::{self, Activity, Marked, Meta, NamespaceFilter, Status};
 use crate::watch::{DirEvent, DirWatch};
-use crate::{Babysit, SessionInfo, run};
-use anyhow::{Context, Result};
+use crate::{Babysit, SessionInfo, index, run};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::DirEntryExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const EVENTS_PROTOCOL: u32 = 1;
@@ -42,8 +41,7 @@ impl Babysit {
         let mut output = tokio::io::stdout();
         emit(&mut output, json!({"type": "hello", "protocol": EVENTS_PROTOCOL, "version": env!("CARGO_PKG_VERSION")})).await?;
 
-        // serve keeps every session in memory, so its answer does not take
-        // longer the more finished sessions there are.
+        // serve keeps the recent sessions in memory for every stream.
         #[cfg(feature = "tailnet")]
         if period >= crate::feed::SCAN_INTERVAL {
             let request = crate::feed::EventsRequest::new(filter, recent, cmd_max, period);
@@ -54,7 +52,7 @@ impl Babysit {
 
         let (mut registry, sessions, _) = Registry::new(filter.clone())
             .recent(recent)
-            .scan(self, true)
+            .scan(self)
             .await?;
         let sessions: Vec<SessionInfo> = sessions
             .into_iter()
@@ -95,7 +93,7 @@ impl Babysit {
             };
             // A scan that starts after the request, so that `synced` covers
             // every change babysit made before it.
-            let (next, changed, removed) = registry.scan(self, sync.is_some()).await?;
+            let (next, changed, removed) = registry.scan(self).await?;
             registry = next;
             for session in changed {
                 let mut session = Arc::unwrap_or_clone(session);
@@ -112,73 +110,57 @@ impl Babysit {
     }
 }
 
-/// How often a stream re-checks every session's file stamps even without a
-/// sign of change. This bounds how long a change by a writer that does not
-/// rewrite the registry marker (an older babysit, a manual edit) stays unseen
-/// by a stream that is not asked to sync.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// How much earlier than a scan a session it missed may say it finished: the
+/// time is taken before the status is written and the session indexed.
+const FINISH_MARGIN: chrono::Duration = chrono::Duration::hours(1);
 
-/// Cached sessions matching `filter`, scanned at a cost proportional to the
-/// live sessions in scope, not to every session directory:
-/// - A finished session (terminal state, files read successfully) is settled.
-///   Its files only change through a note, a title or a removal, so a scan
-///   skips it without any syscall. A note, title or parent names the session
-///   in the registry marker ([`session::mark_session_changed`]), and the next
-///   scan re-checks that session's file stamps. A removal
-///   ([`session::mark_registry_removed`]) and a periodic sweep re-check every
-///   settled session's. A sync request does not: with a long history that
-///   takes a second of CPU, and clients sync often.
-/// - The sessions directory is listed only when a session was added or
-///   removed: as reported by a kernel watch ([`DirWatch`]), or else when the
-///   directory's stamp changed or is too recent to trust. A directory
-///   replaced under the same id shows as a new inode in the listing.
-/// - Live sessions are checked every scan: their file stamps (the activity
-///   file's included, which `babysit activity` writes without marking the
-///   registry), and whether the owner died without updating status.json.
+/// Sessions matching `filter`. The first scan reads them all, or with a
+/// `recent` window those in it (see [`index::candidates`]). Later scans cost
+/// in proportion to the unfinished sessions and to what changed, not to the
+/// sessions ever run. They check:
+/// - Unfinished sessions, every scan: their file stamps (the activity file's
+///   included, which `babysit activity` writes without marking the registry),
+///   and whether the owner died without updating status.json.
+/// - The sessions named in the registry marker since the last scan
+///   ([`session::mark_session_changed`]): a finished session's files only
+///   change through a note, a title, a parent or a removal, which babysit
+///   names there. When the marker was started over, every known session.
+/// - When the index of unfinished sessions changed, as reported by a kernel
+///   watch ([`DirWatch`]) or else by the directory's stamp: the sessions in
+///   it, and those that finished since the last scan.
+/// - The sessions in the spill directory (started while the disk was full).
 ///
-/// A session's namespace is fixed in its metadata, so a session outside
-/// `filter` is remembered by its directory and inode and not re-read. Only a
-/// replacement that reuses both can hide behind that, and a replacement
-/// changes the sessions directory first. So out-of-scope sessions' metadata is
-/// re-checked only after removals ([`session::mark_registry_removed`]), by a
-/// sync request if the directory changed since the last such check, and by
-/// the periodic sweep.
+/// So a finished session's files changed or deleted by hand are not noticed.
 ///
 /// With a `recent` window, sessions in scope that are neither unfinished nor
-/// changed within it are tracked like the others but not reported: the
-/// snapshot and later changes leave them out until they become recent. A
-/// reported session stays reported after it ages out, so the client keeps
-/// getting its changes and its removal.
+/// changed within it are left out until they become recent. A reported
+/// session stays reported after it ages out, so the client keeps getting its
+/// changes and its removal.
 pub(crate) struct Registry {
     sessions: HashMap<String, CachedSession>,
-    /// Sessions outside `filter`.
-    excluded: HashMap<String, Excluded>,
-    /// Directories without readable metadata yet, retried every scan.
-    pending: HashMap<String, Pending>,
+    /// The ones in `sessions` to check every scan.
+    unsettled: HashSet<String>,
+    /// Sessions outside `filter`, by the stamp of their metadata, which is
+    /// where their namespace is.
+    excluded: HashMap<String, FileStamp>,
+    /// Sessions without readable metadata yet, retried every scan.
+    pending: HashSet<String>,
     filter: NamespaceFilter,
     /// Report only sessions recent within this window (see
     /// [`session::is_recent`]).
     recent: Option<chrono::Duration>,
     /// Start of the `recent` window, as of the current scan.
     cutoff: Option<DateTime<Utc>>,
-    /// Watch on the sessions directory, while one could be set up.
+    /// Watch on the index of unfinished sessions, while one could be set up.
     watch: Option<DirWatch>,
-    /// Without a watch: the stamp of the sessions directory at the last
-    /// scan, once it is old enough that any later change alters it.
+    /// Without a watch: the stamp of that directory at the last scan, once it
+    /// is old enough that any later change alters it.
     listing: Option<FileStamp>,
-    /// Whether the sessions directory may have changed since out-of-scope
-    /// sessions were last re-checked.
-    excluded_stale: bool,
     /// Contents of the registry marker at the last scan.
     marker: Option<Vec<u8>>,
-    /// Contents of the removal marker at the last scan.
-    removal: Option<Vec<u8>>,
-    /// When every session's stamps were last checked (`None` before the
-    /// first scan).
-    swept_at: Option<Instant>,
-    /// Incremented per scan; entries not seen in a listing were removed.
-    generation: u64,
-    /// `list`'s cache of finished sessions, during the first scan.
+    /// When the last scan started (`None` before the first).
+    scanned_at: Option<DateTime<Utc>>,
+    /// `list`'s cache of finished sessions, during a first scan of them all.
     seed: Option<ListCache>,
     /// Checks a worker's pid and start time ([`session::worker_alive`]);
     /// replaced in tests to finish a session at the moment of the check.
@@ -196,8 +178,6 @@ struct Counters {
 }
 
 struct CachedSession {
-    /// Inode of the session directory.
-    dir: u64,
     files: Stamps,
     /// Shared with the rows serve keeps (see `feed`).
     info: Arc<SessionInfo>,
@@ -211,9 +191,6 @@ struct CachedSession {
     activity: Option<Activity>,
     activity_stamp: Option<FileStamp>,
     cacheable: bool,
-    /// Whether the client was told about it (in the snapshot or a change).
-    reported: bool,
-    seen: u64,
 }
 
 impl CachedSession {
@@ -222,17 +199,6 @@ impl CachedSession {
     fn settled(&self) -> bool {
         self.cacheable && self.owner.is_none()
     }
-}
-
-struct Excluded {
-    dir: u64,
-    meta: FileStamp,
-    seen: u64,
-}
-
-struct Pending {
-    dir: u64,
-    seen: u64,
 }
 
 fn stamp(counters: &mut Counters, path: &Path) -> Option<FileStamp> {
@@ -273,18 +239,16 @@ impl Registry {
     fn new(filter: NamespaceFilter) -> Self {
         Self {
             sessions: HashMap::new(),
+            unsettled: HashSet::new(),
             excluded: HashMap::new(),
-            pending: HashMap::new(),
+            pending: HashSet::new(),
             filter,
             recent: None,
             cutoff: None,
             watch: None,
             listing: None,
-            excluded_stale: true,
             marker: None,
-            removal: None,
-            swept_at: None,
-            generation: 0,
+            scanned_at: None,
             seed: None,
             probe: session::worker_alive,
             counters: Counters::default(),
@@ -292,7 +256,7 @@ impl Registry {
     }
 
     /// Report only sessions recent within `window`, if given.
-    fn recent(mut self, window: Option<chrono::Duration>) -> Self {
+    pub(crate) fn recent(mut self, window: Option<chrono::Duration>) -> Self {
         self.recent = window;
         self
     }
@@ -304,138 +268,76 @@ impl Registry {
     }
 
     /// Bring the registry up to date with every change babysit made before the
-    /// call. `sync` also re-checks out-of-scope sessions if the directory
-    /// changed since they were last checked.
+    /// call. Returns the changed sessions, most recently active first, and
+    /// the removed ones.
     pub(crate) async fn scan(
         self,
         bs: &Babysit,
-        sync: bool,
     ) -> Result<(Self, Vec<Arc<SessionInfo>>, Vec<String>)> {
         // Batch filesystem work instead of dispatching each operation to the
         // blocking pool separately.
         let bs = bs.clone();
-        tokio::task::spawn_blocking(move || self.scan_disk(&bs, sync)).await?
+        tokio::task::spawn_blocking(move || self.scan_disk(&bs)).await?
     }
 
-    fn scan_disk(
-        mut self,
-        bs: &Babysit,
-        sync: bool,
-    ) -> Result<(Self, Vec<Arc<SessionInfo>>, Vec<String>)> {
-        self.generation += 1;
-        self.cutoff = self.recent.map(|window| Utc::now() - window);
-        // Read the markers before any session: a note written after this
-        // read changes the marker again, so the next scan sees it.
+    fn scan_disk(mut self, bs: &Babysit) -> Result<(Self, Vec<Arc<SessionInfo>>, Vec<String>)> {
+        let now = Utc::now();
+        self.cutoff = self.recent.map(|window| now - window);
+        // Read the marker before any session: a note written after this read
+        // changes the marker again, so the next scan sees it. Likewise, watch
+        // the index before reading it.
         let marker = session::read_marker(bs, &bs.registry_marker_path());
-        let removal = session::read_marker(bs, &bs.registry_removal_marker_path());
-        let periodic = self
-            .swept_at
-            .is_none_or(|at| at.elapsed() >= SWEEP_INTERVAL);
-        let marked = session::marked_since(self.marker.as_deref(), marker.as_deref());
-        let removed = removal != self.removal;
+        let mut marked = session::marked_since(self.marker.as_deref(), marker.as_deref());
         self.marker = marker;
-        self.removal = removal;
-        if periodic {
-            self.swept_at = Some(Instant::now());
-        }
-        // Poll the directory before listing it, so a change during the
-        // listing shows next scan.
-        let dir = bs.sessions_dir();
-        // Sessions in the spill directory (started while the disk was full)
-        // are rare and short-lived there: list it every scan while it has any.
-        let spilled = bs
-            .spill_sessions_dir()
-            .and_then(|spill| fs::read_dir(spill).ok())
-            .is_some_and(|mut entries| entries.next().is_some());
-        let dir_changed = self.directory_changed(&dir) | spilled;
-        self.excluded_stale |= dir_changed;
-        let verify_excluded = periodic || removed || (sync && self.excluded_stale);
-        let verify_settled = if periodic || removed {
-            Marked::All
-        } else {
-            marked
-        };
-        if verify_excluded {
-            self.excluded_stale = false;
+        let index_event = self.poll_index(&index::live_dir(bs));
+        if matches!(index_event, DirEvent::Lost) {
+            // The whole registry may have been deleted.
+            marked = Marked::All;
         }
 
-        // Only the first scan reads every session; seed it from `list`'s cache.
-        self.seed = (self.generation == 1).then(|| ListCache::load(bs));
-        let mut changes = Changes::default();
-        if !dir_changed && !verify_excluded {
-            // No session was added or removed: only sessions in scope that
-            // are live (or all of them, when re-checking) and directories
-            // still missing metadata can change.
-            let ids: Vec<(String, u64)> = self
-                .sessions
-                .iter()
-                .filter(|(id, session)| !session.settled() || verify_settled.contains(id))
-                .map(|(id, session)| (id.clone(), session.dir))
-                .chain(self.pending.iter().map(|(id, dir)| (id.clone(), dir.dir)))
-                .collect();
-            for (id, dir) in ids {
-                self.observe(bs, id, dir, &verify_settled, false, &mut changes);
-            }
-        } else {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => Some(entries),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("reading registry {}", dir.display()));
+        let ids: HashSet<String> = match self.scanned_at {
+            None => {
+                self.counters.listings += 1;
+                match self.cutoff {
+                    Some(cutoff) => index::candidates(bs, cutoff)?,
+                    None => {
+                        self.seed = Some(ListCache::load(bs));
+                        session::list_ids_blocking(bs)?
+                    }
                 }
-            };
-            self.counters.listings += 1;
-            let mut on_disk = std::collections::HashSet::new();
-            let disk_entries = entries.into_iter().flatten().map(|entry| (entry, false));
-            let spill_entries = bs
-                .spill_sessions_dir()
-                .and_then(|spill| fs::read_dir(spill).ok())
                 .into_iter()
-                .flatten()
-                .map(|entry| (entry, true));
-            for (entry, spill) in disk_entries.chain(spill_entries) {
-                // The spill directory is a fallback: its errors never fail
-                // a scan.
-                let is_dir = match entry.and_then(|entry| Ok((entry.file_type()?.is_dir(), entry)))
-                {
-                    Ok((is_dir, entry)) => is_dir.then_some(entry),
-                    Err(_) if spill => None,
-                    Err(error) => return Err(error.into()),
-                };
-                let Some(entry) = is_dir else {
-                    continue;
-                };
-                let Ok(id) = entry.file_name().into_string() else {
-                    continue;
-                };
-                // A session on disk wins over its spill copy (moving).
-                if spill && on_disk.contains(&id) {
-                    continue;
-                }
-                if !spill {
-                    on_disk.insert(id.clone());
-                }
-                self.observe(
-                    bs,
-                    id,
-                    entry.ino(),
-                    &verify_settled,
-                    verify_excluded,
-                    &mut changes,
-                );
+                .collect()
             }
-            let generation = self.generation;
-            self.sessions.retain(|id, session| {
-                let present = session.seen == generation;
-                if !present && session.reported {
-                    changes.removed.push(id.clone());
+            Some(scanned_at) => {
+                let mut ids: HashSet<String> =
+                    self.unsettled.union(&self.pending).cloned().collect();
+                match marked {
+                    Marked::Sessions(marked) => ids.extend(marked),
+                    Marked::All => {
+                        ids.extend(self.sessions.keys().cloned());
+                        ids.extend(self.excluded.keys().cloned());
+                    }
                 }
-                present
-            });
-            self.excluded
-                .retain(|_, excluded| excluded.seen == generation);
-            self.pending.retain(|_, pending| pending.seen == generation);
+                let mut found = index::spilled(bs);
+                if !matches!(index_event, DirEvent::Unchanged) {
+                    self.counters.listings += 1;
+                    // In this order: a session that finishes in between is
+                    // then in the second.
+                    ids.extend(index::live(bs)?);
+                    let since = scanned_at - FINISH_MARGIN;
+                    let since = self.cutoff.map_or(since, |cutoff| cutoff.max(since));
+                    found.extend(index::finished_since(bs, since)?);
+                }
+                ids.extend(found.into_iter().filter(|id| {
+                    !self.sessions.contains_key(id) && !self.excluded.contains_key(id)
+                }));
+                ids
+            }
+        };
+        self.scanned_at = Some(now);
+        let mut changes = Changes::default();
+        for id in ids {
+            self.observe(bs, id, &mut changes);
         }
         self.seed = None;
         let Changes {
@@ -450,16 +352,16 @@ impl Registry {
         ))
     }
 
-    /// Whether a session may have been added to or removed from `dir` since
-    /// the previous scan.
-    fn directory_changed(&mut self, dir: &Path) -> bool {
+    /// Whether entries may have been added to or removed from `dir` since the
+    /// previous scan, or it was replaced.
+    fn poll_index(&mut self, dir: &Path) -> DirEvent {
         match self.watch.as_mut().map(DirWatch::poll) {
-            Some(DirEvent::Unchanged) => return false,
-            Some(DirEvent::Changed) => return true,
+            Some(DirEvent::Unchanged) => return DirEvent::Unchanged,
+            Some(DirEvent::Changed) => return DirEvent::Changed,
             Some(DirEvent::Lost) => {
                 self.watch = None;
                 self.listing = None;
-                return true;
+                return DirEvent::Lost;
             }
             None => {}
         }
@@ -467,50 +369,30 @@ impl Registry {
         // is reported.
         if let Some(watch) = DirWatch::new(dir) {
             self.watch = Some(watch);
-            return true;
+            return DirEvent::Changed;
         }
         let listing = listing_stamp(dir);
         let unchanged = listing.is_some_and(|(stamp, _)| self.listing == Some(stamp));
         self.listing = listing.and_then(|(stamp, trusted)| trusted.then_some(stamp));
-        !unchanged
+        if unchanged {
+            DirEvent::Unchanged
+        } else {
+            DirEvent::Changed
+        }
     }
 
-    /// Bring one session directory up to date. `dir` is its inode;
-    /// `verify_settled` names the settled sessions whose stamps to re-check, and
-    /// `verify_excluded` the metadata of out-of-scope ones.
-    fn observe(
-        &mut self,
-        bs: &Babysit,
-        id: String,
-        dir: u64,
-        verify_settled: &Marked,
-        verify_excluded: bool,
-        changes: &mut Changes,
-    ) {
-        let generation = self.generation;
-        if let Some(excluded) = self.excluded.get_mut(&id) {
-            if excluded.dir == dir
-                && (!verify_excluded
-                    || stamp(&mut self.counters, &bs.meta_path(&id)) == Some(excluded.meta))
-            {
-                excluded.seen = generation;
+    /// Bring one session up to date with its files.
+    fn observe(&mut self, bs: &Babysit, id: String, changes: &mut Changes) {
+        if let Some(excluded) = self.excluded.get(&id) {
+            if stamp(&mut self.counters, &bs.meta_path(&id)) == Some(*excluded) {
                 return;
             }
             self.excluded.remove(&id);
-        }
-        if let Some(old) = self.sessions.get_mut(&id)
-            && old.dir == dir
-            && old.settled()
-            && !verify_settled.contains(&id)
-        {
-            old.seen = generation;
-            return;
         }
 
         let paths = session_paths(bs, &id);
         let mut files = paths.each_ref().map(|path| stamp(&mut self.counters, path));
         if let Some(old) = self.sessions.get_mut(&id)
-            && old.dir == dir
             && old.files == files
             && old.cacheable
         {
@@ -545,15 +427,14 @@ impl Registry {
                 }
                 if changed {
                     Arc::make_mut(&mut old.info).set_alive(alive, old.activity);
-                    old.reported = true;
                     changes.changed.push((old.last_change, old.info.clone()));
                 }
-                old.seen = generation;
                 return;
             }
         }
 
         let previous = self.sessions.remove(&id);
+        self.unsettled.remove(&id);
         self.pending.remove(&id);
         // A finished session `list` cached with these stamps needs no reads.
         let cached = previous
@@ -578,33 +459,20 @@ impl Registry {
         if !in_scope {
             // Unreadable, or out of scope (possibly a replacement that reused
             // an id from a matching session).
-            if let Some(old) = previous
-                && old.reported
-            {
-                changes.removed.push(old.info.id.clone());
+            if previous.is_some() {
+                changes.removed.push(id.clone());
             }
             match (meta, files[0]) {
                 // Stamp taken before the read: a concurrent rewrite only
-                // causes one extra read at the next sweep.
+                // causes one extra read at the next check.
                 (Some(_), Some(meta)) => {
-                    self.excluded.insert(
-                        id,
-                        Excluded {
-                            dir,
-                            meta,
-                            seen: generation,
-                        },
-                    );
+                    self.excluded.insert(id, meta);
                 }
-                _ => {
-                    self.pending.insert(
-                        id,
-                        Pending {
-                            dir,
-                            seen: generation,
-                        },
-                    );
+                _ if bs.session_dir(&id).is_dir() => {
+                    self.pending.insert(id);
                 }
+                // Deleted.
+                _ => {}
             }
             return;
         }
@@ -653,26 +521,25 @@ impl Registry {
             title,
             activity,
         ));
-        let was_reported = previous.as_ref().is_some_and(|old| old.reported);
-        let reported = was_reported || recent;
-        if reported && (!was_reported || previous.as_ref().is_none_or(|old| old.info != info)) {
+        if previous.is_none() && !recent {
+            return;
+        }
+        if previous.is_none_or(|old| old.info != info) {
             changes.changed.push((last_change, info.clone()));
         }
-        self.sessions.insert(
-            id,
-            CachedSession {
-                dir,
-                files,
-                info,
-                last_change,
-                owner,
-                activity,
-                activity_stamp,
-                cacheable,
-                reported,
-                seen: generation,
-            },
-        );
+        let session = CachedSession {
+            files,
+            info,
+            last_change,
+            owner,
+            activity,
+            activity_stamp,
+            cacheable,
+        };
+        if !session.settled() {
+            self.unsettled.insert(id.clone());
+        }
+        self.sessions.insert(id, session);
     }
 }
 
@@ -732,12 +599,12 @@ mod tests {
         let mut status = Status::starting();
         status.state = session::State::Running;
         session::write_status(&bs, id, &status).await?;
-        let (registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        let (registry, snapshot, _) = Registry::default().scan(&bs).await?;
         owner.kill()?;
         owner.wait()?;
         assert!(snapshot[0].alive);
         assert_eq!(snapshot[0].status, "running");
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(changed.len(), 1);
         assert!(!changed[0].alive);
         assert_eq!(changed[0].status, "dead");
@@ -745,10 +612,10 @@ mod tests {
         status.state = session::State::Exited;
         status.exit_code = Some(0);
         session::write_status(&bs, id, &status).await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(changed[0].state, "exited");
         assert_eq!(changed[0].status, "exited");
-        let (registry, changed, removed) = registry.scan(&bs, false).await?;
+        let (registry, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty() && removed.is_empty());
 
         let mut registry = registry;
@@ -758,7 +625,7 @@ mod tests {
             } else {
                 session::clear_note(&bs, id).await?;
             }
-            let (next, changed, _) = registry.scan(&bs, false).await?;
+            let (next, changed, _) = registry.scan(&bs).await?;
             assert_eq!(changed[0].note.as_deref(), note);
             registry = next;
         }
@@ -772,22 +639,20 @@ mod tests {
             } else {
                 session::clear_title(&bs, id).await?;
             }
-            let (next, changed, _) = registry.scan(&bs, false).await?;
+            let (next, changed, _) = registry.scan(&bs).await?;
             assert_eq!(changed.len(), 1);
             assert_eq!(changed[0].title.as_deref(), title);
             registry = next;
         }
 
-        // A finished session replaced within one interval (`prune` marks the
-        // registry; the new directory may reuse the old inode number).
-        fs::remove_dir_all(bs.session_dir(id))?;
-        session::mark_registry_changed(&bs).await?;
+        // A finished session replaced within one interval.
+        delete(&bs, id).await?;
         let replacement = Meta {
             cmd: vec!["replacement".into()],
             ..meta
         };
         session::write_meta(&bs, &replacement).await?;
-        let (_, changed, removed) = registry.scan(&bs, false).await?;
+        let (_, changed, removed) = registry.scan(&bs).await?;
         assert_eq!(changed[0].cmd, replacement.cmd);
         assert_eq!(changed[0].state, "starting");
         assert!(removed.is_empty());
@@ -822,29 +687,36 @@ mod tests {
         write("plain", None).await?;
 
         let filter = NamespaceFilter::Exact("pi/a".into());
-        let (registry, snapshot, _) = Registry::new(filter).scan(&bs, false).await?;
+        let (registry, snapshot, _) = Registry::new(filter).scan(&bs).await?;
         let ids: Vec<_> = snapshot.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["mine"]);
         assert_eq!(snapshot[0].namespace.as_deref(), Some("pi/a"));
         assert_eq!(registry.excluded.len(), 2);
 
         // Unchanged out-of-scope sessions stay cached and silent.
-        let (registry, changed, removed) = registry.scan(&bs, false).await?;
+        let (registry, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty() && removed.is_empty());
 
         // An id reused by another namespace leaves the stream as `removed`.
-        fs::remove_dir_all(bs.session_dir("mine"))?;
+        delete(&bs, "mine").await?;
         write("mine", Some("pi/b")).await?;
-        let (_, changed, removed) = registry.scan(&bs, false).await?;
+        let (_, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty());
         assert_eq!(removed, ["mine"]);
 
         let (_, prefixed, _) = Registry::new(NamespaceFilter::Prefix("pi/".into()))
-            .scan(&bs, false)
+            .scan(&bs)
             .await?;
         assert_eq!(prefixed.len(), 2);
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    /// Delete a session like `prune` does.
+    async fn delete(bs: &Babysit, id: &str) -> Result<()> {
+        fs::remove_dir_all(bs.session_dir(id))?;
+        index::settle(bs, id)?;
+        session::mark_sessions_removed(bs, &[id.to_string()]).await
     }
 
     fn temp_root(name: &str) -> std::path::PathBuf {
@@ -915,11 +787,11 @@ mod tests {
         // Unchanged stamps: a live session seen running, then finishing.
         let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
         write_session(&bs, "seen", owner.id(), session::State::Running).await?;
-        let (mut registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        let (mut registry, snapshot, _) = Registry::default().scan(&bs).await?;
         assert_eq!(snapshot[0].status, "running");
         registry.probe = finishing_probe;
         finish("seen");
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["seen"]);
         assert_eq!(
             (changed[0].status.as_str(), changed[0].alive),
@@ -931,7 +803,7 @@ mod tests {
         // Files read for the first time: a new session, finishing.
         write_session(&bs, "new", 1, session::State::Running).await?;
         finish("new");
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["new"]);
         assert_eq!(
             (changed[0].status.as_str(), changed[0].alive),
@@ -940,7 +812,7 @@ mod tests {
 
         // A worker that is gone without recording an exit is dead.
         write_session(&bs, "died", 1, session::State::Running).await?;
-        let (_, changed, _) = registry.scan(&bs, false).await?;
+        let (_, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["died"]);
         assert_eq!(changed[0].status, "dead");
         fs::remove_dir_all(root)?;
@@ -960,40 +832,46 @@ mod tests {
         for id in ["a", "b", "c"] {
             write_session(&bs, id, 1, session::State::Exited).await?;
         }
-        let (registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        let (registry, snapshot, _) = Registry::default().scan(&bs).await?;
         assert_eq!(ids(&snapshot), ["a", "b", "c"]);
 
         // A finished session is neither re-read nor re-statted.
         let before = registry.counters;
-        let (registry, changed, removed) = registry.scan(&bs, false).await?;
+        let (mut registry, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty() && removed.is_empty());
         assert_eq!(
             (registry.counters.stats, registry.counters.reads),
             (before.stats, before.reads)
         );
-        // Not even a change by a writer that does not mark the registry...
-        let mut status = session::read_status(&bs, "a").await?;
-        status.exit_code = Some(7);
-        session::write_status(&bs, "a", &status).await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert!(changed.is_empty());
-        // ...until the registry is marked: the cache entry is invalidated.
-        session::mark_registry_changed(&bs).await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert_eq!(ids(&changed), ["a"]);
-        assert_eq!(changed[0].exit_code, Some(7));
+        // Until the marker names it, or is started over.
+        for (code, start_over) in [(7, false), (100, true)] {
+            let mut status = session::read_status(&bs, "a").await?;
+            status.exit_code = Some(code);
+            fs::write(bs.status_path("a"), serde_json::to_vec(&status)?)?;
+            let (next, changed, _) = registry.scan(&bs).await?;
+            assert!(changed.is_empty());
+            if start_over {
+                fs::write(bs.registry_marker_path(), "")?;
+            } else {
+                session::mark_session_changed(&bs, "a").await?;
+            }
+            let (next, changed, _) = next.scan(&bs).await?;
+            assert_eq!(ids(&changed), ["a"]);
+            assert_eq!(changed[0].exit_code, Some(code));
+            registry = next;
+        }
 
         // A new live session is found and checked every scan, including its
         // owner's death, while the finished ones stay skipped.
         let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
         write_session(&bs, "live", owner.id(), session::State::Running).await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "running");
         owner.kill()?;
         owner.wait()?;
         let before = registry.counters;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "dead");
         assert!(!changed[0].alive);
@@ -1006,18 +884,18 @@ mod tests {
         assert_eq!(registry.counters.reads, before.reads);
 
         // A removed finished session is reported.
-        fs::remove_dir_all(bs.session_dir("b"))?;
-        let (registry, changed, removed) = registry.scan(&bs, false).await?;
+        delete(&bs, "b").await?;
+        let (registry, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty());
         assert_eq!(removed, ["b"]);
 
         // Notes on finished sessions mark the registry themselves.
         session::write_note(&bs, "c", "look").await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["c"]);
         assert_eq!(changed[0].note.as_deref(), Some("look"));
         session::clear_note(&bs, "c").await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(changed[0].note, None);
 
         // So do titles, set, replaced or cleared.
@@ -1028,33 +906,12 @@ mod tests {
             } else {
                 session::clear_title(&bs, "c").await?;
             }
-            let (next, changed, removed) = registry.scan(&bs, false).await?;
+            let (next, changed, removed) = registry.scan(&bs).await?;
             assert_eq!(ids(&changed), ["c"]);
             assert_eq!(changed[0].title.as_deref(), title);
             assert!(removed.is_empty());
             registry = next;
         }
-        // A title written without marking the registry (by hand) is caught by
-        // the next sweep, which covers the title, and not by a sync.
-        fs::write(bs.title_path("c"), "by hand\n")?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert!(changed.is_empty());
-        let (mut registry, changed, _) = registry.scan(&bs, true).await?;
-        assert!(changed.is_empty());
-        registry.swept_at = Some(Instant::now() - SWEEP_INTERVAL);
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert_eq!(ids(&changed), ["c"]);
-        assert_eq!(changed[0].title.as_deref(), Some("by hand"));
-
-        // The sweep catches any other unmarked change too.
-        status.exit_code = Some(11);
-        session::write_status(&bs, "a", &status).await?;
-        let mut registry = registry;
-        registry.swept_at = Some(Instant::now() - SWEEP_INTERVAL);
-        let (_, changed, removed) = registry.scan(&bs, false).await?;
-        assert_eq!(ids(&changed), ["a"]);
-        assert_eq!(changed[0].exit_code, Some(11));
-        assert!(removed.is_empty());
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1097,16 +954,15 @@ mod tests {
         write("live", owner.id(), session::State::Running, old).await?;
 
         let registry = Registry::default().recent(Some(chrono::Duration::days(1)));
-        let (registry, snapshot, _) = registry.scan(&bs, true).await?;
+        let (registry, snapshot, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&snapshot), ["dead", "live", "new"]);
         let dead_row = snapshot.iter().find(|s| s.id == "dead").unwrap();
         assert_eq!(dead_row.status, "dead");
 
         // Changes and removals of sessions the client never got stay silent.
         session::write_note(&bs, "old", "look").await?;
-        fs::remove_dir_all(bs.session_dir("gone"))?;
-        session::mark_registry_removed(&bs).await?;
-        let (registry, changed, removed) = registry.scan(&bs, true).await?;
+        delete(&bs, "gone").await?;
+        let (registry, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty(), "{changed:?}");
         assert!(removed.is_empty(), "{removed:?}");
 
@@ -1114,31 +970,30 @@ mod tests {
         owner.kill()?;
         owner.wait()?;
         write("live", owner.id(), session::State::Exited, Utc::now()).await?;
-        let (registry, changed, _) = registry.scan(&bs, true).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "exited");
 
         // A finished session that becomes recent again (a restart) appears.
         write("old", 1, session::State::Exited, Utc::now()).await?;
         session::mark_session_changed(&bs, "old").await?;
-        let (registry, changed, _) = registry.scan(&bs, true).await?;
+        let (registry, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["old"]);
         assert_eq!(changed[0].note.as_deref(), Some("look"));
 
         // Reported sessions that age out keep streaming changes and removal.
         let mut registry = registry.recent(Some(chrono::Duration::zero()));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let (next, changed, removed) = registry.scan(&bs, true).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (next, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty() && removed.is_empty());
         registry = next;
         session::write_title(&bs, "new", "renamed").await?;
-        let (next, changed, _) = registry.scan(&bs, false).await?;
+        let (next, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["new"]);
         assert_eq!(changed[0].title.as_deref(), Some("renamed"));
         registry = next;
-        fs::remove_dir_all(bs.session_dir("new"))?;
-        session::mark_registry_removed(&bs).await?;
-        let (_, changed, removed) = registry.scan(&bs, false).await?;
+        delete(&bs, "new").await?;
+        let (_, changed, removed) = registry.scan(&bs).await?;
         assert!(changed.is_empty());
         assert_eq!(removed, ["new"]);
         fs::remove_dir_all(root)?;
@@ -1151,7 +1006,7 @@ mod tests {
         let bs = Babysit::new(&root);
         write_session(&bs, "job", 1, session::State::Exited).await?;
         write_session(&bs, "other", 1, session::State::Exited).await?;
-        let (registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        let (registry, snapshot, _) = Registry::default().scan(&bs).await?;
         assert_eq!(ids(&snapshot), ["job", "other"]);
 
         // Prune, then start a new session under the same id before the next
@@ -1160,7 +1015,7 @@ mod tests {
         bs.prune(&NamespaceFilter::All, None, false, true).await?;
         let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
         write_session(&bs, "job", owner.id(), session::State::Running).await?;
-        let (registry, changed, removed) = registry.scan(&bs, false).await?;
+        let (registry, changed, removed) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["job"]);
         assert_eq!(changed[0].status, "running");
         assert_eq!(removed, ["other"]);
@@ -1168,7 +1023,7 @@ mod tests {
         // The new session is live, so it is checked every scan.
         owner.kill()?;
         owner.wait()?;
-        let (_, changed, _) = registry.scan(&bs, false).await?;
+        let (_, changed, _) = registry.scan(&bs).await?;
         assert_eq!(ids(&changed), ["job"]);
         assert_eq!(changed[0].status, "dead");
         fs::remove_dir_all(root)?;
@@ -1184,7 +1039,7 @@ mod tests {
         write_session(&bs, "done", 1, session::State::Exited).await?;
         session::write_activity(&bs, "live", Activity::Idle).await?;
         session::write_activity(&bs, "done", Activity::Busy).await?;
-        let (mut registry, snapshot, _) = Registry::default().scan(&bs, false).await?;
+        let (mut registry, snapshot, _) = Registry::default().scan(&bs).await?;
         let activity = |sessions: &[Arc<SessionInfo>], id: &str| {
             sessions.iter().find(|s| s.id == id).unwrap().activity
         };
@@ -1206,7 +1061,7 @@ mod tests {
                 Some(activity) => session::write_activity(&bs, "live", activity).await?,
                 None => session::clear_activity(&bs, "live").await?,
             }
-            let (next, changed, removed) = registry.scan(&bs, false).await?;
+            let (next, changed, removed) = registry.scan(&bs).await?;
             assert_eq!(ids(&changed), ["live"]);
             assert_eq!(changed[0].activity, stored);
             assert!(removed.is_empty());
@@ -1214,47 +1069,112 @@ mod tests {
         }
         // An unchanged activity file is neither re-read nor reported.
         session::write_activity(&bs, "live", Activity::Busy).await?;
-        let (next, changed, _) = registry.scan(&bs, false).await?;
+        let (next, changed, _) = registry.scan(&bs).await?;
         assert_eq!(changed[0].activity, Some(Activity::Busy));
         let before = next.counters;
-        let (next, changed, _) = next.scan(&bs, false).await?;
+        let (next, changed, _) = next.scan(&bs).await?;
         assert!(changed.is_empty());
         assert_eq!(next.counters.reads, before.reads);
         // Rewriting the same value is not a change either.
         session::write_activity(&bs, "live", Activity::Busy).await?;
-        let (next, changed, _) = next.scan(&bs, false).await?;
+        let (next, changed, _) = next.scan(&bs).await?;
         assert!(changed.is_empty());
         // A finished session's activity changes are not reported.
         session::write_activity(&bs, "done", Activity::Idle).await?;
-        let (next, changed, _) = next.scan(&bs, true).await?;
+        let (next, changed, _) = next.scan(&bs).await?;
         assert!(changed.is_empty());
 
         // Once the owner dies, the stored activity is no longer reported.
         owner.kill()?;
         owner.wait()?;
-        let (next, changed, _) = next.scan(&bs, false).await?;
+        let (next, changed, _) = next.scan(&bs).await?;
         assert_eq!(ids(&changed), ["live"]);
         assert_eq!(changed[0].status, "dead");
         assert_eq!(changed[0].activity, None);
         session::write_activity(&bs, "live", Activity::Idle).await?;
-        let (_, changed, _) = next.scan(&bs, false).await?;
+        let (_, changed, _) = next.scan(&bs).await?;
         assert!(changed.is_empty());
         fs::remove_dir_all(root)?;
         Ok(())
     }
 
-    /// With a kernel watch on the sessions directory, the cost of a scan,
-    /// sync or not, does not grow with sessions outside the stream's scope.
+    /// Finished sessions, however many, cost a scan nothing: neither when
+    /// nothing changed, nor when a session starts, ends, is changed or is
+    /// deleted; and with a window, old ones not even the first scan.
     #[tokio::test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    async fn registry_rechecks_only_sessions_in_scope() -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
+    async fn the_cost_of_a_scan_does_not_grow_with_finished_sessions() -> Result<()> {
+        async fn work(old: usize, window: Option<chrono::Duration>) -> Result<Vec<Counters>> {
+            let root = temp_root(&format!("registry-cost-{old}"));
+            let bs = Babysit::new(&root);
+            for n in 0..old {
+                let id = format!("old-{n}");
+                write_session(&bs, &id, 1, session::State::Exited).await?;
+                let status = Status {
+                    state: session::State::Exited,
+                    last_change: Utc::now() - chrono::Duration::days(3),
+                    ..Status::starting()
+                };
+                session::write_status(&bs, &id, &status).await?;
+            }
+            // As if they had also been started then.
+            fs::remove_dir_all(root.join("finished"))?;
+            index::rebuild(&bs)?;
+            write_session(&bs, "job", 1, session::State::Exited).await?;
+            write_session(&bs, "live", 1, session::State::Running).await?;
+
+            let mut work = Vec::new();
+            let mut registry = Registry::default().recent(window);
+            let mut last = registry.counters;
+            for step in 0..7 {
+                match step {
+                    2 => drop(session::write_title(&bs, "job", "title").await?),
+                    3 => write_session(&bs, "new", 1, session::State::Running).await?,
+                    4 => write_session(&bs, "new", 1, session::State::Exited).await?,
+                    5 => write_session(&bs, "short", 1, session::State::Exited).await?,
+                    6 => delete(&bs, "job").await?,
+                    _ => {}
+                }
+                let (next, changed, removed) = registry.scan(&bs).await?;
+                registry = next;
+                match step {
+                    0 if window.is_some() => assert_eq!(ids(&changed), ["job", "live"]),
+                    0 => assert_eq!(changed.len(), old + 2),
+                    1 => assert!(changed.is_empty()),
+                    2 => assert_eq!(ids(&changed), ["job"]),
+                    3 | 4 => assert_eq!(ids(&changed), ["new"]),
+                    5 => assert_eq!(ids(&changed), ["short"]),
+                    _ => assert!(changed.is_empty()),
+                }
+                assert_eq!(removed, if step == 6 { vec!["job"] } else { vec![] });
+                let now = registry.counters;
+                work.push(Counters {
+                    listings: now.listings - last.listings,
+                    stats: now.stats - last.stats,
+                    reads: now.reads - last.reads,
+                });
+                last = now;
+            }
+            fs::remove_dir_all(root)?;
+            Ok(work)
+        }
+        let day = Some(chrono::Duration::days(1));
+        assert_eq!(work(3, day).await?, work(60, day).await?);
+        // Without a window the first scan reports them all.
+        assert_eq!(work(3, None).await?[1..], work(60, None).await?[1..]);
+        Ok(())
+    }
+
+    /// Sessions out of scope are remembered, and one replaced by a session in
+    /// scope under the same id is noticed.
+    #[tokio::test]
+    async fn registry_skips_sessions_out_of_scope() -> Result<()> {
         let root = temp_root("registry-scope");
         let bs = Babysit::new(&root);
-        let write = |id: &str, namespace: &str, state: session::State| {
+        let write = async |id: &str, namespace: &str| {
             let meta = Meta {
                 id: id.into(),
-                cmd: vec!["cmd".into(), id.into()],
+                cmd: vec!["cmd".into()],
                 babysit_pid: 1,
                 babysit_start: None,
                 started_at: Utc::now(),
@@ -1262,150 +1182,58 @@ mod tests {
                 parent: None,
                 cwd: None,
             };
+            session::write_meta(&bs, &meta).await?;
             let status = Status {
-                state,
-                exit_code: state.is_terminal().then_some(0),
+                state: session::State::Exited,
+                exit_code: Some(0),
                 ..Status::starting()
             };
-            let (bs, id) = (bs.clone(), id.to_string());
-            async move {
-                session::write_meta(&bs, &meta).await?;
-                session::write_status(&bs, &id, &status).await
-            }
+            session::write_status(&bs, id, &status).await
         };
-        for id in ["mine-1", "mine-2"] {
-            write(id, "pi/a", session::State::Exited).await?;
-        }
-        for n in 0..20 {
-            write(&format!("other-{n}"), "pi/b", session::State::Exited).await?;
-        }
+        write("mine", "pi/a").await?;
+        write("other", "pi/b").await?;
+        write("replaced", "pi/b").await?;
         let filter = NamespaceFilter::Exact("pi/a".into());
-        let (registry, snapshot, _) = Registry::new(filter).scan(&bs, true).await?;
-        assert_eq!(ids(&snapshot), ["mine-1", "mine-2"]);
-        assert_eq!(registry.excluded.len(), 20);
-        assert!(registry.watch.is_some());
+        let (registry, snapshot, _) = Registry::new(filter).scan(&bs).await?;
+        assert_eq!(ids(&snapshot), ["mine"]);
+        assert_eq!(registry.excluded.len(), 2);
 
-        // A sync neither lists the directory nor checks finished sessions.
+        session::write_title(&bs, "other", "elsewhere").await?;
         let before = registry.counters;
-        let (registry, changed, removed) = registry.scan(&bs, true).await?;
-        assert!(changed.is_empty() && removed.is_empty());
-        assert_eq!(registry.counters.listings, before.listings);
-        assert_eq!(registry.counters.stats, before.stats);
+        let (registry, changed, _) = registry.scan(&bs).await?;
+        assert!(changed.is_empty());
         assert_eq!(registry.counters.reads, before.reads);
-        // Nor does the title of a session out of scope.
-        session::write_title(&bs, "other-3", "elsewhere").await?;
-        let before = registry.counters;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert!(changed.is_empty());
-        assert_eq!(registry.counters.stats, before.stats);
 
-        // A title in scope checks the files of that session alone.
-        session::write_title(&bs, "mine-1", "here").await?;
-        let before = registry.counters;
-        let (registry, changed, _) = registry.scan(&bs, true).await?;
-        assert_eq!(ids(&changed), ["mine-1"]);
-        assert_eq!(changed[0].title.as_deref(), Some("here"));
-        assert_eq!(registry.counters.stats - before.stats, 4);
-
-        // A new session is listed at once, and the directory is not listed
-        // again while unchanged, although its stamp is too recent to trust.
-        write("mine-3", "pi/a", session::State::Running).await?;
-        let before = registry.counters;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert_eq!(ids(&changed), ["mine-3"]);
-        assert_eq!(registry.counters.listings, before.listings + 1);
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert!(changed.is_empty());
-        assert_eq!(registry.counters.listings, before.listings + 1);
-
-        // An out-of-scope session replaced without a mark by one in scope
-        // under the same id, here with its inode number reused: a sync sees
-        // it, since the directory changed since out-of-scope sessions were
-        // last checked.
-        fs::remove_dir_all(bs.session_dir("other-7"))?;
-        write("other-7", "pi/a", session::State::Exited).await?;
-        let mut registry = registry;
-        registry.excluded.get_mut("other-7").unwrap().dir =
-            fs::metadata(bs.session_dir("other-7"))?.ino();
-        let (registry, changed, removed) = registry.scan(&bs, true).await?;
-        assert_eq!(ids(&changed), ["other-7"]);
-        assert_eq!(changed[0].namespace.as_deref(), Some("pi/a"));
-        assert!(removed.is_empty());
-        // That check is not repeated while the directory stays unchanged.
-        let before = registry.counters;
-        let (registry, _, _) = registry.scan(&bs, true).await?;
-        assert_eq!(registry.counters.listings, before.listings);
-        // Only the live session's files and its activity (mine-3).
-        assert_eq!(registry.counters.stats - before.stats, 4 + 1);
-
-        // A removal by babysit marks it, so even a stream that is not syncing
-        // re-checks out-of-scope sessions.
-        fs::remove_dir_all(bs.session_dir("other-8"))?;
-        write("other-8", "pi/a", session::State::Exited).await?;
-        let mut registry = registry;
-        registry.excluded.get_mut("other-8").unwrap().dir =
-            fs::metadata(bs.session_dir("other-8"))?.ino();
-        // (Consume the directory change first, as an earlier scan would.)
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert!(changed.is_empty());
-        session::mark_registry_removed(&bs).await?;
-        let (_, changed, removed) = registry.scan(&bs, false).await?;
-        assert_eq!(ids(&changed), ["other-8"]);
+        delete(&bs, "replaced").await?;
+        write("replaced", "pi/a").await?;
+        let (_, changed, removed) = registry.scan(&bs).await?;
+        assert_eq!(ids(&changed), ["replaced"]);
         assert!(removed.is_empty());
         fs::remove_dir_all(root)?;
         Ok(())
     }
 
+    /// A stream's snapshot equals `list`, whose cache saves it the reads of
+    /// finished sessions.
     #[tokio::test]
-    async fn registry_lists_the_directory_only_after_it_changes() -> Result<()> {
-        let root = temp_root("registry-listing");
+    async fn the_first_scan_uses_the_cache_of_list() -> Result<()> {
+        let root = temp_root("registry-seed");
         let bs = Babysit::new(&root);
         for id in ["a", "b"] {
             write_session(&bs, id, 1, session::State::Killed).await?;
         }
         session::write_title(&bs, "a", "cached title").await?;
-        let mut owner = std::process::Command::new("sleep").arg("60").spawn()?;
-        write_session(&bs, "live", owner.id(), session::State::Running).await?;
+        write_session(&bs, "live", 1, session::State::Running).await?;
         // Let every stamp become old enough to trust.
-        tokio::time::sleep(crate::cache::RACY_MARGIN + Duration::from_millis(200)).await;
-
-        // `list` caches the finished sessions; a new stream's snapshot then
-        // reads only the live one, and matches `list` (titles included).
+        tokio::time::sleep(crate::cache::RACY_MARGIN + std::time::Duration::from_millis(200)).await;
         let listed = bs.list_sessions().await?;
         assert_eq!(ListCache::load(&bs).len(), 2);
-        let (registry, snapshot, _) = Registry::default().scan(&bs, true).await?;
+        let (registry, snapshot, _) = Registry::default().scan(&bs).await?;
         assert!(snapshot.iter().map(|info| &**info).eq(&listed));
-        let a = snapshot.iter().find(|s| s.id == "a").unwrap();
-        assert_eq!(a.title.as_deref(), Some("cached title"));
         assert_eq!(
             registry.counters.reads, 4,
             "meta, status, note and title of the live session"
         );
-        assert_eq!(registry.counters.listings, 1);
-
-        // The listing was trusted, so an unchanged directory is not listed
-        // again, while the live session is still checked.
-        owner.kill()?;
-        owner.wait()?;
-        let before = registry.counters;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert_eq!(registry.counters.listings, before.listings);
-        // Its four files, its activity, and its status again after the owner
-        // was found dead.
-        assert_eq!(registry.counters.stats - before.stats, 6);
-        assert_eq!(ids(&changed), ["live"]);
-        assert_eq!(changed[0].status, "dead");
-
-        // A new session changes the directory, which is listed again at once.
-        write_session(&bs, "new", 1, session::State::Exited).await?;
-        let (registry, changed, _) = registry.scan(&bs, false).await?;
-        assert_eq!(registry.counters.listings, before.listings + 1);
-        assert_eq!(ids(&changed), ["new"]);
-        // So is a removal, even in the same tick as the last listing.
-        fs::remove_dir_all(bs.session_dir("a"))?;
-        let (_, changed, removed) = registry.scan(&bs, false).await?;
-        assert!(changed.is_empty());
-        assert_eq!(removed, ["a"]);
         fs::remove_dir_all(root)?;
         Ok(())
     }

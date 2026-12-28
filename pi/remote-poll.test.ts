@@ -55,7 +55,7 @@ await new Promise(r => setTimeout(r, ${waitMs}));
 const statusText = widget?.render(200).join("\\n") ?? "";
 await hooks.get('session_shutdown')({ reason: 'reload' });
 const lines = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n');
-const connects = host => lines.filter(l => l === host + ' events --interval 1s').length;
+const connects = host => lines.filter(l => l === host + ' events --interval 1s --recent 1d').length;
 const readMeta = id => JSON.parse(fs.readFileSync(${JSON.stringify(meta)} + '/' + id + '.json', 'utf8'));
 ${assertions}
 console.log('remote poll scenario passed');

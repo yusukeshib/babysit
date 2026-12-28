@@ -433,8 +433,12 @@ fn read_sessions_probed(
     now: std::time::SystemTime,
     probe: &(impl Fn(&Meta) -> bool + Sync),
 ) -> Result<(Vec<SessionFiles>, usize)> {
-    let ids = list_ids_blocking(bs)?;
-    let mut cache = ListCache::load(bs);
+    // The cache holds every session, so a recent list does without: loading it
+    // takes longer the more sessions were ever run.
+    let (ids, mut cache) = match since {
+        Some(since) => (crate::index::candidates(bs, since)?, ListCache::default()),
+        None => (list_ids_blocking(bs)?, ListCache::load(bs)),
+    };
     // A session without a readable status is starting, so always recent.
     let reported = |meta: &Meta, status: Option<&Status>| {
         filter.matches(meta.namespace.as_deref())
@@ -442,8 +446,8 @@ fn read_sessions_probed(
                 .zip(status)
                 .is_none_or(|(cutoff, status)| is_recent(status, cutoff))
     };
-    // Every session is read, whatever `filter`, so the cache stays complete;
-    // only reported ones are copied out.
+    // Without `since` every session is read, whatever `filter`, so the cache
+    // stays complete; only reported ones are copied out.
     let observe = |id: String| -> Observed {
         let stamps = session_stamps(bs, &id);
         if let Some(finished) = cache.get(&id, &stamps) {
@@ -520,7 +524,7 @@ fn read_sessions_probed(
     let hits = observed.iter().filter(|o| o.hit).count();
     let added = observed.iter().any(|o| o.finished.is_some());
     // Rewrite when a session finished, or a cached one was removed or changed.
-    let save = added || hits != cache.len();
+    let save = since.is_none() && (added || hits != cache.len());
     let mut sessions = Vec::with_capacity(observed.len());
     let mut finished = HashMap::new();
     for observed in observed {
@@ -545,7 +549,10 @@ fn read_sessions_probed(
 
 /// `items.map(f)` in order, split across a few scoped threads when there are
 /// many items.
-fn map_in_parallel<T: Send, U: Send>(items: Vec<T>, f: &(impl Fn(T) -> U + Sync)) -> Vec<U> {
+pub(crate) fn map_in_parallel<T: Send, U: Send>(
+    items: Vec<T>,
+    f: &(impl Fn(T) -> U + Sync),
+) -> Vec<U> {
     let readers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(MAX_READERS)
@@ -1014,12 +1021,29 @@ pub async fn read_size(bs: &Babysit, id: &str) -> Option<(u16, u16)> {
 /// none.
 async fn write_meta_json(bs: &Babysit, meta: &Meta, json: Vec<u8>) -> Result<()> {
     ensure_session_dir(bs, &meta.id).await?;
+    // Before the metadata, so that a session with metadata is always indexed.
+    let indexed = {
+        let (bs, id) = (bs.clone(), meta.id.clone());
+        tokio::task::spawn_blocking(move || crate::index::add_live(&bs, &id)).await?
+    };
+    // A spilled session is found in the spill directory.
+    if let Err(error) = indexed
+        && !crate::spill::is_spilled(bs, &meta.id)
+    {
+        return Err(error).with_context(|| format!("indexing session {}", meta.id));
+    }
     write_atomic(&bs.meta_path(&meta.id), &json).await
 }
 
 /// Record a session's live state atomically (temp file + rename).
 pub async fn write_status(bs: &Babysit, id: &str, status: &Status) -> Result<()> {
-    write_atomic(&bs.status_path(id), &serde_json::to_vec_pretty(status)?).await
+    write_atomic(&bs.status_path(id), &serde_json::to_vec_pretty(status)?).await?;
+    if status.state.is_terminal() {
+        let (bs, id, at) = (bs.clone(), id.to_owned(), status.last_change);
+        // On failure it stays indexed as unfinished, which readers correct.
+        let _ = tokio::task::spawn_blocking(move || crate::index::finish(&bs, &id, at)).await?;
+    }
+    Ok(())
 }
 
 pub async fn read_meta(bs: &Babysit, id: &str) -> Result<Meta> {
@@ -1202,15 +1226,16 @@ const MARKER_MAX_BYTES: u64 = 64 * 1024;
 /// the sessions named since it last read it (see [`marked_since`]). Call it
 /// after the change itself.
 pub(crate) async fn mark_session_changed(bs: &Babysit, id: &str) -> Result<()> {
-    append_marker(bs, Some(id)).await
+    store_marker(bs, &bs.registry_marker_path(), marker_line(id), append_line).await
 }
 
-/// Like [`mark_session_changed`], for a change that may concern any session,
-/// such as a removal (the directory listing shows removals, but not an id
-/// reused by a directory with the same inode number): streams re-check every
-/// finished session.
-pub(crate) async fn mark_registry_changed(bs: &Babysit) -> Result<()> {
-    append_marker(bs, None).await
+/// Like [`mark_session_changed`], for sessions that were deleted.
+pub(crate) async fn mark_sessions_removed(bs: &Babysit, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let lines = ids.iter().map(|id| marker_line(id)).collect();
+    store_marker(bs, &bs.registry_marker_path(), lines, append_line).await
 }
 
 /// What the registry marker says changed between two reads of it.
@@ -1220,15 +1245,6 @@ pub(crate) enum Marked {
     Sessions(std::collections::HashSet<String>),
     /// Possibly every session.
     All,
-}
-
-impl Marked {
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        match self {
-            Self::Sessions(ids) => ids.contains(id),
-            Self::All => true,
-        }
-    }
 }
 
 /// Compare the registry marker's contents with those of an earlier read.
@@ -1266,7 +1282,7 @@ fn spill_marker_path(bs: &Babysit, path: &Path) -> Option<PathBuf> {
     Some(bs.spill_dir()?.join(path.file_name()?))
 }
 
-/// The contents of the marker at `path` (see [`mark_registry_changed`]): the disk's
+/// The contents of the marker at `path` (see [`mark_session_changed`]): the disk's
 /// and the spill directory's, which it is written to while the disk is full.
 pub(crate) fn read_marker(bs: &Babysit, path: &Path) -> Option<Vec<u8>> {
     let disk = std::fs::read(path).ok();
@@ -1277,17 +1293,8 @@ pub(crate) fn read_marker(bs: &Babysit, path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-/// Like [`mark_registry_changed`], after removing sessions: streams then also
-/// re-check sessions outside their namespace, one of which a new session may
-/// have replaced under the same id (and inode number) in the meantime.
-pub(crate) async fn mark_registry_removed(bs: &Babysit) -> Result<()> {
-    write_marker(bs, &bs.registry_removal_marker_path()).await?;
-    mark_registry_changed(bs).await
-}
-
-/// A line no other marker write has: `pid nanos count`, then the session's id
-/// if one is given.
-fn marker_line(id: Option<&str>) -> String {
+/// A line no other marker write has: `pid nanos count`, then the session's id.
+fn marker_line(id: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -1295,13 +1302,7 @@ fn marker_line(id: Option<&str>) -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let count = WRITES.fetch_add(1, Ordering::Relaxed);
-    let id = id.map(|id| format!(" {id}")).unwrap_or_default();
-    format!("{} {nanos} {count}{id}\n", std::process::id())
-}
-
-/// Append a line to the registry marker.
-async fn append_marker(bs: &Babysit, id: Option<&str>) -> Result<()> {
-    store_marker(bs, &bs.registry_marker_path(), marker_line(id), append_line).await
+    format!("{} {nanos} {count} {id}\n", std::process::id())
 }
 
 /// Append `line` in one write, so that concurrent writers do not mix. A file
@@ -1318,14 +1319,6 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         file.set_len(0)?;
     }
     file.write_all(line.as_bytes())
-}
-
-/// Store unique contents in a marker file.
-async fn write_marker(bs: &Babysit, path: &Path) -> Result<()> {
-    store_marker(bs, path, marker_line(None), |path, line| {
-        std::fs::write(path, line)
-    })
-    .await
 }
 
 /// Write `line` to the marker at `path` with `write`, or to the spill
@@ -1506,7 +1499,7 @@ pub async fn list_ids(bs: &Babysit) -> Result<Vec<String>> {
     tokio::task::spawn_blocking(move || list_ids_blocking(&bs)).await?
 }
 
-fn list_ids_blocking(bs: &Babysit) -> Result<Vec<String>> {
+pub(crate) fn list_ids_blocking(bs: &Babysit) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for (dir, spill) in registry_dirs(bs) {
         let entries = match std::fs::read_dir(&dir) {
@@ -2263,19 +2256,17 @@ mod tests {
             "old-dead",
             "old-running",
         ];
-        // Read from the files, then (stamps trusted, as of a later `now`)
-        // from the cache: the same sessions either way.
+        // Whether or not a full list filled the cache, which it neither reads
+        // nor rewrites.
         let later = std::time::SystemTime::now() + 2 * crate::cache::RACY_MARGIN;
-        let (fresh, hits) =
-            read_sessions_blocking(&bs, &NamespaceFilter::All, since, later).unwrap();
-        assert_eq!(hits, 0);
-        assert_eq!(ids(fresh), expected);
-        // The cache still covers every finished session, reported or not.
-        assert_eq!(ListCache::load(&bs).len(), 5);
-        let (cached, hits) =
-            read_sessions_blocking(&bs, &NamespaceFilter::All, since, later).unwrap();
-        assert_eq!(hits, 5);
-        assert_eq!(ids(cached), expected);
+        for cached in [0, 5] {
+            let (recent, hits) =
+                read_sessions_blocking(&bs, &NamespaceFilter::All, since, later).unwrap();
+            assert_eq!(hits, 0);
+            assert_eq!(ids(recent), expected);
+            assert_eq!(ListCache::load(&bs).len(), cached);
+            read_sessions_blocking(&bs, &NamespaceFilter::All, None, later).unwrap();
+        }
         // Namespaces still apply.
         let (in_a, _) =
             read_sessions_blocking(&bs, &NamespaceFilter::Exact("a".into()), since, later).unwrap();
@@ -2443,6 +2434,93 @@ mod tests {
         let now = read_marker(&bs, &path);
         assert!(now.as_ref().unwrap().len() < 100);
         assert_eq!(marked_since(Some(&large), now.as_deref()), Marked::All);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_recent_list_equals_the_filtered_full_list_with_or_without_an_index() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-index-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let bs = Babysit::new(&root);
+        let now = Utc::now();
+        let write = async |id: &str, state: State, minutes: i64| {
+            let meta = Meta {
+                id: id.into(),
+                cmd: vec!["true".into()],
+                babysit_pid: 0x7fff_fff0,
+                babysit_start: None,
+                started_at: now - chrono::Duration::days(30),
+                namespace: None,
+                parent: None,
+                cwd: None,
+            };
+            write_meta(&bs, &meta).await.unwrap();
+            let status = Status {
+                state,
+                exit_code: state.is_terminal().then_some(0),
+                last_change: now - chrono::Duration::minutes(minutes),
+                ..Status::starting()
+            };
+            write_status(&bs, id, &status).await.unwrap();
+        };
+        for (n, minutes) in [0, 1, 59, 60, 61, 119, 120, 1439, 1441, 40_000]
+            .iter()
+            .enumerate()
+        {
+            write(&format!("done-{n}"), State::Exited, *minutes).await;
+        }
+        write("dead", State::Running, 50_000).await;
+        write("starting", State::Starting, 50_000).await;
+
+        let same = async |bs: &Babysit| {
+            for minutes in [0, 2, 60, 120, 1440, 100_000] {
+                let cutoff = now - chrono::Duration::minutes(minutes);
+                let sorted = |sessions: Vec<SessionFiles>| {
+                    let mut ids: Vec<_> = sessions.into_iter().map(|s| s.meta.id).collect();
+                    ids.sort();
+                    ids
+                };
+                let all = read_sessions(bs, &NamespaceFilter::All, None)
+                    .await
+                    .unwrap();
+                let expected = sorted(
+                    all.into_iter()
+                        .filter(|s| is_recent(s.status.as_ref().unwrap(), cutoff))
+                        .collect(),
+                );
+                let recent = read_sessions(bs, &NamespaceFilter::All, Some(cutoff));
+                assert_eq!(sorted(recent.await.unwrap()), expected, "{minutes} minutes");
+            }
+        };
+        same(&bs).await;
+        // Sessions from before the index.
+        std::fs::remove_dir_all(root.join("live")).unwrap();
+        std::fs::remove_dir_all(root.join("finished")).unwrap();
+        same(&bs).await;
+        // A worker without the index finishes a session: only its status changes.
+        let status = Status {
+            state: State::Exited,
+            exit_code: Some(0),
+            last_change: now,
+            ..Status::starting()
+        };
+        write_atomic(
+            &bs.status_path("dead"),
+            &serde_json::to_vec(&status).unwrap(),
+        )
+        .await
+        .unwrap();
+        same(&bs).await;
+        // A deleted session, still indexed.
+        std::fs::remove_dir_all(bs.session_dir("done-0")).unwrap();
+        same(&bs).await;
+
+        // Old sessions are not candidates at all.
+        let ids = crate::index::candidates(&bs, now).unwrap();
+        assert!(!ids.contains(&"done-9".to_string()), "{ids:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

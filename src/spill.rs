@@ -108,6 +108,8 @@ fn move_blocking(bs: &Babysit, id: &str, spill: &Path, hub: Option<&OutputHub>) 
             .with_context(|| format!("creating {}", moving.display()))?;
         let staged = moving.join(id);
         let _ = std::fs::remove_dir_all(&staged);
+        // On disk it is found through the index only.
+        crate::index::add_live(bs, id).with_context(|| format!("indexing session `{id}`"))?;
         let started = SystemTime::now();
         let relocate = || -> std::io::Result<PathBuf> {
             let copied = std::fs::DirBuilder::new()
@@ -137,6 +139,7 @@ fn move_blocking(bs: &Babysit, id: &str, spill: &Path, hub: Option<&OutputHub>) 
     }
     // On disk (now, or by an earlier move that did not finish removing it).
     std::fs::remove_dir_all(spill).with_context(|| format!("removing {}", spill.display()))?;
+    let _ = crate::index::settle(bs, id);
     Ok(())
 }
 
