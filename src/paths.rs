@@ -144,10 +144,10 @@ impl Babysit {
         self.root.join("sessions")
     }
 
-    /// `<root>/registry.changed` — rewritten whenever a session changes in a
-    /// way `babysit events` does not otherwise watch for (a finished session's
-    /// note or title, a removal), so streams can skip re-checking finished
-    /// sessions.
+    /// `<root>/registry.changed` — gets a line, with the session's id,
+    /// whenever a session changes in a way `babysit events` does not otherwise
+    /// watch for (a finished session's note, title or parent, a removal), so
+    /// streams can skip re-checking the other finished sessions.
     pub(crate) fn registry_marker_path(&self) -> PathBuf {
         self.root.join("registry.changed")
     }

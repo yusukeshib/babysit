@@ -2642,8 +2642,8 @@ test("index.ts imports only gc.mjs exports that every release has, so /reload su
 });
 
 test("every host's registry is observed with one events channel and no namespace filter", () => {
-	expect(registryEventsArgs(LOCAL_HOST)).toEqual(["events"]);
-	expect(registryEventsArgs("ts://box")).toEqual(["--host", "ts://box", "events"]);
+	expect(registryEventsArgs(LOCAL_HOST)).toEqual(["events", "--interval", "1s"]);
+	expect(registryEventsArgs("ts://box")).toEqual(["--host", "ts://box", "events", "--interval", "1s"]);
 	expect(hostLabel(LOCAL_HOST)).toBe("this machine");
 	expect(hostLabel("user@box")).toBe("user@box");
 });

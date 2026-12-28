@@ -131,8 +131,8 @@ pub(crate) struct Feed {
     state: Mutex<State>,
     /// Incremented after every scan.
     scans: watch::Sender<u64>,
-    /// The last sync ticket handed out: a scan that starts after it
-    /// re-checks every session.
+    /// The last sync ticket handed out: a scan that starts after it covers
+    /// the changes made before it.
     syncs: watch::Sender<u64>,
 }
 
@@ -191,8 +191,7 @@ impl Feed {
         (!self.state.lock().unwrap().loaded).then(|| "the sessions are not loaded yet".into())
     }
 
-    /// Returns once a scan that started after this call re-checked every
-    /// session.
+    /// Returns once a scan that started after this call completed.
     async fn sync(&self) {
         let mut scans = self.scans.subscribe();
         let mut ticket = 0;
