@@ -492,9 +492,14 @@ function closeRegistryChannels(): void {
 	registryChannels.clear();
 }
 
-/** `babysit` arguments that stream a host's whole registry (no namespace filter). */
+/**
+ * `babysit` arguments that stream a host's whole registry (no namespace filter).
+ * From an interval of 1s, `babysit serve` answers from the registry it keeps in
+ * memory; with a shorter one, every pi would scan and hold the whole registry
+ * itself. Explicit queries sync, so they do not wait for the interval.
+ */
 export function registryEventsArgs(host: string): string[] {
-	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "events"];
+	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "events", "--interval", "1s"];
 }
 
 /**

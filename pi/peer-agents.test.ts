@@ -250,7 +250,7 @@ assert.equal(prompts[1].message, sender + 'Help the user');
 // Both agents on their hosts share one events channel per host.
 assert.equal(read().calls.filter((c) => c.args[0] === 'events' && c.host === 'local').length, 1);
 assert.equal(read().calls.filter((c) => c.args[0] === 'events' && c.host === 'ts://alpha').length, 1);
-assert(read().calls.filter((c) => c.args[0] === 'events').every((c) => c.args.length === 1));
+assert(read().calls.filter((c) => c.args[0] === 'events').every((c) => c.args.join(' ') === 'events --interval 1s'));
 
 // noParent applies only to agents.
 const rejected = await call('run', { noParent: true, command: 'true' });

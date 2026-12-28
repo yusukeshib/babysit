@@ -1101,7 +1101,7 @@ pub(crate) async fn write_parent(
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(error).with_context(|| format!("writing parent for {id}"));
     }
-    mark_registry_changed(bs).await?;
+    mark_session_changed(bs, id).await?;
     Ok(parent_host)
 }
 
@@ -1167,7 +1167,7 @@ async fn check_new_parent(bs: &Babysit, id: &str, parent: &str) -> Result<Option
 pub async fn write_note(bs: &Babysit, id: &str, message: &str) -> Result<()> {
     ensure_session_dir(bs, id).await?;
     write_atomic(&bs.note_path(id), message.as_bytes()).await?;
-    mark_registry_changed(bs).await
+    mark_session_changed(bs, id).await
 }
 
 /// A temp file name in `dir` for writing `name` by rename, unique across
@@ -1187,20 +1187,78 @@ fn unique_temp_path(dir: &Path, name: &str) -> PathBuf {
 /// Clear a session's attention note (`babysit unflag`). Missing note is fine.
 pub async fn clear_note(bs: &Babysit, id: &str) -> Result<()> {
     match tokio::fs::remove_file(bs.note_path(id)).await {
-        Ok(()) => mark_registry_changed(bs).await,
+        Ok(()) => mark_session_changed(bs, id).await,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Tell `babysit events` streams that a session may have changed in a way they
-/// do not otherwise watch for: a finished session's note or title, or a removal (the
-/// directory listing shows removals, but not an id reused by a directory with
-/// the same inode number). Streams re-check finished sessions when the
-/// marker's contents change, so each write stores unique contents. Call it
+/// Size from which the registry marker is started over by its next writer.
+const MARKER_MAX_BYTES: u64 = 64 * 1024;
+
+/// Tell `babysit events` streams that session `id` changed in a way they do
+/// not otherwise watch for: a finished session's note, title or parent. The
+/// marker is a journal with a line per change, so that a stream re-checks only
+/// the sessions named since it last read it (see [`marked_since`]). Call it
 /// after the change itself.
+pub(crate) async fn mark_session_changed(bs: &Babysit, id: &str) -> Result<()> {
+    append_marker(bs, Some(id)).await
+}
+
+/// Like [`mark_session_changed`], for a change that may concern any session,
+/// such as a removal (the directory listing shows removals, but not an id
+/// reused by a directory with the same inode number): streams re-check every
+/// finished session.
 pub(crate) async fn mark_registry_changed(bs: &Babysit) -> Result<()> {
-    write_marker(bs, &bs.registry_marker_path()).await
+    append_marker(bs, None).await
+}
+
+/// What the registry marker says changed between two reads of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Marked {
+    /// Only these sessions (possibly none).
+    Sessions(std::collections::HashSet<String>),
+    /// Possibly every session.
+    All,
+}
+
+impl Marked {
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Sessions(ids) => ids.contains(id),
+            Self::All => true,
+        }
+    }
+}
+
+/// Compare the registry marker's contents with those of an earlier read.
+/// Anything but whole lines naming a session appended to the earlier contents
+/// means [`Marked::All`]: the journal was started over, or an older babysit,
+/// which does not name the session, replaced it.
+pub(crate) fn marked_since(before: Option<&[u8]>, now: Option<&[u8]>) -> Marked {
+    let Some(added) = now
+        .unwrap_or_default()
+        .strip_prefix(before.unwrap_or_default())
+    else {
+        return Marked::All;
+    };
+    if added.is_empty() {
+        return Marked::Sessions(Default::default());
+    }
+    let Some(lines) = std::str::from_utf8(added)
+        .ok()
+        .and_then(|added| added.strip_suffix('\n'))
+    else {
+        return Marked::All;
+    };
+    lines
+        .split('\n')
+        .map(|line| match line.split(' ').collect::<Vec<_>>()[..] {
+            [_, _, _, id] if !id.is_empty() => Some(id.to_owned()),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .map_or(Marked::All, Marked::Sessions)
 }
 
 /// Where marker `path` is written while the disk is full.
@@ -1227,9 +1285,9 @@ pub(crate) async fn mark_registry_removed(bs: &Babysit) -> Result<()> {
     mark_registry_changed(bs).await
 }
 
-/// Store unique contents in a marker file.
-/// Written to the spill directory when the disk is full.
-async fn write_marker(bs: &Babysit, path: &Path) -> Result<()> {
+/// A line no other marker write has: `pid nanos count`, then the session's id
+/// if one is given.
+fn marker_line(id: Option<&str>) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -1237,19 +1295,63 @@ async fn write_marker(bs: &Babysit, path: &Path) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let count = WRITES.fetch_add(1, Ordering::Relaxed);
-    let contents = format!("{} {nanos} {count}\n", std::process::id());
-    let error = match tokio::fs::write(path, &contents).await {
-        Ok(()) => return Ok(()),
-        Err(error) => anyhow::Error::new(error).context(format!("writing {}", path.display())),
-    };
-    let Some(spill) = spill_marker_path(bs, path).filter(|_| crate::spill::is_storage_full(&error))
-    else {
-        return Err(error);
-    };
-    if let Some(dir) = spill.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
+    let id = id.map(|id| format!(" {id}")).unwrap_or_default();
+    format!("{} {nanos} {count}{id}\n", std::process::id())
+}
+
+/// Append a line to the registry marker.
+async fn append_marker(bs: &Babysit, id: Option<&str>) -> Result<()> {
+    store_marker(bs, &bs.registry_marker_path(), marker_line(id), append_line).await
+}
+
+/// Append `line` in one write, so that concurrent writers do not mix. A file
+/// that has grown large is emptied first: readers then no longer find what
+/// they read before, and re-check everything, including what a concurrent
+/// writer appended just before.
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    if file.metadata()?.len() >= MARKER_MAX_BYTES {
+        file.set_len(0)?;
     }
-    tokio::fs::write(&spill, &contents).await.map_err(|_| error)
+    file.write_all(line.as_bytes())
+}
+
+/// Store unique contents in a marker file.
+async fn write_marker(bs: &Babysit, path: &Path) -> Result<()> {
+    store_marker(bs, path, marker_line(None), |path, line| {
+        std::fs::write(path, line)
+    })
+    .await
+}
+
+/// Write `line` to the marker at `path` with `write`, or to the spill
+/// directory when the disk is full.
+async fn store_marker(
+    bs: &Babysit,
+    path: &Path,
+    line: String,
+    write: fn(&Path, &str) -> std::io::Result<()>,
+) -> Result<()> {
+    let path = path.to_path_buf();
+    let spill = spill_marker_path(bs, &path);
+    tokio::task::spawn_blocking(move || {
+        let error = match write(&path, &line) {
+            Ok(()) => return Ok(()),
+            Err(error) => anyhow::Error::new(error).context(format!("writing {}", path.display())),
+        };
+        let Some(spill) = spill.filter(|_| crate::spill::is_storage_full(&error)) else {
+            return Err(error);
+        };
+        if let Some(dir) = spill.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        write(&spill, &line).map_err(|_| error)
+    })
+    .await?
 }
 
 /// Read a session's attention note, if flagged. A present-but-empty file
@@ -1310,14 +1412,14 @@ pub async fn write_title(bs: &Babysit, id: &str, title: &str) -> Result<String> 
         .with_context(|| format!("writing title for {id}"))?;
     // A title can change on a finished session, which `babysit events` only
     // re-checks when the registry is marked.
-    mark_registry_changed(bs).await?;
+    mark_session_changed(bs, id).await?;
     Ok(title)
 }
 
 /// Remove a session's title. A missing title is fine.
 pub async fn clear_title(bs: &Babysit, id: &str) -> Result<()> {
     match tokio::fs::remove_file(bs.title_path(id)).await {
-        Ok(()) => mark_registry_changed(bs).await,
+        Ok(()) => mark_session_changed(bs, id).await,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -2285,6 +2387,63 @@ mod tests {
                 .get("babysit_start")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn marked_since_names_only_sessions_appended_to_the_journal() {
+        let named = |ids: &[&str]| Marked::Sessions(ids.iter().map(|id| id.to_string()).collect());
+        let since =
+            |before: &str, now: &str| marked_since(Some(before.as_bytes()), Some(now.as_bytes()));
+        assert_eq!(marked_since(None, None), named(&[]));
+        assert_eq!(marked_since(None, Some(b"1 2 0 a\n")), named(&["a"]));
+        assert_eq!(since("1 2 0 a\n", "1 2 0 a\n"), named(&[]));
+        assert_eq!(
+            since("1 2 0 a\n", "1 2 0 a\n1 3 1 b\n9 4 0 c\n"),
+            named(&["b", "c"])
+        );
+        // Started over, removed, or replaced by a babysit that names no session.
+        assert_eq!(since("1 2 0 a\n", "1 3 1 b\n"), Marked::All);
+        assert_eq!(since("1 2 0 a\n", ""), Marked::All);
+        assert_eq!(marked_since(Some(b"1 2 0 a\n"), None), Marked::All);
+        assert_eq!(since("1 2 0 a\n", "1 2 0 a\n1 3 1\n"), Marked::All);
+        // A line cut short, and one written after it.
+        assert_eq!(since("", "1 2 0 a"), Marked::All);
+        assert_eq!(since("", "1 2 0 1 3 1 b\n"), Marked::All);
+    }
+
+    #[tokio::test]
+    async fn the_registry_marker_keeps_concurrent_changes_and_starts_over_when_large() {
+        let root = std::env::temp_dir().join(format!(
+            "babysit-marker-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bs = Babysit::new(&root);
+        let path = bs.registry_marker_path();
+        let writes: Vec<_> = (0..50)
+            .map(|n| {
+                let bs = bs.clone();
+                tokio::spawn(async move { mark_session_changed(&bs, &format!("s{n}")).await })
+            })
+            .collect();
+        for write in writes {
+            write.await.unwrap().unwrap();
+        }
+        let before = read_marker(&bs, &path);
+        let Marked::Sessions(ids) = marked_since(None, before.as_deref()) else {
+            panic!("a session is not named");
+        };
+        assert_eq!(ids.len(), 50);
+
+        let mut large = before.unwrap();
+        large.resize(MARKER_MAX_BYTES as usize, b'\n');
+        std::fs::write(&path, &large).unwrap();
+        mark_session_changed(&bs, "last").await.unwrap();
+        let now = read_marker(&bs, &path);
+        assert!(now.as_ref().unwrap().len() < 100);
+        assert_eq!(marked_since(Some(&large), now.as_deref()), Marked::All);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
