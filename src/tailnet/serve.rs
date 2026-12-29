@@ -66,6 +66,8 @@ struct Shared {
     control: Mutex<ControlLookups>,
     /// This machine's sessions, for `babysit events`.
     feed: crate::feed::Feed,
+    /// Turns for bulk connections (see [`BULK_CONNECTIONS`]).
+    bulk: tokio::sync::Semaphore,
 }
 
 impl Shared {
@@ -82,6 +84,17 @@ impl Shared {
     }
 }
 
+/// Bulk connections (large `cat --host` transfers) of this machine at once,
+/// whatever the number of processes that want one; the others wait, in order,
+/// before they dial. The tailnet stack has no congestion control and sends
+/// all connections through one queue, so every open bulk connection keeps up
+/// to a TCP window (64 KiB) queued ahead of everyone else's packets: with
+/// dozens of them on a slow path, small requests took longer than their
+/// timeouts. Eight fill about 9 MB/s at a round trip of 44 ms.
+const BULK_CONNECTIONS: usize = 8;
+/// How often a waiting bulk client is told that it still waits. Well below
+/// [`EXEC_REPLY_TIMEOUT`], within which the client expects each reply.
+const QUEUED_INTERVAL: Duration = Duration::from_secs(10);
 /// How often a listening node is probed (see `health_check`).
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 /// How long one health lookup may take.
@@ -194,6 +207,7 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         self_node: Mutex::new(None),
         control: Mutex::new(ControlLookups::default()),
         feed: crate::feed::Feed::new(),
+        bulk: tokio::sync::Semaphore::new(BULK_CONNECTIONS),
     });
 
     let listener = bind_local(&socket)?;
@@ -738,15 +752,17 @@ async fn local_request(
     limit: Duration,
 ) -> Result<(UnixStream, String)> {
     let mut stream = connect_local(bs).await?;
-    let line = tokio::time::timeout(limit, async {
-        frame::write_line(&mut stream, request).await?;
-        frame::read_line(&mut stream)
-            .await?
-            .context("babysit serve closed the connection")
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("babysit serve did not answer within {}s", limit.as_secs()))??;
+    frame::write_line(&mut stream, request).await?;
+    let line = read_reply(&mut stream, limit).await?;
     Ok((stream, line))
+}
+
+/// The next reply line of the local serve, within `limit`.
+async fn read_reply(stream: &mut UnixStream, limit: Duration) -> Result<String> {
+    tokio::time::timeout(limit, frame::read_line(stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("babysit serve did not answer within {}s", limit.as_secs()))??
+        .context("babysit serve closed the connection")
 }
 
 /// Ask the local serve for the babysit hosts on the tailnet.
@@ -1255,6 +1271,7 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
             let reply = ExecReply {
                 ok: refused.is_none(),
                 error: refused,
+                queued: false,
             };
             frame::write_line(&mut stream, &reply).await?;
             if !reply.ok {
@@ -1264,7 +1281,16 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
             let _ = shared.feed.serve(stream, &request).await;
             Ok(())
         }
-        LocalRequest::Exec { peer } => {
+        LocalRequest::Exec { peer, bulk } => {
+            // Held until the relay ends.
+            let _turn = if bulk {
+                match bulk_turn(&mut stream, &shared.bulk).await? {
+                    Some(turn) => Some(turn),
+                    None => return Ok(()),
+                }
+            } else {
+                None
+            };
             let Some(dialed) = unless_closed(&stream, dial(shared, &peer)).await else {
                 log(format!(
                     "dial to {peer} abandoned: the local client went away"
@@ -1277,6 +1303,7 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
                     let reply = ExecReply {
                         ok: false,
                         error: Some(format!("{error:#}")),
+                        queued: false,
                     };
                     return frame::write_line(&mut stream, &reply).await;
                 }
@@ -1285,12 +1312,50 @@ async fn handle_local(mut stream: UnixStream, shared: &Arc<Shared>) -> Result<()
                 &mut stream,
                 &ExecReply {
                     ok: true,
-                    error: None,
+                    ..Default::default()
                 },
             )
             .await?;
             relay(stream, remote).await;
             Ok(())
+        }
+    }
+}
+
+/// Waits for a turn among the bulk connections, first come first served, and
+/// tells the client about the wait. `None`: the client went away, and its
+/// place in the queue is free.
+async fn bulk_turn<'a>(
+    stream: &mut UnixStream,
+    turns: &'a tokio::sync::Semaphore,
+) -> Result<Option<tokio::sync::SemaphorePermit<'a>>> {
+    let queued = ExecReply {
+        queued: true,
+        ..Default::default()
+    };
+    // One `acquire` for the whole wait: it holds the place in the queue.
+    let mut turn = std::pin::pin!(turns.acquire());
+    let mut waited = false;
+    loop {
+        // The first look does not wait, so a free turn costs no reply.
+        let limit = if waited {
+            QUEUED_INTERVAL
+        } else {
+            Duration::ZERO
+        };
+        match unless_closed(stream, tokio::time::timeout(limit, turn.as_mut())).await {
+            None => return Ok(None),
+            Some(Ok(permit)) => {
+                if waited {
+                    // The dial gets the client's whole reply timeout.
+                    frame::write_line(stream, &queued).await?;
+                }
+                return Ok(Some(permit?));
+            }
+            Some(Err(_)) => {
+                waited = true;
+                frame::write_line(stream, &queued).await?;
+            }
         }
     }
 }
@@ -1468,11 +1533,13 @@ async fn connect_local(bs: &Babysit) -> Result<UnixStream> {
 /// command, and its output goes to `stdout` and `stderr`. Returns the remote
 /// exit code, or 255 on any transport failure (reported on `stderr`).
 /// Without `stdin` nothing local is read and the remote command gets EOF at
-/// once (see `remote::RemoteStdin`).
+/// once (see `remote::RemoteStdin`). A `bulk` call waits for its turn among
+/// this machine's bulk connections (see [`BULK_CONNECTIONS`]).
 pub async fn exec_remote<I, O, E>(
     bs: &Babysit,
     name: &str,
     args: Vec<String>,
+    bulk: bool,
     stdin: Option<I>,
     stdout: O,
     mut stderr: E,
@@ -1484,7 +1551,7 @@ where
 {
     use tokio::io::AsyncWriteExt;
     let peer = super::node_name(name);
-    let stream = match open_exec(bs, &peer).await {
+    let stream = match open_exec(bs, &peer, bulk).await {
         Ok(stream) => stream,
         Err(error) => {
             let message = format!("babysit: tailnet: {error:#}\n");
@@ -1512,6 +1579,7 @@ pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_st
         bs,
         name,
         args,
+        false,
         forward_stdin.then(tokio::io::stdin),
         tokio::io::stdout(),
         tokio::io::stderr(),
@@ -1519,10 +1587,17 @@ pub async fn exec_helper(bs: &Babysit, name: &str, args: Vec<String>, forward_st
     .await
 }
 
-async fn open_exec(bs: &Babysit, peer: &str) -> Result<UnixStream> {
-    let request = LocalRequest::Exec { peer: peer.into() };
-    let (stream, line) = local_request(bs, &request, EXEC_REPLY_TIMEOUT).await?;
-    let reply: ExecReply = serde_json::from_str(&line)?;
+async fn open_exec(bs: &Babysit, peer: &str, bulk: bool) -> Result<UnixStream> {
+    let request = LocalRequest::Exec {
+        peer: peer.into(),
+        bulk,
+    };
+    let (mut stream, line) = local_request(bs, &request, EXEC_REPLY_TIMEOUT).await?;
+    let mut reply: ExecReply = serde_json::from_str(&line)?;
+    while reply.queued {
+        let line = read_reply(&mut stream, EXEC_REPLY_TIMEOUT).await?;
+        reply = serde_json::from_str(&line)?;
+    }
     if !reply.ok {
         bail!("{}", reply.error.unwrap_or_else(|| "dial failed".into()));
     }
@@ -1660,6 +1735,100 @@ mod tests {
             .expect("the work outlived its client");
         assert!(result.is_none());
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    fn shared() -> Arc<Shared> {
+        let now = Instant::now();
+        Arc::new(Shared {
+            device: std::sync::RwLock::new(None),
+            status: Mutex::new(Status {
+                node: "babysit-here".into(),
+                version: String::new(),
+                auth: "connecting".into(),
+                login_url: None,
+                ipv4: None,
+                listening: false,
+            }),
+            exe: PathBuf::new(),
+            started: now,
+            degraded: Arc::new(Degraded::new()),
+            connect_timeouts: ConnectTimeouts::new(now, CONNECT_TIMEOUT_REBUILD_WINDOW),
+            self_node: Mutex::new(None),
+            control: Mutex::new(ControlLookups::default()),
+            feed: crate::feed::Feed::new(),
+            bulk: tokio::sync::Semaphore::new(BULK_CONNECTIONS),
+        })
+    }
+
+    /// Sends `request` to a serve that is not on the tailnet, so a request
+    /// that gets as far as its dial is answered with an error.
+    async fn request(shared: &Arc<Shared>, request: &str) -> UnixStream {
+        let (serve_end, mut client) = UnixStream::pair().unwrap();
+        let shared = shared.clone();
+        tokio::spawn(async move { handle_local(serve_end, &shared).await });
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn reply(client: &mut UnixStream) -> ExecReply {
+        let line = read_reply(client, Duration::from_secs(5)).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    const BULK: &str = r#"{"op":"exec","peer":"babysit-box","bulk":true}"#;
+
+    /// With every bulk turn taken, a bulk request waits (and is told so)
+    /// until a turn is free, while other requests, among them those of a
+    /// client that does not know `bulk`, are dialed at once.
+    #[tokio::test]
+    async fn only_bulk_connections_wait_for_a_turn() {
+        let shared = shared();
+        let mut free = request(&shared, BULK).await;
+        assert!(!reply(&mut free).await.queued, "a free turn needs no wait");
+
+        let taken = shared
+            .bulk
+            .acquire_many(BULK_CONNECTIONS as u32)
+            .await
+            .unwrap();
+        let mut bulk = request(&shared, BULK).await;
+        assert!(reply(&mut bulk).await.queued);
+        let mut small = request(&shared, r#"{"op":"exec","peer":"babysit-box"}"#).await;
+        let answer = reply(&mut small).await;
+        assert!(!answer.queued && answer.error.is_some(), "{answer:?}");
+
+        drop(taken);
+        assert!(reply(&mut bulk).await.queued, "the dial starts now");
+        let answer = reply(&mut bulk).await;
+        assert!(!answer.queued && answer.error.is_some(), "{answer:?}");
+    }
+
+    /// Turns are given in the order of the requests, and a client that
+    /// leaves while it waits does not take one.
+    #[tokio::test]
+    async fn a_bulk_client_that_leaves_frees_its_place() {
+        let turns = tokio::sync::Semaphore::new(1);
+        let taken = turns.acquire().await.unwrap();
+        let (mut gone, gone_client) = UnixStream::pair().unwrap();
+        let (mut next, _next_client) = UnixStream::pair().unwrap();
+        let first = bulk_turn(&mut gone, &turns);
+        let second = bulk_turn(&mut next, &turns);
+        let leave = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(gone_client);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(taken);
+        };
+        let (first, second, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(first, second, leave)
+        })
+        .await
+        .unwrap();
+        assert!(first.unwrap().is_none());
+        assert!(second.unwrap().is_some());
     }
 
     /// While the client waits, the work runs to completion.

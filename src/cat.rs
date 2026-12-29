@@ -70,6 +70,10 @@ pub async fn size(bs: &Babysit, session: Option<String>, path: &str) -> Result<(
 /// Bytes per block of a parallel `cat --host`.
 const BLOCK: u64 = 8 << 20;
 
+/// `cat --host` streams up to this many bytes over an ordinary connection;
+/// more go in blocks, over bulk connections that wait for their turn.
+const SMALL: u64 = 256 << 10;
+
 /// Blocks of a parallel `cat --host` in flight at once (connections, and
 /// at most this many blocks held in memory).
 const PARALLEL: usize = 8;
@@ -77,12 +81,17 @@ const PARALLEL: usize = 8;
 /// `cat --host`: the file at `path` on `host`, from byte `offset` on, to
 /// stdout. Returns the exit code, as a remote call does.
 ///
-/// More than one block is fetched as blocks of [`BLOCK`] bytes,
+/// More than [`SMALL`] bytes are fetched as blocks of [`BLOCK`] bytes,
 /// [`PARALLEL`] at a time, each over its own connection (`cat --offset
 /// --length`), and printed in order; the download ends at the size the
 /// file had at the start. After a failed block, what was printed is the
 /// file's start, so `cat --offset` resumes it. A remote babysit without
 /// `cat --size` (older than this one) streams the file over one connection.
+///
+/// The blocks are bulk connections, of which this machine opens only a few
+/// at once for all its processes. A block is collected in memory, so a
+/// reader that stops taking the output does not keep others from their turn;
+/// the streamed cases write straight to stdout and so are never bulk.
 pub async fn cat_remote(
     bs: &Babysit,
     host: &str,
@@ -124,7 +133,7 @@ pub async fn cat_remote(
         return stream(offset).await;
     };
     // An offset past the end fails there, with the remote's message.
-    if offset > size || size - offset <= BLOCK {
+    if offset > size || size - offset <= SMALL {
         return stream(offset).await;
     }
 
@@ -133,7 +142,7 @@ pub async fn cat_remote(
         let args = args(&[format!("--offset={start}"), format!("--length={length}")]);
         let (bs, host) = (bs.clone(), host.to_string());
         tokio::spawn(async move {
-            let output = remote::capture_unbounded(&bs, &host, &args).await;
+            let output = remote::capture_bulk(&bs, &host, &args).await;
             (length, output)
         })
     });

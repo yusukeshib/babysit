@@ -186,6 +186,15 @@ dials the peer, so it must run on the client too.
   command is hung up rather than finishing on a truncated input, and the
   call exits 255 (unless the command's exit status had already arrived:
   then the call exits with it).
+- **Large downloads:** `cat --host` fetches a file over 256 KiB in blocks
+  of up to 8 MiB, and this machine's serve opens at most 8 such
+  connections at a time for all processes together; further blocks wait
+  their turn, first come first served, before they connect. Everything
+  else (`list`, `attach`, `run`, small files) never waits. Without the limit,
+  dozens of parallel downloads queued so much data ahead of other traffic
+  on a slow path that new connections timed out. The limit counts what
+  this machine downloads, not what other machines download from it, and
+  needs both the command and the running serve to be new enough.
 - **Paths:** traffic goes directly between the two nodes over UDP when
   NAT traversal succeeds (as between a Mac on a home network and a GCP
   VM), and through DERP relays otherwise, with more latency and less

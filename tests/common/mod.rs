@@ -109,13 +109,14 @@ async fn handle(mut stream: UnixStream, wrapper: PathBuf, fault: Fault, once: Ar
     let Ok(Some(line)) = frame::read_line(&mut stream).await else {
         return;
     };
-    let Ok(LocalRequest::Exec { peer }) = serde_json::from_str(&line) else {
+    let Ok(LocalRequest::Exec { peer, .. }) = serde_json::from_str(&line) else {
         return;
     };
     if peer != "babysit-box" {
         let reply = ExecReply {
             ok: false,
             error: Some(format!("no tailnet node named {peer}")),
+            queued: false,
         };
         let _ = frame::write_line(&mut stream, &reply).await;
         return;
@@ -123,6 +124,7 @@ async fn handle(mut stream: UnixStream, wrapper: PathBuf, fault: Fault, once: Ar
     let reply = ExecReply {
         ok: true,
         error: None,
+        queued: false,
     };
     if frame::write_line(&mut stream, &reply).await.is_err() {
         return;
