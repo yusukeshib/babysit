@@ -91,8 +91,15 @@ pub fn authorize(this: &Identity, peer: Option<&Identity>) -> Result<(), String>
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LocalRequest {
     /// Dial `peer` (a node name) on [`PORT`]; on success the socket becomes a
-    /// raw relay to it.
-    Exec { peer: String },
+    /// raw relay to it. A `bulk` connection carries a large transfer: serve
+    /// admits a few at a time and tells the others to wait
+    /// ([`ExecReply::queued`]). Only a client that sets `bulk` gets such
+    /// replies, and a serve older than the field ignores it.
+    Exec {
+        peer: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bulk: bool,
+    },
     /// Report this node's state.
     Status,
     /// List the babysit nodes this node would accept (same user, untagged).
@@ -121,11 +128,15 @@ pub fn host_from_node(node: &str) -> Option<&str> {
 }
 
 /// Reply to [`LocalRequest::Exec`].
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ExecReply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Not an answer yet: the connection waits for its turn, and another
+    /// reply follows. Repeated while it waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 /// Reply to [`LocalRequest::Status`].

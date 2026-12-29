@@ -8,6 +8,7 @@ use babysit::tailnet::{ExecReply, Host, LocalRequest, frame};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -23,6 +24,10 @@ fn short_home(label: &str) -> PathBuf {
     std::fs::create_dir_all(home.join(".babysit-sockets")).unwrap();
     home
 }
+
+/// Bulk connections the fake serves were asked for; only the `cat` test
+/// makes any.
+static BULK_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// A fake local serve: answers `exec` for `babysit-box` by running the real
 /// exec server (with HOME = `home`) on the same connection. Records peers.
@@ -52,11 +57,23 @@ fn fake_serve_to(home: &Path, remote: &Path) -> Arc<Mutex<Vec<String>>> {
                         let reply = ExecReply {
                             ok: false,
                             error: None,
+                            queued: false,
                         };
                         frame::write_line(&mut stream, &reply).await.unwrap();
                         return;
                     }
-                    LocalRequest::Exec { peer } => peer,
+                    LocalRequest::Exec { peer, bulk } => {
+                        if bulk {
+                            // As serve does while all turns are taken.
+                            let queued = ExecReply {
+                                queued: true,
+                                ..Default::default()
+                            };
+                            frame::write_line(&mut stream, &queued).await.unwrap();
+                            BULK_CALLS.fetch_add(1, Ordering::SeqCst);
+                        }
+                        peer
+                    }
                     LocalRequest::Hosts => {
                         let hosts: Result<Vec<Host>, String> = Ok(vec![
                             Host {
@@ -93,6 +110,7 @@ fn fake_serve_to(home: &Path, remote: &Path) -> Arc<Mutex<Vec<String>>> {
                     let reply = ExecReply {
                         ok: false,
                         error: Some(format!("no tailnet node named {peer}")),
+                        queued: false,
                     };
                     frame::write_line(&mut stream, &reply).await.unwrap();
                     return;
@@ -100,6 +118,7 @@ fn fake_serve_to(home: &Path, remote: &Path) -> Arc<Mutex<Vec<String>>> {
                 let reply = ExecReply {
                     ok: true,
                     error: None,
+                    queued: false,
                 };
                 frame::write_line(&mut stream, &reply).await.unwrap();
                 // The exec server runs the given program; a wrapper script
@@ -1281,8 +1300,9 @@ async fn cat_over_ts_fetches_large_files_in_blocks() {
         whole.stdout == bytes,
         "the blocks were not printed in order"
     );
-    // The size, then three blocks.
+    // The size, then three blocks, which wait for a turn.
     assert_eq!(calls() - before, 4);
+    assert_eq!(BULK_CALLS.swap(0, Ordering::SeqCst), 3);
 
     let before = calls();
     let rest = cli(
@@ -1294,7 +1314,8 @@ async fn cat_over_ts_fetches_large_files_in_blocks() {
     assert!(rest.stdout == bytes[1000..]);
     assert_eq!(calls() - before, 4);
 
-    // Less than a block left: one stream.
+    // Little left: one stream, which does not wait.
+    BULK_CALLS.store(0, Ordering::SeqCst);
     let before = calls();
     let offset = (bytes.len() - 100).to_string();
     let tail = cli(
@@ -1312,6 +1333,7 @@ async fn cat_over_ts_fetches_large_files_in_blocks() {
     assert!(tail.status.success(), "{}", stderr(&tail));
     assert!(tail.stdout == bytes[bytes.len() - 100..]);
     assert_eq!(calls() - before, 2);
+    assert_eq!(BULK_CALLS.load(Ordering::SeqCst), 0);
 
     // A missing file fails with the remote's message, after the size alone.
     let missing = cli(&home, &["--host", "ts://box", "cat", "~/missing.bin"]).await;

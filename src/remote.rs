@@ -179,6 +179,7 @@ async fn exec<I, O, E>(
     bs: &Babysit,
     host: &str,
     args: &[String],
+    bulk: bool,
     stdin: Option<I>,
     stdout: O,
     stderr: E,
@@ -192,13 +193,21 @@ where
     #[cfg(feature = "tailnet")]
     {
         Ok(
-            crate::tailnet::serve::exec_remote(bs, name, args.to_vec(), stdin, stdout, stderr)
-                .await,
+            crate::tailnet::serve::exec_remote(
+                bs,
+                name,
+                args.to_vec(),
+                bulk,
+                stdin,
+                stdout,
+                stderr,
+            )
+            .await,
         )
     }
     #[cfg(not(feature = "tailnet"))]
     {
-        let _ = (bs, name, args, stdin, stdout, stderr);
+        let _ = (bs, name, args, bulk, stdin, stdout, stderr);
         bail!("`ts://` hosts need babysit built with the tailnet feature");
     }
 }
@@ -233,7 +242,7 @@ impl From<std::process::Output> for RemoteOutput {
 pub async fn verify(bs: &Babysit, host: &str) -> Result<RemoteInfo> {
     let output = tokio::time::timeout(
         CAPTURE_TIMEOUT,
-        capture_output(bs, host, &["__remote-info".into()]),
+        capture_output(bs, host, &["__remote-info".into()], false),
     )
     .await
     .context("timed out checking remote babysit compatibility")??;
@@ -268,6 +277,7 @@ pub async fn proxy(bs: &Babysit, host: &str, args: &[String]) -> Result<i32> {
         bs,
         host,
         args,
+        false,
         stdin,
         tokio::io::stdout(),
         tokio::io::stderr(),
@@ -304,7 +314,7 @@ pub async fn output_end(bs: &Babysit, host: &str, id: &str) -> Result<u64> {
 /// the remote command may have done its work, so a caller that changes
 /// state treats it as an unknown outcome.
 pub async fn capture(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
-    within_capture_timeout(CAPTURE_TIMEOUT, capture_output(bs, host, args)).await
+    within_capture_timeout(CAPTURE_TIMEOUT, capture_output(bs, host, args, false)).await
 }
 
 async fn within_capture_timeout(
@@ -326,18 +336,25 @@ async fn within_capture_timeout(
 }
 
 /// Run `babysit <args>` on `host` without stdin and collect its output, with
-/// no time limit (for a call that may move many bytes, as a `cat` block).
-pub async fn capture_unbounded(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
-    capture_output(bs, host, args).await
+/// no time limit, for a call that moves many bytes (a `cat` block): it waits
+/// for its turn among this machine's bulk connections.
+pub async fn capture_bulk(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
+    capture_output(bs, host, args, true).await
 }
 
-async fn capture_output(bs: &Babysit, host: &str, args: &[String]) -> Result<RemoteOutput> {
+async fn capture_output(
+    bs: &Babysit,
+    host: &str,
+    args: &[String],
+    bulk: bool,
+) -> Result<RemoteOutput> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let code = exec(
         bs,
         host,
         args,
+        bulk,
         None::<tokio::io::Empty>,
         &mut stdout,
         &mut stderr,
@@ -366,7 +383,8 @@ pub async fn confirm_session(bs: &Babysit, host: &str, id: &str) -> Result<bool>
         if remaining.is_zero() {
             break;
         }
-        let output = within_capture_timeout(remaining, capture_output(bs, host, &args)).await?;
+        let output =
+            within_capture_timeout(remaining, capture_output(bs, host, &args, false)).await?;
         if output.success() {
             return Ok(true);
         }
@@ -730,6 +748,7 @@ fn spawn_bridge(bs: &Babysit, host: &str, id: &str) -> Result<Bridge> {
             &bs,
             &host,
             &args,
+            false,
             Some(remote_stdin),
             remote_stdout,
             tokio::io::stderr(),
