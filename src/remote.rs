@@ -113,6 +113,7 @@ pub fn command_stdin(command: &crate::cli::Command) -> RemoteStdin {
         // take their input from arguments, not stdin.
         C::RemoteInfo
         | C::HostInfo
+        | C::MemoryGuard
         | C::List { .. }
         | C::Status { .. }
         | C::Log { .. }
