@@ -314,9 +314,8 @@ fn limit_slice(slice: &Path, total: &Total) -> Option<String> {
     // systemd applies it a moment after its answer.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while set && std::time::Instant::now() < deadline {
-        if slice_change(&Total::Set(max), memory_max(slice)).is_none() {
-            return None;
-        }
+        // Nothing left to change: it is in place.
+        slice_change(&Total::Set(max), memory_max(slice))?;
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Some(format!(
