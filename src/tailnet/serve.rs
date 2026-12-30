@@ -280,7 +280,7 @@ fn guard_memory(bs: Babysit) {
             .enable_all()
             .build()
             .map_err(anyhow::Error::from)
-            .and_then(|runtime| runtime.block_on(crate::memguard::run(&bs, |line| log(line))));
+            .and_then(|runtime| runtime.block_on(crate::memguard::run(&bs, log)));
         if let Err(error) = watched {
             log(format!("cannot watch the memory of sessions: {error:#}"));
         }

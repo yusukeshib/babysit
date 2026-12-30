@@ -11,9 +11,9 @@
 //!
 //! - the memory that cannot be dropped leaves less than [`file_room`] for
 //!   files, or
-//! - it takes more than half of the limit, the slice is full, and for
-//!   [`STALL_TICKS`] seconds the programs mostly waited to read back what had
-//!   just been dropped.
+//! - it leaves less than twice that, the slice is full, and for
+//!   [`STALL_TICKS`] seconds the programs kept reading back what had just been
+//!   dropped.
 //!
 //! Memory pressure (PSI) does not show the stall: reading dropped file pages
 //! back counts as waiting for I/O, and memory pressure stayed at 1 to 2 %
@@ -36,13 +36,16 @@ const CLOSE_INTERVAL: Duration = Duration::from_millis(50);
 const STALL_INTERVAL: Duration = Duration::from_secs(1);
 /// For how many of these the programs must stall.
 const STALL_TICKS: u32 = 10;
-/// How long a killed process may take to end before the log says so.
+/// How long a killed process may take to end before the guard goes on
+/// without it.
 const END_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for memory that no process has any more.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many kills in a row may free next to nothing before the guard stops.
+const USELESS_KILLS: u32 = 2;
 
 /// What is kept for files out of `max` bytes: an eighth, at most 4 GiB.
-fn file_room(max: u64) -> u64 {
+pub fn file_room(max: u64) -> u64 {
     (max / 8).min(4 << 30)
 }
 
@@ -66,8 +69,10 @@ struct Sample {
     refaults: u64,
     /// Page faults that had to read from disk.
     major_faults: u64,
-    /// Microseconds in which some process waited for I/O or memory.
-    waited: u64,
+    /// Microseconds in which some process waited for I/O, and for memory. A
+    /// process can wait for both at once.
+    io_wait: u64,
+    memory_wait: u64,
 }
 
 impl Sample {
@@ -76,16 +81,12 @@ impl Sample {
         // A limit above physical memory limits nothing.
         let max = memlimit::memory_max(slice)?.min(memlimit::physical_memory()?);
         let stat = read("memory.stat")?;
+        let held = memlimit::held(&stat);
         let stat = |key: &str| counter(&stat, key).unwrap_or(0);
         let shmem = stat("shmem");
         Some(Self {
             max,
-            held: ["anon", "kernel_stack", "pagetables", "percpu", "sock"]
-                .into_iter()
-                .chain(["vmalloc", "slab_unreclaimable"])
-                .map(stat)
-                .sum::<u64>()
-                + shmem,
+            held,
             anon: stat("anon"),
             shmem,
             // `file` counts tmpfs files too, `file_mapped` mapped ones.
@@ -94,10 +95,10 @@ impl Sample {
             hits: counter(&read("memory.events.local")?, "max")?,
             refaults: stat("workingset_refault_file"),
             major_faults: stat("pgmajfault"),
-            waited: ["io.pressure", "memory.pressure"]
-                .into_iter()
-                .filter_map(|name| waited(&read(name)?))
-                .sum(),
+            io_wait: read("io.pressure").and_then(|p| waited(&p)).unwrap_or(0),
+            memory_wait: read("memory.pressure")
+                .and_then(|p| waited(&p))
+                .unwrap_or(0),
         })
     }
 
@@ -140,8 +141,9 @@ struct Process {
 
 impl Process {
     fn read(pid: i32) -> Option<Self> {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        Self::parse(pid, &status)
+        // The kernel may cut a name within a character.
+        let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+        Self::parse(pid, &String::from_utf8_lossy(&status))
     }
 
     /// `None` for a process that has no memory (left).
@@ -172,6 +174,8 @@ struct Guard {
     /// Whether a process's shared memory counts for its size. It does until
     /// ending one did not free it.
     count_shared: bool,
+    /// Kills in a row that freed next to nothing.
+    useless: u32,
 }
 
 impl Guard {
@@ -179,6 +183,7 @@ impl Guard {
         Self {
             stalled: 0,
             count_shared: true,
+            useless: 0,
         }
     }
 
@@ -186,6 +191,7 @@ impl Guard {
     fn too_full(&mut self, now: &Sample) -> bool {
         if now.held < now.level() {
             self.count_shared = true;
+            self.useless = 0;
         }
         now.held >= now.level()
     }
@@ -199,31 +205,41 @@ impl Guard {
         // that is mapped, and comes back by page faults.
         let faults = grown(|s| s.major_faults);
         let stalls = grown(|s| s.hits) > 0
-            && new.held > new.max / 2
+            && new.close()
             && new.mapped >= new.file / 2
             && faults >= 20
             && grown(|s| s.refaults) >= faults / 2
-            && u128::from(grown(|s| s.waited)) >= elapsed.as_micros() / 2;
+            // Measured: 21 to 97 % while the programs ran at a tenth of
+            // their speed or less.
+            && u128::from(grown(|s| s.io_wait).max(grown(|s| s.memory_wait)))
+                >= elapsed.as_micros() / 8;
         self.stalled = if stalls {
-            self.stalled + 1
+            (self.stalled + 1).min(STALL_TICKS)
         } else {
             self.stalled.saturating_sub(1)
         };
-        self.stalled >= STALL_TICKS
+        stalls && self.stalled >= STALL_TICKS
     }
 
     /// The process to end: the largest. `None` when that does not help: when
-    /// even ending all of them would leave too little room, or when files left
-    /// in a tmpfs take much of the slice and no process holds enough to make
-    /// up for them. Ending one small process after the other would free next
-    /// to nothing then.
+    /// even ending all of them would leave too little room, when files left in
+    /// a tmpfs take much of the slice and no process holds enough to make up
+    /// for them (ending one small process after the other would free next to
+    /// nothing), or when the last kills did not help.
     fn victim<'a>(&self, sample: &Sample, processes: &'a [Process]) -> Option<&'a Process> {
         let size = |p: &Process| p.size(self.count_shared);
-        let all: u64 = processes.iter().map(size).sum();
-        if sample.held.saturating_sub(all) >= sample.level() {
+        // Processes that share memory each count it, the slice only once.
+        let own = processes
+            .iter()
+            .map(|p| p.own)
+            .sum::<u64>()
+            .min(sample.anon);
+        let mapped: u64 = processes.iter().map(|p| p.shared).sum();
+        let shared = if self.count_shared { mapped } else { 0 };
+        let all = own + shared.min(sample.shmem);
+        if self.useless >= USELESS_KILLS || sample.held.saturating_sub(all) >= sample.level() {
             return None;
         }
-        let mapped: u64 = processes.iter().map(|p| p.shared).sum();
         let left_over = sample.shmem.saturating_sub(mapped);
         let worthwhile = if left_over >= sample.max / 4 {
             file_room(sample.max) / 4
@@ -240,9 +256,12 @@ impl Guard {
     /// `before` to `after`.
     fn ended(&mut self, victim: &Process, before: u64, after: u64) {
         self.stalled = 0;
-        let freed = before.saturating_sub(after);
-        if self.count_shared && victim.shared > victim.own && freed < victim.size(true) / 4 {
+        if before.saturating_sub(after) >= victim.size(self.count_shared) / 4 {
+            self.useless = 0;
+        } else if self.count_shared && victim.shared > victim.own {
             self.count_shared = false;
+        } else {
+            self.useless += 1;
         }
     }
 }
@@ -256,20 +275,30 @@ fn slice_dir() -> PathBuf {
     .join(memlimit::slice_name())
 }
 
-/// The processes in `cgroup` and below, but this one.
-fn processes(cgroup: &Path, found: &mut Vec<Process>) {
-    let pids = std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap_or_default();
-    found.extend(
-        pids.lines()
-            .filter_map(|pid| pid.parse().ok())
-            .filter(|pid| *pid != std::process::id() as i32)
-            .filter_map(Process::read),
-    );
-    for entry in std::fs::read_dir(cgroup).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            processes(&entry.path(), found);
+/// The processes of all sessions in `slice`, without the workers: ending one
+/// ends the record of its session, not the command that has the memory.
+fn processes(slice: &Path) -> Vec<Process> {
+    fn add(cgroup: &Path, worker: i32, found: &mut Vec<Process>) {
+        let pids = std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap_or_default();
+        found.extend(
+            pids.lines()
+                .filter_map(|pid| pid.parse().ok())
+                .filter(|pid| ![worker, std::process::id() as i32].contains(pid))
+                .filter_map(Process::read),
+        );
+        for entry in std::fs::read_dir(cgroup).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                add(&entry.path(), worker, found);
+            }
         }
     }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(slice).into_iter().flatten().flatten() {
+        if let Some((_, worker)) = entry.file_name().to_str().and_then(memlimit::scope_session) {
+            add(&entry.path(), worker, &mut found);
+        }
+    }
+    found
 }
 
 /// The cgroup of `pid`.
@@ -279,33 +308,58 @@ fn cgroup_of(pid: i32) -> Option<PathBuf> {
     Some(Path::new("/sys/fs/cgroup").join(path))
 }
 
-/// The session and worker a scope belongs to
-/// (`babysit-<id>-<worker pid>.scope`), if it is one of `bs`.
+/// The session whose scope holds `cgroup`, if it is one of `bs`.
 async fn session_of(bs: &Babysit, cgroup: &Path, slice: &Path) -> Option<String> {
     let scope = cgroup.strip_prefix(slice).ok()?.iter().next()?.to_str()?;
-    let name = scope.strip_prefix("babysit-")?.strip_suffix(".scope")?;
-    let (id, worker) = name.rsplit_once('-')?;
+    let (id, worker) = memlimit::scope_session(scope)?;
     let meta = session::read_meta(bs, id).await.ok()?;
-    (Some(meta.babysit_pid) == worker.parse().ok()).then(|| id.to_string())
+    (meta.babysit_pid == worker as u32).then(|| id.to_string())
 }
 
-/// Send SIGKILL to process `victim`, if it still is in the slice. Returns a
-/// descriptor that becomes readable when it has ended.
-fn kill(victim: &Process, slice: &Path) -> std::io::Result<(OwnedFd, PathBuf)> {
+/// A process that was sent SIGKILL.
+struct Dying {
+    victim: Process,
+    /// What it is, for the log.
+    what: String,
+    pidfd: OwnedFd,
+    since: Instant,
+    /// The held memory before.
+    held: u64,
+}
+
+impl Dying {
+    fn has_ended(&self) -> bool {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        // The descriptor becomes readable when the process has ended.
+        let mut fds = [PollFd::new(self.pidfd.as_fd(), PollFlags::POLLIN)];
+        poll(&mut fds, PollTimeout::ZERO).is_ok_and(|ready| ready > 0)
+    }
+}
+
+/// Send SIGKILL to `victim`. `None` if it is not what it was any more: it has
+/// ended, left the sessions, or given back most of its memory. Returns a
+/// descriptor of the process and its cgroup.
+fn kill(victim: &Process, slice: &Path) -> std::io::Result<Option<(OwnedFd, PathBuf)>> {
     use nix::libc;
     // SAFETY: plain system calls; the descriptor is new and owned here.
     let pidfd = unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, victim.pid, 0);
         if fd < 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ESRCH) => Ok(None),
+                _ => Err(error),
+            };
         }
         OwnedFd::from_raw_fd(fd as i32)
     };
     // The descriptor pins the process: it cannot turn into another one
-    // between this check and the signal.
-    let cgroup = cgroup_of(victim.pid)
-        .filter(|cgroup| cgroup.starts_with(slice))
-        .ok_or_else(|| std::io::Error::other("it is no longer in a session"))?;
+    // between these checks and the signal.
+    let same = Process::read(victim.pid).is_some_and(|now| now.size(true) >= victim.size(true) / 2);
+    let cgroup = cgroup_of(victim.pid).filter(|cgroup| cgroup.starts_with(slice));
+    let Some(cgroup) = cgroup.filter(|_| same) else {
+        return Ok(None);
+    };
     // SAFETY: as above.
     let sent = unsafe {
         libc::syscall(
@@ -319,21 +373,7 @@ fn kill(victim: &Process, slice: &Path) -> std::io::Result<(OwnedFd, PathBuf)> {
     if sent < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok((pidfd, cgroup))
-}
-
-/// Wait up to [`END_TIMEOUT`] for the process of `pidfd` to end; `false` if
-/// it still has not.
-async fn ended(pidfd: &OwnedFd) -> bool {
-    use tokio::io::{Interest, unix::AsyncFd};
-    // SAFETY: the borrow keeps the descriptor open for as long as it is
-    // registered.
-    let pidfd = unsafe { AsyncFd::register_with_interest(pidfd.as_fd(), Interest::READABLE) };
-    let Ok(pidfd) = pidfd else {
-        return true;
-    };
-    let ended = tokio::time::timeout(END_TIMEOUT, pidfd.readable()).await;
-    ended.is_ok()
+    Ok(Some((pidfd, cgroup)))
 }
 
 /// Watch the slice until cancelled. `log` gets a line for each thing done.
@@ -341,55 +381,78 @@ pub async fn run(bs: &Babysit, log: fn(String)) -> Result<()> {
     let slice = slice_dir();
     let mut guard = Guard::new();
     let mut old: Option<(Sample, Instant)> = None;
-    // Whether the log already says that ending processes does not help.
-    let mut helpless = false;
     let mut interval = INTERVAL;
+    // The process killed last, until it is gone.
+    let mut dying: Option<Dying> = None;
+    // Processes that did not end when killed.
+    let mut stuck: Vec<i32> = Vec::new();
     // Since when the guard has been waiting for the memory of ended processes.
     let mut releasing: Option<Instant> = None;
+    // What the log says already, until there is room again.
+    let mut said: Option<String> = None;
     loop {
         tokio::time::sleep(interval).await;
         // Without a session or a limit there is no slice to watch.
         let Some(new) = Sample::read(&slice) else {
-            old = None;
+            (guard, old, interval) = (Guard::new(), None, INTERVAL);
             continue;
         };
+        interval = if new.close() {
+            CLOSE_INTERVAL
+        } else {
+            INTERVAL
+        };
+        // Judge the memory again only without the killed process: until it is
+        // gone, another one would be ended for the same bytes.
+        if let Some(killed) = &dying {
+            if killed.has_ended() {
+                guard.ended(&killed.victim, killed.held, new.held);
+            } else if killed.since.elapsed() < END_TIMEOUT {
+                continue;
+            } else {
+                log(format!("memory: {} does not end", killed.what));
+                stuck.push(killed.victim.pid);
+            }
+            (dying, old) = (None, None);
+        }
         let (before, at) = old.get_or_insert_with(|| (new.clone(), Instant::now()));
         let mut stalling = false;
         if at.elapsed() >= STALL_INTERVAL {
             stalling = guard.stalling(before, &new, at.elapsed());
             (*before, *at) = (new.clone(), Instant::now());
         }
-        interval = if new.close() {
-            CLOSE_INTERVAL
-        } else {
-            INTERVAL
-        };
         let too_full = guard.too_full(&new);
-        helpless &= too_full;
         if !too_full && !stalling {
             releasing = None;
+            if new.held < new.level() - file_room(new.max) / 4 {
+                (said, stuck) = (None, Vec::new());
+            }
             continue;
         }
-        let mut found = Vec::new();
-        processes(&slice, &mut found);
+        let mut found = processes(&slice);
+        found.retain(|process| !stuck.contains(&process.pid));
         if too_full
             && new.is_being_freed(&found)
             && releasing.get_or_insert_with(Instant::now).elapsed() < RELEASE_TIMEOUT
         {
             continue;
         }
-        let remark = memlimit::shmem_remark(new.shmem, new.max);
+        let mut say = |line: String| {
+            if said.as_ref() != Some(&line) {
+                log(line.clone());
+                said = Some(line);
+            }
+        };
         let limit = format!(
-            "all sessions of this host together reached their limit of {} ({})",
+            "all sessions of this host together reached their limit of {} ({}){}",
             gib(new.max),
-            memlimit::TOTAL_ENV_VAR
+            memlimit::TOTAL_ENV_VAR,
+            memlimit::shmem_remark(new.shmem, new.max)
         );
         let Some(victim) = guard.victim(&new, &found) else {
-            if !std::mem::replace(&mut helpless, true) {
-                log(format!(
-                    "memory: {limit}, and ending processes would not free enough{remark}"
-                ));
-            }
+            say(format!(
+                "memory: ending processes would not free enough: {limit}"
+            ));
             continue;
         };
         let what = format!(
@@ -398,30 +461,37 @@ pub async fn run(bs: &Babysit, log: fn(String)) -> Result<()> {
             victim.pid,
             gib(victim.size(guard.count_shared))
         );
+        // Looking at every process takes a moment.
+        if too_full && Sample::read(&slice).is_none_or(|now| now.held < now.level()) {
+            continue;
+        }
         match kill(victim, &slice) {
-            Ok((pidfd, cgroup)) => {
-                let id = session_of(bs, &cgroup, &slice).await;
-                let of = match &id {
-                    Some(id) => format!("session {id}"),
-                    None => cgroup.display().to_string(),
-                };
-                log(format!("memory: killed {what} of {of}: {limit}{remark}"));
-                if let Some(id) = id {
-                    let text = format!("killed {what} of this session: {limit}{remark}");
-                    memlimit::note(bs, &id, &text).await;
-                }
-                // Judge the memory again only without this process: until it
-                // is gone, another one would be ended for the same bytes.
-                while !ended(&pidfd).await {
-                    log(format!("memory: waiting for {what} to end"));
-                }
-                if let Some(after) = Sample::read(&slice) {
-                    guard.ended(victim, new.held, after.held);
-                }
-                old = None;
+            Ok(None) => {}
+            Ok(Some((pidfd, cgroup))) => {
+                dying = Some(Dying {
+                    victim: victim.clone(),
+                    what: what.clone(),
+                    pidfd,
+                    since: Instant::now(),
+                    held: new.held,
+                });
+                // The disk may be slow now: do not wait for it.
+                let (bs, slice) = (bs.clone(), slice.clone());
+                tokio::spawn(async move {
+                    let Some(id) = session_of(&bs, &cgroup, &slice).await else {
+                        log(format!(
+                            "memory: killed {what} of {}: {limit}",
+                            cgroup.display()
+                        ));
+                        return;
+                    };
+                    log(format!("memory: killed {what} of session {id}: {limit}"));
+                    let text = format!("killed {what} of this session: {limit}");
+                    memlimit::note(&bs, &id, &text).await;
+                });
             }
             // Never take a smaller one instead: the kernel's limit remains.
-            Err(error) => log(format!("memory: cannot kill {what}: {error}; {limit}")),
+            Err(error) => say(format!("memory: cannot kill {what}: {error}")),
         }
     }
 }
@@ -437,6 +507,7 @@ mod tests {
         Sample {
             max: 1000 * M,
             held: held * M,
+            anon: held * M,
             file: (1000 - held) * M,
             mapped: mapped * M,
             ..Sample::default()
@@ -449,7 +520,8 @@ mod tests {
             hits: s.hits + hits,
             refaults: s.refaults + refaults,
             major_faults: s.major_faults + major_faults,
-            waited: s.waited + waited,
+            io_wait: s.io_wait + waited,
+            memory_wait: s.memory_wait + waited / 40,
             ..s.clone()
         }
     }
@@ -489,16 +561,19 @@ mod tests {
     #[test]
     fn a_lasting_stall_needs_room_and_heavy_reading_does_not() {
         // Programs reading their own mapped files back all the time.
-        let stall = ticks(sample(620, 380), 9_728, 9_740, 700_000);
+        let stall = ticks(sample(800, 200), 9_728, 9_740, 700_000);
         assert_eq!(stall, Some(STALL_TICKS));
-        // The same with little held memory: the files are the load.
-        assert_eq!(ticks(sample(400, 580), 9_728, 9_740, 700_000), None);
+        // On another day the disk was faster.
+        let stall = ticks(sample(800, 200), 5_157, 5_157, 210_000);
+        assert_eq!(stall, Some(STALL_TICKS));
+        // The same with less held memory: the files are the load.
+        assert_eq!(ticks(sample(620, 380), 9_728, 9_740, 700_000), None);
         // Reading files larger than the room again and again.
         assert_eq!(ticks(sample(789, 2), 115_000, 44, 720_000), None);
         // Reading mapped files for the first time.
-        assert_eq!(ticks(sample(620, 380), 0, 9_740, 700_000), None);
+        assert_eq!(ticks(sample(800, 200), 0, 9_740, 700_000), None);
         // Reading back now and then, hardly waiting for it.
-        assert_eq!(ticks(sample(620, 380), 9_728, 9_740, 100_000), None);
+        assert_eq!(ticks(sample(800, 200), 300, 300, 30_000), None);
     }
 
     #[test]
@@ -524,6 +599,41 @@ mod tests {
         assert_eq!(guard.victim(&files, &all), None);
         let all = [process(1, 20, 0), process(2, 250, 0)];
         assert_eq!(guard.victim(&files, &all).unwrap().pid, 2);
+        // Processes that share their memory do not hold it several times.
+        let files = Sample {
+            anon: 20 * M,
+            ..files
+        };
+        let all = [process(1, 20, 0), process(2, 20, 0), process(3, 20, 0)];
+        assert_eq!(guard.victim(&files, &all), None);
+    }
+
+    /// Whatever the reason is that kills free nothing, they end.
+    #[test]
+    fn stops_after_useless_kills() {
+        let mut guard = Guard::new();
+        let all = [process(1, 400, 0), process(2, 400, 0)];
+        let s = sample(900, 0);
+        for _ in 0..USELESS_KILLS {
+            assert!(guard.victim(&s, &all).is_some());
+            guard.ended(&all[0], 900 * M, 899 * M);
+        }
+        assert_eq!(guard.victim(&s, &all), None);
+        guard.too_full(&sample(500, 0));
+        assert!(guard.victim(&s, &all).is_some());
+    }
+
+    /// A stall that is over does not cost a process later.
+    #[test]
+    fn a_stall_that_ended_is_forgotten() {
+        let mut guard = Guard::new();
+        let mut s = sample(800, 200);
+        for _ in 0..60 {
+            let next = later(&s, 300, 9_728, 9_740, 700_000);
+            guard.stalling(&s, &next, STALL_INTERVAL);
+            s = next;
+        }
+        assert!(!guard.stalling(&s, &later(&s, 0, 0, 0, 0), STALL_INTERVAL));
     }
 
     /// A process that is ending has no memory in /proc any more, but the slice
@@ -544,7 +654,10 @@ mod tests {
     fn stops_counting_shared_memory_that_is_not_freed() {
         let mut guard = Guard::new();
         let all = [process(1, 10, 500), process(2, 300, 0)];
-        let s = sample(890, 0);
+        let s = Sample {
+            shmem: 500 * M,
+            ..sample(890, 0)
+        };
         assert_eq!(guard.victim(&s, &all).unwrap().pid, 1);
         // Freed: it was the process's alone.
         guard.ended(&all[0], 890 * M, 380 * M);

@@ -13,10 +13,14 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
-/// Maps a file and touches all of it ten times a second, as running programs
-/// do with their code. Prints the time after each pass.
+/// Writes a file, maps it and touches all of it ten times a second, as running
+/// programs do with their code. Prints the time after each pass. The program
+/// writes the file itself: its pages count for who touched them first.
 const PROGRAM: &str = "
-import mmap, sys, time
+import mmap, os, sys, time
+with open(sys.argv[1], 'wb') as f:
+    for _ in range(int(sys.argv[2])): f.write(os.urandom(1 << 20))
+    os.fsync(f.fileno())
 f = open(sys.argv[1], 'rb')
 m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
 m.madvise(mmap.MADV_RANDOM)
@@ -157,14 +161,9 @@ impl Host {
         (0..count)
             .map(|i| {
                 let path = self.files.join(format!("file{i}"));
-                std::fs::write(&path, vec![i as u8 + 1; mib << 20]).unwrap();
-                std::fs::File::open(&path).unwrap().sync_all().unwrap();
                 let id = format!("program{i}");
-                self.run(
-                    &id,
-                    env,
-                    &["python3", "-c", PROGRAM, path.to_str().unwrap()],
-                );
+                let (path, mib) = (path.to_str().unwrap(), mib.to_string());
+                self.run(&id, env, &["python3", "-c", PROGRAM, path, &mib]);
                 id
             })
             .collect()
@@ -266,7 +265,63 @@ fn sessions_share_a_slice_whose_limit_the_last_explicit_value_sets() {
     });
     assert_eq!(host.limit("inner"), 300 * MIB);
     assert_eq!(adjusted(command("inner")), adjusted(command("outer")));
-    host.babysit(&["kill", "-s", "outside"]);
+    let off = "BABYSIT_MEMORY_MAX=off BABYSIT_MEMORY_MAX_TOTAL=off";
+    let free = format!("{off} {bin} run -d --no-tty --id free -- sleep 100; sleep 100");
+    host.run("around", &[], &["sh", "-c", &free]);
+    wait_until("the unlimited inner session runs", 10, || {
+        host.babysit(&["status", "-s", "free"]).status.success() && host.running("free")
+    });
+    let free = host.cgroup("free");
+    assert!(!free.to_str().unwrap().contains(&host.slice), "{free:?}");
+    let max = std::fs::read_to_string(free.join("memory.max")).unwrap();
+    assert_eq!(max.trim(), "max");
+    for id in ["outside", "free"] {
+        host.babysit(&["kill", "-s", id]);
+    }
+}
+
+/// The kernel would kill until the sessions fit into a new, lower limit.
+#[test]
+fn a_limit_below_what_the_sessions_hold_is_refused() {
+    let Some(host) = Host::new("lower") else {
+        return;
+    };
+    let holder = ["python3", "-c", GROWER, "300", "1", "300"];
+    host.run("holder", &[(TOTAL, "800M")], &holder);
+    let current = host.cgroup("holder").join("memory.current");
+    wait_until("the memory is taken", 20, || {
+        let current = std::fs::read_to_string(&current).unwrap();
+        current.trim().parse::<u64>().unwrap() > 300 * MIB
+    });
+    host.run("lower", &[(TOTAL, "200M")], &["sleep", "100"]);
+    assert_eq!(host.limit("lower"), 800 * MIB);
+    assert!(
+        host.note("lower").contains("stays as it is"),
+        "{}",
+        host.note("lower")
+    );
+    host.run("possible", &[(TOTAL, "600M")], &["sleep", "100"]);
+    assert_eq!(host.limit("possible"), 600 * MIB);
+    assert!(host.running("holder"));
+}
+
+/// Of sessions started together, one that sets the limit wins over those that
+/// find none and would set the default.
+#[test]
+fn the_default_never_replaces_a_limit_that_was_set() {
+    for round in 0..5 {
+        let Some(host) = Host::new(&format!("race{round}")) else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            for id in ["a", "b", "set", "c", "d"] {
+                let env: &[_] = if id == "set" { &[(TOTAL, "300M")] } else { &[] };
+                let host = &host;
+                scope.spawn(move || host.run(id, env, &["sleep", "100"]));
+            }
+        });
+        assert_eq!(host.limit("a"), 300 * MIB);
+    }
 }
 
 /// The case of 2026-12-30 in small: programs that run from mapped files, and
@@ -310,6 +365,40 @@ fn the_largest_process_ends_before_the_programs_stall() {
         eprintln!("{id}: longest pass {longest:.2} s");
         assert!(longest < 5.0, "{id} stood still for {longest} s");
     }
+}
+
+/// Programs that need more file memory than is left stall long before the
+/// other memory reaches its bound.
+#[test]
+fn a_lasting_stall_ends_the_largest_process() {
+    let Some(mut host) = Host::new("thrash") else {
+        return;
+    };
+    host.start_guard();
+    let env = [(TOTAL, "480M")];
+    host.run(
+        "holder",
+        &env,
+        &["python3", "-c", GROWER, "350", "1", "350"],
+    );
+    let programs = host.run_programs(4, 40, &env);
+    wait_until("the holder is killed", 90, || {
+        host.guard_log().contains("killed python3")
+    });
+    wait_until("the holder has ended", 10, || !host.running("holder"));
+    let slice = host.cgroup("program0").parent().unwrap().to_path_buf();
+    let read = |name: &str| std::fs::read_to_string(slice.join(name)).unwrap();
+    assert!(read("memory.events").contains("oom_kill 0"));
+    let refaults = read("memory.stat").lines().find_map(|line| {
+        line.strip_prefix("workingset_refault_file ")?
+            .parse::<u64>()
+            .ok()
+    });
+    assert!(refaults.unwrap() > 1000, "{refaults:?}");
+    for id in &programs {
+        assert!(host.running(id));
+    }
+    assert_eq!(host.guard_log().matches("killed").count(), 1);
 }
 
 /// Files in a tmpfs outlive the session that wrote them. Ending the others
@@ -357,7 +446,7 @@ fn a_kill_by_the_kernel_is_noted_on_the_session() {
     };
     let grow = ["python3", "-c", GROWER, "1000", "1", "1000"];
     host.run("small", &[(TOTAL, "300M")], &["sleep", "100"]);
-    host.run("total", &[], &grow);
+    // One after the other: together, either could be taken for the total.
     host.run(
         "own",
         &[("BABYSIT_MEMORY_MAX", "100M")],
@@ -374,14 +463,15 @@ fn a_kill_by_the_kernel_is_noted_on_the_session() {
             "1000",
         ],
     );
-    wait_until("the command is killed", 60, || !host.running("total"));
-    let note = host.note("total");
-    assert!(note.contains("the kernel killed a process"), "{note}");
-    assert!(note.contains(TOTAL), "{note}");
     // Noted while the session goes on.
     wait_until("the kill is noted", 60, || !host.note("own").is_empty());
     let note = host.note("own");
     assert!(note.contains("(BABYSIT_MEMORY_MAX)"), "{note}");
+    host.run("total", &[], &grow);
+    wait_until("the command is killed", 60, || !host.running("total"));
+    let note = host.note("total");
+    assert!(note.contains("the kernel killed a process"), "{note}");
+    assert!(note.contains(TOTAL), "{note}");
     assert!(host.running("own"));
     assert!(host.running("small"));
     assert_eq!(host.note("small"), "");

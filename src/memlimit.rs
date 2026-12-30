@@ -173,6 +173,14 @@ fn slice_change(wanted: &Total, current: Option<u64>) -> Option<u64> {
     }
 }
 
+/// The session id and worker pid in the name of a session's scope (see
+/// [`scope_name`]).
+pub fn scope_session(name: &str) -> Option<(&str, i32)> {
+    let name = name.strip_prefix("babysit-")?.strip_suffix(".scope")?;
+    let (id, worker) = name.rsplit_once('-')?;
+    Some((id, worker.parse().ok()?))
+}
+
 /// Move this process (the worker of session `id`) into a scope of its own
 /// with the session's memory limit, in the slice with the limit of all
 /// sessions, before it starts the command. Best effort: a host without
@@ -194,12 +202,32 @@ pub fn confine_worker(id: &str) -> Option<String> {
     };
     let value = std::env::var(TOTAL_ENV_VAR).unwrap_or_default();
     let (total, total_problem) = total_limit(&value, physical);
-    let problems: Vec<String> = problem.into_iter().chain(total_problem).collect();
-    let problem = (!problems.is_empty()).then(|| problems.join("; "));
-    if max.is_none() && total == Total::Off {
-        return problem;
+    let mut problems: Vec<String> = problem.into_iter().chain(total_problem).collect();
+    // Nothing to limit, unless this process is inside another session's scope.
+    let nested = || {
+        let cgroup = own_cgroup()?;
+        Some(
+            cgroup
+                .iter()
+                .any(|part| part.to_str().is_some_and(|p| scope_session(p).is_some())),
+        )
+    };
+    if (max.is_some() || total != Total::Off || nested() == Some(true))
+        && let Some(cgroup) = enter_scope(id, max, total != Total::Off)
+        && total != Total::Off
+        && let Some(slice) = cgroup
+            .parent()
+            .filter(|parent| parent.ends_with(slice_name()))
+    {
+        problems.extend(limit_slice(slice, &total));
     }
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
 
+/// Move this process into a scope of its own with the memory limit `max`, in
+/// the slice of all sessions or outside it. Returns the scope's cgroup.
+#[cfg(target_os = "linux")]
+fn enter_scope(id: &str, max: Option<u64>, in_slice: bool) -> Option<PathBuf> {
     let slice = slice_name();
     let pid = std::process::id().to_string();
     let scope = scope_name(id, std::process::id());
@@ -208,60 +236,102 @@ pub fn confine_worker(id: &str) -> Option<String> {
     let mut properties = vec![
         vec!["Description", "s", &description],
         vec!["PIDs", "au", "1", &pid],
-        vec!["OOMPolicy", "s", "continue"],
         vec!["CollectMode", "s", "inactive-or-failed"],
     ];
     if let Some(max) = &max {
         properties.push(vec!["MemoryMax", "t", max]);
         properties.push(vec!["MemorySwapMax", "t", "0"]);
     }
-    if total != Total::Off {
+    if in_slice {
         properties.push(vec!["Slice", "s", &slice]);
     }
-    let count = properties.len().to_string();
-    let mut args = vec!["StartTransientUnit", "ssa(sv)a(sa(sv))", &scope, "fail"];
-    args.push(&count);
-    args.extend(properties.into_iter().flatten());
-    args.push("0");
-    if !call_manager(&args) {
-        return problem;
+    let start = |properties: &[Vec<&str>]| {
+        let count = properties.len().to_string();
+        let mut args = vec!["StartTransientUnit", "ssa(sv)a(sa(sv))", &scope, "fail"];
+        args.push(&count);
+        args.extend(properties.iter().flatten());
+        args.push("0");
+        call_manager(&args)
+    };
+    // systemd knows this property of scopes since version 253, and refuses
+    // the whole call before.
+    let mut with_policy = properties.clone();
+    with_policy.push(vec!["OOMPolicy", "s", "continue"]);
+    if !start(&with_policy) && !start(&properties) {
+        return None;
     }
     // The call only queues a job: the manager moves this process into the
     // scope a moment later. A command started before that would stay outside
     // the limit, so wait for the move (briefly: a manager that never makes it
     // leaves the session without a limit).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let cgroup = loop {
-        if let Some(cgroup) = own_cgroup().filter(|cgroup| cgroup.ends_with(&scope)) {
-            break cgroup;
-        }
-        if std::time::Instant::now() >= deadline {
-            return problem;
+    loop {
+        let cgroup = own_cgroup().filter(|cgroup| cgroup.ends_with(&scope));
+        if cgroup.is_some() || std::time::Instant::now() >= deadline {
+            return cgroup;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    if total != Total::Off
-        && let Some(cgroup) = cgroup.parent().filter(|parent| parent.ends_with(&slice))
-        && let Some(max) = slice_change(&total, memory_max(cgroup))
-    {
-        let max = max.to_string();
-        call_manager(&[
-            "SetUnitProperties",
-            "sba(sv)",
-            &slice,
-            "true",
-            "2",
-            "MemoryMax",
-            "t",
-            &max,
-            "MemorySwapMax",
-            "t",
-            "0",
-        ]);
     }
-    problem
 }
 
+/// Give the slice with cgroup `slice` the limit that `total` asks for, if it
+/// is another one. Returns a problem worth a note on the session.
+#[cfg(target_os = "linux")]
+fn limit_slice(slice: &Path, total: &Total) -> Option<String> {
+    slice_change(total, memory_max(slice))?;
+    // One worker at a time looks and changes: one that found no limit must
+    // not put the default over what another has just set.
+    let _lock = lock_slice_limit();
+    let max = slice_change(total, memory_max(slice))?;
+    // The kernel would kill one process after the other until the sessions
+    // fit into the new limit, which files in a tmpfs may never do.
+    let stat = std::fs::read_to_string(slice.join("memory.stat")).unwrap_or_default();
+    let held = held(&stat);
+    if held >= max - crate::memguard::file_room(max) {
+        return Some(format!(
+            "the limit of all sessions stays as it is: they hold {} already, too much for {} \
+             ({TOTAL_ENV_VAR}){}",
+            gib(held),
+            gib(max),
+            shmem_remark(counter(&stat, "shmem").unwrap_or(0), max)
+        ));
+    }
+    let value = max.to_string();
+    let name = slice.file_name()?.to_str()?;
+    let set = call_manager(&[
+        "SetUnitProperties",
+        "sba(sv)",
+        name,
+        "true",
+        "2",
+        "MemoryMax",
+        "t",
+        &value,
+        "MemorySwapMax",
+        "t",
+        "0",
+    ]);
+    // systemd applies it a moment after its answer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while set && std::time::Instant::now() < deadline {
+        if slice_change(&Total::Set(max), memory_max(slice)).is_none() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Some(format!(
+        "could not limit the memory of all sessions to {} ({TOTAL_ENV_VAR})",
+        gib(max)
+    ))
+}
+
+/// A lock among the workers of this user, held until dropped.
+#[cfg(target_os = "linux")]
+fn lock_slice_limit() -> Option<nix::fcntl::Flock<std::fs::File>> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let file = std::fs::File::create(dir.join("babysit-memory.lock")).ok()?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive).ok()
+}
 /// Call a method of the systemd user manager; whether it succeeded.
 #[cfg(target_os = "linux")]
 fn call_manager(method_and_args: &[&str]) -> bool {
@@ -295,6 +365,16 @@ fn own_cgroup() -> Option<PathBuf> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
     Some(Path::new("/sys/fs/cgroup").join(path))
+}
+
+/// The memory of a cgroup that cannot be dropped, from its `memory.stat`:
+/// processes' own, the kernel's, shared memory and tmpfs files.
+pub fn held(stat: &str) -> u64 {
+    ["anon", "shmem", "kernel_stack", "pagetables", "percpu"]
+        .into_iter()
+        .chain(["sock", "vmalloc", "slab_unreclaimable"])
+        .filter_map(|key| counter(stat, key))
+        .sum()
 }
 
 /// `memory.max` of a cgroup; `None` without a limit.
@@ -353,7 +433,9 @@ pub async fn note(bs: &Babysit, id: &str, text: &str) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct KillWatch {
     scope: PathBuf,
-    noted: std::sync::Mutex<Kills>,
+    /// What the session's note says already. Locked while the note is
+    /// written, so that a session does not finish before.
+    noted: tokio::sync::Mutex<Kills>,
 }
 
 /// What the kernel counted.
@@ -401,13 +483,11 @@ impl KillWatch {
     /// Note new kills on the session.
     pub async fn check(&self, bs: &Babysit, id: &str) {
         let now = Kills::read(&self.scope);
-        let before = {
-            let mut noted = self.noted.lock().unwrap();
-            if now.kills <= noted.kills {
-                return;
-            }
-            std::mem::replace(&mut *noted, now)
-        };
+        let mut noted = self.noted.lock().await;
+        if now.kills <= noted.kills {
+            return;
+        }
+        let before = std::mem::replace(&mut *noted, now);
         let killed = match now.kills {
             1 => "a process".to_string(),
             n => format!("{n} processes"),
@@ -460,23 +540,30 @@ impl KillWatch {
     pub async fn run(&self, _bs: &Babysit, _id: &str) {}
 }
 
-/// Make this process (a worker) one the kernel rather keeps than others when
-/// it kills for memory, or, with `false`, one like any other: what it starts
-/// inherits that. Losing the worker ends the record of its session, and frees
-/// next to nothing. Best effort.
+/// Make this process (a worker) one the kernel rather keeps than its command
+/// when it kills for memory, or, with `false`, one like the command: what it
+/// starts inherits that. Losing the worker ends the record of its session,
+/// and frees next to nothing. Best effort.
 pub fn keep_worker(keep: bool) {
     const PATH: &str = "/proc/self/oom_score_adj";
-    static NORMAL: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    let read = || std::fs::read_to_string(PATH).ok()?.trim().parse().ok();
-    if let Some(normal) = *NORMAL.get_or_init(read) {
-        // The user manager's children may go below their own value, down to
-        // the manager's, which is 100 less.
-        let value = if keep {
-            (normal - 100).max(-1000)
+    /// The values of the worker and of the command.
+    static VALUES: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+    let set = |value: i32| std::fs::write(PATH, value.to_string()).is_ok();
+    let values = VALUES.get_or_init(|| {
+        let given: i32 = std::fs::read_to_string(PATH).ok()?.trim().parse().ok()?;
+        // A process may go down to what a privileged one gave it or its
+        // ancestors: 100 below the value of what the user manager started, or
+        // of the command of the session around this one, but not below that
+        // of a login shell. The command goes up instead then.
+        let lower = (given - 100).max(-1000);
+        Some(if set(lower) {
+            (lower, given)
         } else {
-            normal
-        };
-        let _ = std::fs::write(PATH, value.to_string());
+            (given, (given + 100).min(1000))
+        })
+    });
+    if let Some((worker, command)) = *values {
+        set(if keep { worker } else { command });
     }
 }
 
@@ -588,5 +675,8 @@ mod tests {
             "babysit-wait-devbox-1-d90f27-42.scope"
         );
         assert_eq!(scope_name("a b/c", 1), "babysit-a_b_c-1.scope");
+        assert_eq!(scope_session("babysit-a-b-7.scope"), Some(("a-b", 7)));
+        assert_eq!(scope_session("babysit-serve.service"), None);
+        assert_eq!(scope_session("app-vim-7.scope"), None);
     }
 }

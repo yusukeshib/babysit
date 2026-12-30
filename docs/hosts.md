@@ -136,9 +136,9 @@ dials the peer, so it must run on the client too.
   alone: its session goes on and carries a note that says so, also in serve's
   log. serve looks at least four times a second and does not wait for the last
   byte. It acts when processes, the kernel and tmpfs files together leave less than
-  an eighth of the limit (at most 4 GiB) for file cache, or when, above half
-  of the limit, programs have spent 10 seconds mostly reading back their own
-  code and mapped files from disk. Without this every session would stand
+  an eighth of the limit (at most 4 GiB) for file cache, or less than twice
+  that while programs have spent 10 seconds reading their own code and mapped
+  files back from disk. Without this every session would stand
   still long before the kernel kills anything. The kernel enforces the limit
   itself where memory grows faster than that or no serve runs; it may then
   kill more than one process.
