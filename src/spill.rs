@@ -458,7 +458,13 @@ mod tests {
 
         move_to_disk(bs, "s", Some(hub.clone())).await.unwrap();
         assert!(!is_spilled(bs, "s"));
-        hub.settle_for_test();
+        // The writer goes on a moment later. Until then the failed write
+        // still counts, and `settle_for_test` would not wait.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while hub.capture_problem().is_some() {
+            assert!(std::time::Instant::now() < deadline, "still not writing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         hub.broadcast(b"gh");
         hub.settle_for_test();
         assert_eq!(std::fs::read(bs.output_log_path("s")).unwrap(), b"abcdefgh");

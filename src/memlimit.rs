@@ -331,6 +331,7 @@ fn lock_slice_limit() -> Option<nix::fcntl::Flock<std::fs::File>> {
     let file = std::fs::File::create(dir.join("babysit-memory.lock")).ok()?;
     nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive).ok()
 }
+
 /// Call a method of the systemd user manager; whether it succeeded.
 #[cfg(target_os = "linux")]
 fn call_manager(method_and_args: &[&str]) -> bool {
