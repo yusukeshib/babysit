@@ -24,6 +24,8 @@ mod feed;
 pub mod host;
 mod index;
 mod logfile;
+#[cfg(target_os = "linux")]
+pub mod memguard;
 mod memlimit;
 mod other_hosts;
 pub mod pane;

@@ -273,6 +273,7 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
             | cli::Command::Claude { .. }
             | cli::Command::RemoteInfo
             | cli::Command::HostInfo
+            | cli::Command::MemoryGuard
             | cli::Command::RemoteBridge { .. }
             | cli::Command::TailnetExec { .. }
             | cli::Command::Serve { .. }
@@ -745,6 +746,14 @@ async fn run(raw: Vec<String>, cli: cli::Cli) -> Result<()> {
                 let _ = action;
                 bail!("built without the tailnet feature");
             }
+        }
+        cli::Command::MemoryGuard => {
+            #[cfg(target_os = "linux")]
+            {
+                babysit::memguard::run(&bs, |message| eprintln!("{message}")).await
+            }
+            #[cfg(not(target_os = "linux"))]
+            bail!("only on Linux")
         }
         cli::Command::RemoteInfo | cli::Command::HostInfo => unreachable!(),
     }

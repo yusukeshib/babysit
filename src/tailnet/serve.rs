@@ -252,6 +252,9 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
         async move { shared.feed.run(&bs, log).await }
     });
 
+    #[cfg(target_os = "linux")]
+    guard_memory(bs.clone());
+
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
@@ -266,6 +269,22 @@ pub async fn run(bs: &Babysit, hostname: Option<String>) -> Result<()> {
     log("stopped");
     drop(lock);
     Ok(())
+}
+
+/// Watch the memory of all sessions for as long as this process lives, on a
+/// thread of its own: a busy runtime must not hold it up.
+#[cfg(target_os = "linux")]
+fn guard_memory(bs: Babysit) {
+    std::thread::spawn(move || {
+        let watched = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|runtime| runtime.block_on(crate::memguard::run(&bs, |line| log(line))));
+        if let Err(error) = watched {
+            log(format!("cannot watch the memory of sessions: {error:#}"));
+        }
+    });
 }
 
 /// serve's lock file in its state directory (see [`InstanceLock`]).

@@ -23,6 +23,11 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo clippy -- -D warnings
       - run: cargo clippy --no-default-features -- -D warnings
+      # The memory limit tests need a systemd user manager.
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "BABYSIT_TEST_MEMORY=1" >> "$GITHUB_ENV"
       - run: cargo test
 
   # The pi extension in pi/ (shipped inside the binary by `babysit pi install`).

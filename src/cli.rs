@@ -120,6 +120,9 @@ pub enum Command {
     /// Internal: report this host's specs and current usage as JSON
     #[command(name = "__host-info", hide = true)]
     HostInfo,
+    /// Internal: watch the memory of all sessions, as `babysit serve` does.
+    #[command(name = "__memory-guard", hide = true)]
+    MemoryGuard,
     /// Internal: bridge stdin/stdout to a session control socket
     #[command(name = "__remote-bridge", hide = true)]
     RemoteBridge {

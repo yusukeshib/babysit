@@ -528,6 +528,13 @@ impl Babysit {
             hub: OutputHub::new(),
             tty,
         };
+        // Say on the session which of its processes the kernel killed for
+        // memory.
+        let kills = crate::memlimit::KillWatch::new(&id);
+        if let Some(kills) = kills.clone() {
+            let (bs, id) = (self.clone(), id.clone());
+            tokio::spawn(async move { kills.run(&bs, &id).await });
+        }
         // A session in the spill directory moves to disk once it has room.
         let mover = crate::spill::Mover::start(self, &id, &spawner.hub);
         let pane = match spawner.spawn() {
@@ -599,6 +606,7 @@ impl Babysit {
             end,
             &spawner.hub,
             mover.as_ref(),
+            kills.as_deref(),
             &mut action_rx,
             &exit_tx,
             &attached,
@@ -751,6 +759,7 @@ impl Babysit {
         end: LoopEnd,
         hub: &Arc<OutputHub>,
         mover: Option<&crate::spill::Mover>,
+        kills: Option<&crate::memlimit::KillWatch>,
         action_rx: &mut mpsc::UnboundedReceiver<LoopMessage>,
         exit_tx: &watch::Sender<Option<ExitInfo>>,
         attached: &AtomicUsize,
@@ -783,6 +792,10 @@ impl Babysit {
         drain_output(&pane, &mut false).await;
         if let Some(mover) = mover {
             mover.before_finish().await;
+        }
+        // The command itself may have been the process the kernel killed.
+        if let Some(kills) = kills {
+            kills.check(self, id).await;
         }
         // A log that could not be completed says so before the terminal state.
         if let Some(problem) = hub.finish_capture().await {
@@ -1031,7 +1044,9 @@ struct Spawner {
 
 impl Spawner {
     fn spawn(&self) -> Result<Pane> {
-        Pane::spawn(
+        // Only the worker is to be spared, not the command it starts.
+        crate::memlimit::keep_worker(false);
+        let pane = Pane::spawn(
             &self.cmd,
             self.rows,
             self.cols,
@@ -1039,7 +1054,9 @@ impl Spawner {
             Some(&self.log_path),
             self.hub.clone(),
             self.tty,
-        )
+        );
+        crate::memlimit::keep_worker(true);
+        pane
     }
 }
 

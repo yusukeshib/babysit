@@ -129,6 +129,33 @@ dials the peer, so it must run on the client too.
   process that starts the worker (for sessions started from another host,
   serve's). Without `busctl` or a user systemd manager sessions run without
   a limit.
+- **Memory limit of all sessions (Linux):** the scopes are in a slice of
+  their own, `babysit.slice` of the user manager, whose `MemoryMax` limits
+  what all sessions of the user hold together; serve runs outside it. When
+  it is reached, the largest process among all sessions is killed (SIGKILL),
+  alone: its session goes on and carries a note that says so, also in serve's
+  log. serve looks at least four times a second and does not wait for the last
+  byte. It acts when processes, the kernel and tmpfs files together leave less than
+  an eighth of the limit (at most 4 GiB) for file cache, or when, above half
+  of the limit, programs have spent 10 seconds mostly reading back their own
+  code and mapped files from disk. Without this every session would stand
+  still long before the kernel kills anything. The kernel enforces the limit
+  itself where memory grows faster than that or no serve runs; it may then
+  kill more than one process.
+  - `BABYSIT_MEMORY_MAX_TOTAL` sets the limit like `BABYSIT_MEMORY_MAX` above.
+    The default leaves an eighth of physical memory outside, at least 1 and at
+    most 8 GiB (a quarter below 4 GiB). There is one limit per user and host,
+    and it lasts until a reboot: a session started with the variable set
+    changes it for all, one started without it leaves it as it is. `off` runs
+    that session outside the slice, neither counted nor killed for the others.
+    `systemctl --user show babysit.slice -p MemoryMax` prints the limit.
+  - Files in a tmpfs (`/tmp` on many systems, `/dev/shm`) count until they are
+    deleted, also after the session that wrote them has ended. When they fill
+    the slice so far that ending processes makes no room, serve kills none and
+    says in its log how much they take. Delete them, or raise the limit.
+  - Not counted: sessions that a babysit older than 0.65.8 started (they stay
+    in `app.slice` until they end), what runs outside sessions, and what a
+    session starts through a daemon (such as Docker containers).
 - **Self-healing:** when the tailnet node stops answering, serve starts
   itself again as a fresh process (same pid), so nothing from the dead node
   is left running. The same restart follows a panic inside serve (in
